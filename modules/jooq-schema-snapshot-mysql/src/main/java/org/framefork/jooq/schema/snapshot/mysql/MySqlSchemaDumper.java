@@ -1,0 +1,264 @@
+package org.framefork.jooq.schema.snapshot.mysql;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Objects;
+import java.util.Set;
+import java.util.regex.Pattern;
+import org.framefork.jooq.schema.snapshot.DumpOptions;
+import org.framefork.jooq.schema.snapshot.SchemaDumper;
+import org.framefork.jooq.schema.snapshot.SnapshotFile;
+import org.framefork.jooq.schema.snapshot.SnapshotObject;
+import org.framefork.jooq.schema.snapshot.ViewColumnHeader;
+import org.framefork.jooq.schema.snapshot.mysql.MySqlDdlReader.SchemaObject;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * Dumps a live MySQL 8.4+ schema into the snapshot {@link MySqlDdlReader} reads: the {@code SHOW CREATE TABLE} of every table of the schemas, then
+ * the {@code SHOW CREATE VIEW} of every view, laid out by {@link SnapshotFile}, with the object's name qualified by its schema.
+ *
+ * <p>Each statement is normalized so it depends only on the schema: {@code AUTO_INCREMENT=n} and {@code DEFINER=…} are removed. A view's select is
+ * the one {@code information_schema.VIEWS} stores, which qualifies every table with its schema, where {@code SHOW CREATE VIEW} leaves out the view's
+ * own schema; jOOQ reads the former. Views get a {@link ViewColumnHeader} with the column types MySQL derived for them, as
+ * {@link DumpOptions#viewColumnHeader()} says. The output is deterministic: the same schema gives the same bytes.
+ *
+ * <p>Dialect options: {@value #STRIP_TABLE_OPTIONS} ({@code true} or {@code false}, the default) leaves {@code ENGINE=}, {@code DEFAULT CHARSET=},
+ * {@code COLLATE=} and {@code ROW_FORMAT=} out of every {@code CREATE TABLE}, for teams whose servers differ in those defaults. jOOQ's generated code
+ * does not use them.
+ *
+ * <p>The connection needs to see every view definition of the schemas: {@code SELECT} and {@code SHOW VIEW} on them, which a root connection has.
+ * It uses {@code java.sql} only; the caller brings the JDBC driver.
+ */
+public final class MySqlSchemaDumper implements SchemaDumper
+{
+
+    /** The dialect option that leaves the storage options out of every {@code CREATE TABLE}. */
+    public static final String STRIP_TABLE_OPTIONS = "mysql.stripTableOptions";
+
+    private static final Set<String> DIALECT_OPTIONS = Set.of(STRIP_TABLE_OPTIONS);
+    private static final Pattern AUTO_INCREMENT = Pattern.compile(" AUTO_INCREMENT=\\d+");
+    private static final Pattern DEFINER = Pattern.compile(" DEFINER=`[^`]+`@`[^`]+`");
+    private static final Set<String> STRIPPED_TABLE_OPTIONS = Set.of("ENGINE=", "DEFAULT CHARSET=", "COLLATE=", "ROW_FORMAT=");
+
+    @Override
+    public String dump(Connection connection, DumpOptions options) throws SQLException
+    {
+        options.requireKnownDialectOptions(MySqlSnapshotDialect.ID, DIALECT_OPTIONS);
+        boolean stripTableOptions = booleanOption(options, STRIP_TABLE_OPTIONS);
+        List<String> schemas = options.schemas().isEmpty() ? defaultSchemas(connection) : options.schemas();
+
+        List<DumpedObject> objects = new ArrayList<>();
+        for (String schema : schemas) {
+            for (DumpedObject object : objects(connection, schema)) {
+                if (options.selects(object.schema(), object.name())) {
+                    objects.add(object);
+                }
+            }
+        }
+        Set<SchemaObject> tables = new HashSet<>();
+        objects.stream().filter(object -> !object.view()).forEach(object -> tables.add(new SchemaObject(object.schema(), object.name())));
+
+        List<SnapshotObject> result = new ArrayList<>();
+        for (DumpedObject object : objects) {
+            if (object.view()) {
+                String definition = viewDefinition(connection, object.schema(), object.name());
+                String statement = qualify(normalize(withViewDefinition(showCreate(connection, "VIEW", object.schema(), object.name()), definition)), object);
+                List<String> header = needsHeader(options.viewColumnHeader(), definition, tables) ? viewColumnHeader(connection, object.schema(), object.name()) : List.of();
+                result.add(SnapshotObject.view(object.schema(), object.name(), header, statement));
+            } else {
+                String statement = qualify(normalize(showCreate(connection, "TABLE", object.schema(), object.name())), object);
+                result.add(SnapshotObject.table(object.schema(), object.name(), stripTableOptions ? stripTableOptions(statement) : statement));
+            }
+        }
+        return SnapshotFile.join(result);
+    }
+
+    /** The connection's current database. */
+    @Override
+    public List<String> defaultSchemas(Connection connection) throws SQLException
+    {
+        String catalog = connection.getCatalog();
+        if (catalog == null || catalog.isEmpty()) {
+            throw new SQLException("The connection has no current database to dump; name the schemas in the dump options");
+        }
+        return List.of(catalog);
+    }
+
+    /** A table or view to dump. */
+    record DumpedObject(String schema, String name, boolean view)
+    {
+    }
+
+    /**
+     * Whether a view gets a header in this mode. {@link ViewColumnHeader.Mode#WHEN_NEEDED} leaves it out only for a plain projection of a table that is
+     * in the dump, the one kind of view {@link MySqlDdlReader} types by itself.
+     */
+    static boolean needsHeader(ViewColumnHeader.Mode mode, String select, Set<SchemaObject> dumpedTables)
+    {
+        return switch (mode) {
+            case ALWAYS -> true;
+            case NEVER -> false;
+            case WHEN_NEEDED -> {
+                MySqlDdlReader.PlainProjection projection = MySqlDdlReader.plainProjection(select);
+                yield projection == null || !dumpedTables.contains(projection.source());
+            }
+        };
+    }
+
+    /** {@code CREATE TABLE `t`} and {@code VIEW `v` AS} as SHOW CREATE prints them, with the schema added to the name. */
+    static String qualify(String statement, DumpedObject object)
+    {
+        String unqualified = MySqlViewColumnHeader.quoteIdentifier(object.name());
+        String qualified = MySqlViewColumnHeader.quoteIdentifier(object.schema()) + "." + unqualified;
+        String prefix = object.view() ? " VIEW " : "CREATE TABLE ";
+        int at = statement.indexOf(prefix + unqualified + (object.view() ? " AS " : " ("));
+        if (at < 0) {
+            throw new IllegalArgumentException("Not a SHOW CREATE statement of " + object.schema() + "." + object.name() + ": " + statement);
+        }
+        return statement.substring(0, at + prefix.length()) + qualified + statement.substring(at + prefix.length() + unqualified.length());
+    }
+
+    /** {@code SHOW CREATE} output without what depends on the data or on who created the object. */
+    static String normalize(String showCreate)
+    {
+        return DEFINER.matcher(AUTO_INCREMENT.matcher(showCreate).replaceAll("")).replaceAll("");
+    }
+
+    /** The {@code SHOW CREATE VIEW} statement with its select replaced by {@code definition}. */
+    static String withViewDefinition(String showCreateView, String definition)
+    {
+        int as = showCreateView.indexOf(" AS ");
+        if (as < 0) {
+            throw new IllegalArgumentException("Not a SHOW CREATE VIEW statement: " + showCreateView);
+        }
+        return showCreateView.substring(0, as + " AS ".length()) + definition;
+    }
+
+    /**
+     * The {@code CREATE TABLE} without {@code ENGINE=}, {@code DEFAULT CHARSET=}, {@code COLLATE=} and {@code ROW_FORMAT=} on its closing line. The
+     * options are tokenized, so a quoted value such as a table {@code COMMENT='…'} that contains such text is not touched.
+     */
+    static String stripTableOptions(String createTable)
+    {
+        String[] lines = createTable.split("\n", -1);
+        for (int i = 1; i < lines.length; i++) {
+            if (lines[i].startsWith(")")) {
+                lines[i] = stripTableOptionsOfClosingLine(lines[i]);
+                break;
+            }
+        }
+        return String.join("\n", lines);
+    }
+
+    private static String stripTableOptionsOfClosingLine(String line)
+    {
+        MySqlLexer lexer = new MySqlLexer(line);
+        StringBuilder result = new StringBuilder();
+        int copied = 0;
+        while (!lexer.done()) {
+            int start = lexer.position();
+            // The lexer reads ENGINE=InnoDB as one word; a quoted value, such as COMMENT='…', is a token of its own after the word COMMENT=.
+            String token = lexer.next();
+            if (token.equalsIgnoreCase("DEFAULT") && lexer.peek().toUpperCase(Locale.ROOT).startsWith("CHARSET=")) {
+                token = "DEFAULT " + lexer.next();
+            }
+            int equals = token.indexOf('=');
+            if (equals < 0 || !STRIPPED_TABLE_OPTIONS.contains(token.substring(0, equals + 1).toUpperCase(Locale.ROOT))) {
+                continue;
+            }
+            if (equals == token.length() - 1) {
+                lexer.next();
+            }
+            // The option goes together with the space in front of it.
+            int from = start > 0 && line.charAt(start - 1) == ' ' ? start - 1 : start;
+            result.append(line, copied, from);
+            copied = lexer.offset();
+        }
+        return result.append(line, Math.min(copied, line.length()), line.length()).toString().stripTrailing();
+    }
+
+    private static boolean booleanOption(DumpOptions options, String key)
+    {
+        String value = options.dialectOption(key);
+        if (value == null) {
+            return false;
+        }
+        return switch (value.strip().toLowerCase(Locale.ROOT)) {
+            case "true" -> true;
+            case "false" -> false;
+            default -> throw new IllegalArgumentException("The dump option " + key + " takes true or false, not '" + value + "'");
+        };
+    }
+
+    private static String viewDefinition(Connection connection, String schema, String view) throws SQLException
+    {
+        try (PreparedStatement statement = connection.prepareStatement("SELECT VIEW_DEFINITION FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?")) {
+            statement.setString(1, schema);
+            statement.setString(2, view);
+            try (ResultSet rs = statement.executeQuery()) {
+                if (!rs.next()) {
+                    throw new SQLException("information_schema.VIEWS has no definition of " + schema + "." + view);
+                }
+                return requireValue(rs.getString(1), "VIEW_DEFINITION of " + schema + "." + view);
+            }
+        }
+    }
+
+    private static List<DumpedObject> objects(Connection connection, String schema) throws SQLException
+    {
+        List<DumpedObject> result = new ArrayList<>();
+        try (PreparedStatement statement = connection.prepareStatement(
+            "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE IN ('BASE TABLE', 'VIEW')")) {
+            statement.setString(1, schema);
+            try (ResultSet rs = statement.executeQuery()) {
+                while (rs.next()) {
+                    result.add(new DumpedObject(schema, requireValue(rs.getString(1), "TABLE_NAME"), "VIEW".equals(rs.getString(2))));
+                }
+            }
+        }
+        return result;
+    }
+
+    private static List<String> viewColumnHeader(Connection connection, String schema, String view) throws SQLException
+    {
+        List<String> lines = new ArrayList<>();
+        try (PreparedStatement statement = connection.prepareStatement(
+            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION")) {
+            statement.setString(1, schema);
+            statement.setString(2, view);
+            try (ResultSet rs = statement.executeQuery()) {
+                while (rs.next()) {
+                    lines.add(MySqlViewColumnHeader.line(requireValue(rs.getString(1), "COLUMN_NAME"), requireValue(rs.getString(2), "COLUMN_TYPE"),
+                        "YES".equals(rs.getString(3)), rs.getString(4), Objects.requireNonNullElse(rs.getString(5), "")));
+                }
+            }
+        }
+        return lines;
+    }
+
+    private static String showCreate(Connection connection, String kind, String schema, String name) throws SQLException
+    {
+        try (Statement statement = connection.createStatement();
+             ResultSet rs = statement.executeQuery("SHOW CREATE " + kind + " " + MySqlViewColumnHeader.quoteIdentifier(schema) + "." + MySqlViewColumnHeader.quoteIdentifier(name))) {
+            if (!rs.next()) {
+                throw new SQLException("SHOW CREATE " + kind + " returned nothing for " + schema + "." + name);
+            }
+            return requireValue(rs.getString(2), "SHOW CREATE " + kind + " of " + schema + "." + name);
+        }
+    }
+
+    private static String requireValue(@Nullable String value, String what) throws SQLException
+    {
+        if (value == null) {
+            throw new SQLException("MySQL returned no " + what);
+        }
+        return value;
+    }
+}

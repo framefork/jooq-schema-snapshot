@@ -1,0 +1,63 @@
+-- The fixture schema of the MySQL drift suite: one of each construct the reader has a rule for. It runs as root, one statement at a time,
+-- into the databases app (the container's database) and app_reporting.
+
+CREATE TABLE `app`.`customers` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `email` varchar(255) COLLATE utf8mb4_bin NOT NULL COMMENT 'the login',
+  `credit` decimal(10,2) unsigned NOT NULL DEFAULT '0.00',
+  `rating` double DEFAULT NULL,
+  `flags` bit(3) NOT NULL DEFAULT b'0',
+  `preferences` json DEFAULT (json_object(_utf8mb4'newsletter',false)),
+  `born_on` date DEFAULT NULL,
+  `bio` mediumtext,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `customers_email` (`email`),
+  UNIQUE KEY `customers_email_lower` ((lower(`email`)))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+CREATE TABLE `app`.`orders` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `customer_id` bigint unsigned NOT NULL,
+  `status` enum('NEW','PAID','SHIPPED','CANCELLED') NOT NULL DEFAULT 'NEW',
+  `express` tinyint(1) NOT NULL DEFAULT '0',
+  `note` varchar(200) DEFAULT NULL COMMENT ' free text, it''s optional',
+  `created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  `updated_at` timestamp(3) NULL DEFAULT NULL ON UPDATE CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (`id`),
+  KEY `orders_status_created` (`status`,`created_at` DESC),
+  KEY `orders_note_lower` ((lower(`note`))),
+  KEY `orders_note_prefix` (`note`(20)) COMMENT 'for prefix searches',
+  CONSTRAINT `orders_customer` FOREIGN KEY (`customer_id`) REFERENCES `app`.`customers` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB COMMENT='one row per order';
+
+CREATE TABLE `app`.`order_items` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `order_id` bigint unsigned NOT NULL,
+  `sku` char(12) NOT NULL COMMENT 'stock keeping unit ',
+  `quantity` int unsigned NOT NULL,
+  `unit_price` decimal(12,2) NOT NULL,
+  `total` decimal(14,2) GENERATED ALWAYS AS ((`quantity` * `unit_price`)) STORED,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `order_items_order` FOREIGN KEY (`order_id`) REFERENCES `app`.`orders` (`id`),
+  CONSTRAINT `order_items_quantity_positive` CHECK ((`quantity` > 0))
+) ENGINE=InnoDB COMMENT=' one row per order line ';
+
+CREATE TABLE `app`.`flyway_schema_history` (
+  `installed_rank` int NOT NULL,
+  `version` varchar(50) DEFAULT NULL,
+  PRIMARY KEY (`installed_rank`)
+) ENGINE=InnoDB;
+
+CREATE VIEW `app`.`active_orders` AS SELECT `app`.`orders`.`id` AS `id`, `app`.`orders`.`status` AS `status`, `app`.`orders`.`express` AS `express`, `app`.`orders`.`note` AS `note` FROM `app`.`orders`;
+
+CREATE VIEW `app`.`item_lines` AS SELECT `app`.`order_items`.`id` AS `id`, `app`.`order_items`.`sku` AS `sku`, `app`.`order_items`.`total` AS `total` FROM `app`.`order_items`;
+
+CREATE VIEW `app`.`order_totals` AS SELECT `o`.`id` AS `order_id`, count(`i`.`id`) AS `items`, sum(`i`.`total`) AS `total`, cast(`o`.`created_at` AS date) AS `ordered_on`
+FROM `app`.`orders` `o` LEFT JOIN `app`.`order_items` `i` ON `i`.`order_id` = `o`.`id` GROUP BY `o`.`id`;
+
+CREATE TABLE `app_reporting`.`daily_sales` (
+  `day` date NOT NULL,
+  `amount` decimal(14,2) NOT NULL DEFAULT '0.00',
+  `orders` smallint unsigned NOT NULL DEFAULT '0',
+  PRIMARY KEY (`day`)
+) ENGINE=InnoDB;

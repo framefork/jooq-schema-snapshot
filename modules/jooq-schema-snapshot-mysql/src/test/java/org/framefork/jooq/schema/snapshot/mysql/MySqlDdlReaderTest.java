@@ -1,0 +1,588 @@
+package org.framefork.jooq.schema.snapshot.mysql;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import org.framefork.jooq.schema.snapshot.SnapshotReadResult;
+import org.framefork.jooq.schema.snapshot.SnapshotStatement;
+import org.framefork.jooq.schema.snapshot.ViewColumnHeader;
+import org.jooq.util.xml.jaxb.Column;
+import org.jooq.util.xml.jaxb.ForeignKeyRule;
+import org.jooq.util.xml.jaxb.IdentityGeneration;
+import org.jooq.util.xml.jaxb.InformationSchema;
+import org.jooq.util.xml.jaxb.ReferentialConstraint;
+import org.jooq.util.xml.jaxb.TableConstraint;
+import org.jooq.util.xml.jaxb.TableConstraintType;
+import org.jooq.util.xml.jaxb.TableType;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+class MySqlDdlReaderTest
+{
+
+    @TempDir
+    Path dir;
+
+    @Test
+    void integerTypesKeepTheDisplayWidthAndUnsigned() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+              `signed_id` bigint NOT NULL,
+              `flag` tinyint(1) NOT NULL DEFAULT '0',
+              `small` tinyint unsigned DEFAULT NULL,
+              `count` int unsigned NOT NULL,
+              `price` decimal(10,2) unsigned NOT NULL,
+              `ratio` double DEFAULT NULL,
+              `bits` bit(3) DEFAULT NULL,
+              `created_at` datetime(6) NOT NULL,
+              `name` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL COMMENT 'it''s a name',
+              `body` mediumtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
+              PRIMARY KEY (`id`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+            """);
+
+        InformationSchema info = read();
+
+        assertColumn(info, "id", "bigintunsigned", 0, 20, 0);
+        assertThat(column(info, "id").isIsNullable()).isFalse();
+        assertThat(column(info, "id").isIsIdentity()).isTrue();
+        assertThat(column(info, "id").getIdentityGeneration()).isEqualTo(IdentityGeneration.BY_DEFAULT);
+        assertColumn(info, "signed_id", "bigint", 0, 19, 0);
+        assertColumn(info, "flag", "tinyint(1)", 0, 3, 0);
+        assertColumn(info, "small", "tinyintunsigned", 0, 3, 0);
+        assertThat(column(info, "small").isIsNullable()).isTrue();
+        assertColumn(info, "count", "intunsigned", 0, 10, 0);
+        assertColumn(info, "price", "decimal", 0, 10, 2);
+        assertColumn(info, "ratio", "double", 0, 22, 0);
+        assertColumn(info, "bits", "bit", 0, 3, 0);
+        assertColumn(info, "created_at", "datetime", 0, 6, 0);
+        assertColumn(info, "name", "varchar", 255, 0, 0);
+        assertColumn(info, "body", "mediumtext", 16777215, 0, 0);
+        assertThat(info.getColumns()).extracting(Column::getOrdinalPosition).containsExactly(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
+    }
+
+    @Test
+    void defaultsAreStoredAsInformationSchemaReportsThem() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `quoted` varchar(20) NOT NULL DEFAULT 'it''s',
+              `backslash` varchar(20) NOT NULL DEFAULT 'a\\\\b',
+              `number` int NOT NULL DEFAULT '-1',
+              `none` int DEFAULT NULL,
+              `no_default` int NOT NULL,
+              `ts` datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+              `bit` bit(1) NOT NULL DEFAULT b'0',
+              `rules` json NOT NULL DEFAULT (json_object(_utf8mb4'rules',json_array())),
+              `day` date NOT NULL DEFAULT (curdate()),
+              `total` int GENERATED ALWAYS AS ((`number` + 1)) VIRTUAL
+            ) ENGINE=InnoDB;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(column(info, "quoted").getColumnDefault()).isEqualTo("it's");
+        assertThat(column(info, "backslash").getColumnDefault()).isEqualTo("a\\b");
+        assertThat(column(info, "number").getColumnDefault()).isEqualTo("-1");
+        assertThat(column(info, "none").getColumnDefault()).isNull();
+        assertThat(column(info, "no_default").getColumnDefault()).isNull();
+        assertThat(column(info, "ts").getColumnDefault()).isEqualTo("CURRENT_TIMESTAMP(3)");
+        assertThat(column(info, "bit").getColumnDefault()).isEqualTo("b'0'");
+        // information_schema escapes the quotes of an expression default and of a generation expression.
+        assertThat(column(info, "rules").getColumnDefault()).isEqualTo("json_object(_utf8mb4\\'rules\\',json_array())");
+        assertThat(column(info, "day").getColumnDefault()).isEqualTo("curdate()");
+        assertThat(column(info, "total").isIsGenerated()).isTrue();
+        assertThat(column(info, "total").getGenerationExpression()).isEqualTo("(`number` + 1)");
+        assertThat(column(info, "total").getGenerationOption()).isEqualTo("VIRTUAL");
+    }
+
+    @Test
+    void commentsAreReadAsInformationSchemaReportsThemAndEmptyWhereThereIsNone() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `id` int NOT NULL COMMENT 'the key',
+              `note` varchar(20) DEFAULT NULL COMMENT 'it''s free; text',
+              `plain` int DEFAULT NULL,
+              PRIMARY KEY (`id`),
+              KEY `ix_note` (`note`(5)) COMMENT 'by prefix',
+              KEY `ix_plain` (`plain`)
+            ) ENGINE=InnoDB COMMENT='one row per thing';
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(info.getSchemata()).singleElement().satisfies(schema -> assertThat(schema.getComment()).isEmpty());
+        assertThat(info.getTables()).singleElement().satisfies(table -> assertThat(table.getComment()).isEqualTo("one row per thing"));
+        assertThat(info.getColumns()).extracting(Column::getComment).containsExactly("the key", "it's free; text", "");
+        // MySQLDatabase reads no index comment.
+        assertThat(info.getIndexes()).extracting(i -> i.getIndexName() + "=" + i.getComment()).containsExactly("ix_note=", "ix_plain=");
+        assertThat(info.getTableConstraints()).singleElement().satisfies(constraint -> assertThat(constraint.getComment()).isEmpty());
+    }
+
+    @Test
+    void commentsKeepTheirLeadingAndTrailingSpacesInTablesInheritedViewColumnsAndHeaders() throws IOException
+    {
+        // MySQLDatabase reads the comments verbatim and the generated Java keeps the spaces; only reading jOOQ's XML back trims them.
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `id` int NOT NULL COMMENT 'x ',
+              `note` varchar(20) DEFAULT NULL COMMENT ' y',
+              PRIMARY KEY (`id`)
+            ) ENGINE=InnoDB COMMENT=' z ';
+            """);
+        write("s.v.sql", """
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select `s`.`t`.`id` AS `id`,`s`.`t`.`note` AS `note` from `s`.`t`;
+            """);
+        write("s.w.sql", """
+            -- @jooq-column `id` int NOT NULL DEFAULT '0' COMMENT 'x '
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `w` AS select `s`.`t`.`id` AS `id` from `s`.`t`;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(info.getTables()).extracting(t -> t.getTableName() + "=[" + t.getComment() + "]").containsExactlyInAnyOrder("t=[ z ]", "v=[]", "w=[]");
+        assertThat(info.getColumns()).extracting(c -> c.getTableName() + "." + c.getColumnName() + "=[" + c.getComment() + "]")
+            .containsExactlyInAnyOrder("t.id=[x ]", "t.note=[ y]", "v.id=[x ]", "v.note=[ y]", "w.id=[x ]");
+    }
+
+    @Test
+    void enumColumnsCarryTheirLiteralsAndTheUserTypeMySqlDatabaseGivesThem() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `state` enum('NEW','IN_PROGRESS','it''s') NOT NULL DEFAULT 'NEW'
+            ) ENGINE=InnoDB;
+            """);
+
+        Column state = column(read(), "state");
+
+        assertThat(state.getDataType()).isEqualTo("enum('NEW','IN_PROGRESS','it''s')");
+        assertThat(state.getCharacterMaximumLength()).isEqualTo(11);
+        assertThat(state.getUdtSchema()).isEqualTo("s");
+        assertThat(state.getUdtName()).isEqualTo("t_state");
+    }
+
+    @Test
+    void primaryAndUniqueKeysAreNamedAfterTheTableAndSortedCaseInsensitively() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `id` int NOT NULL,
+              `code` varchar(10) NOT NULL,
+              `other` varchar(10) NOT NULL,
+              PRIMARY KEY (`id`),
+              UNIQUE KEY `ux_code` (`code`,`other`),
+              UNIQUE KEY `UX_A` (`other`),
+              UNIQUE KEY `ux_functional` ((lower(`code`)))
+            ) ENGINE=InnoDB;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(info.getTableConstraints()).extracting(TableConstraint::getConstraintName, TableConstraint::getConstraintType).containsExactly(
+            tuple("KEY_t_PRIMARY", TableConstraintType.PRIMARY_KEY),
+            tuple("KEY_t_UX_A", TableConstraintType.UNIQUE),
+            tuple("KEY_t_ux_code", TableConstraintType.UNIQUE));
+        assertThat(info.getKeyColumnUsages().stream().filter(k -> k.getConstraintName().equals("KEY_t_ux_code")))
+            .extracting(k -> k.getColumnName() + "@" + k.getOrdinalPosition())
+            .containsExactly("code@1", "other@2");
+        // A unique key is no index for jOOQ.
+        assertThat(info.getIndexes()).isEmpty();
+    }
+
+    @Test
+    void foreignKeysResolveTheReferencedKeyInAnotherFile() throws IOException
+    {
+        write("s.parent.sql", """
+            CREATE TABLE `parent` (
+              `id` int NOT NULL,
+              `code` varchar(10) NOT NULL,
+              PRIMARY KEY (`id`),
+              UNIQUE KEY `ux_code` (`code`)
+            ) ENGINE=InnoDB;
+            """);
+        write("other.remote.sql", """
+            CREATE TABLE `remote` (
+              `id` int NOT NULL,
+              PRIMARY KEY (`id`)
+            ) ENGINE=InnoDB;
+            """);
+        write("s.child.sql", """
+            CREATE TABLE `child` (
+              `id` int NOT NULL,
+              `parent_id` int NOT NULL,
+              `parent_code` varchar(10) NOT NULL,
+              `remote_id` int NOT NULL,
+              `missing_id` int NOT NULL,
+              PRIMARY KEY (`id`),
+              KEY `fk_child_parent` (`parent_id`),
+              KEY `fk_child_code` (`parent_code`),
+              KEY `fk_child_remote` (`remote_id`),
+              KEY `fk_child_missing` (`missing_id`),
+              CONSTRAINT `fk_child_parent` FOREIGN KEY (`parent_id`) REFERENCES `parent` (`id`) ON DELETE CASCADE,
+              CONSTRAINT `fk_child_code` FOREIGN KEY (`parent_code`) REFERENCES `parent` (`code`) ON DELETE SET NULL ON UPDATE NO ACTION,
+              CONSTRAINT `fk_child_remote` FOREIGN KEY (`remote_id`) REFERENCES `other`.`remote` (`id`),
+              CONSTRAINT `fk_child_missing` FOREIGN KEY (`missing_id`) REFERENCES `nowhere` (`id`)
+            ) ENGINE=InnoDB;
+            """);
+
+        SnapshotReadResult result = MySqlDdlReader.read(dir);
+        InformationSchema info = result.informationSchema();
+
+        assertThat(info.getReferentialConstraints())
+            .extracting(ReferentialConstraint::getConstraintName, ReferentialConstraint::getUniqueConstraintSchema, ReferentialConstraint::getUniqueConstraintName,
+                ReferentialConstraint::getDeleteRule, ReferentialConstraint::getUpdateRule)
+            .containsExactly(
+                tuple("fk_child_code", "s", "KEY_parent_ux_code", ForeignKeyRule.SET_NULL, ForeignKeyRule.NO_ACTION),
+                tuple("fk_child_parent", "s", "KEY_parent_PRIMARY", ForeignKeyRule.CASCADE, ForeignKeyRule.NO_ACTION),
+                tuple("fk_child_remote", "other", "KEY_remote_PRIMARY", ForeignKeyRule.NO_ACTION, ForeignKeyRule.NO_ACTION));
+        assertThat(result.warnings()).singleElement().asString().contains("fk_child_missing", "s.nowhere");
+        // The index behind each foreign key is named like the constraint, and MySQLDatabase does not report it, also for the one left out.
+        assertThat(info.getIndexes()).isEmpty();
+    }
+
+    @Test
+    void indexesAreSortedAndSkipFunctionalKeyParts() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `id` int NOT NULL,
+              `a` varchar(100) NOT NULL,
+              `b` int NOT NULL,
+              `body` text NOT NULL,
+              `amount` int NOT NULL,
+              PRIMARY KEY (`id`),
+              KEY `ix_b_desc` (`b` DESC,`a`(24)),
+              KEY `IX_A` (`a`) /*!80000 INVISIBLE */,
+              KEY `ix_functional` ((abs(`b`))),
+              FULLTEXT KEY `ft_body` (`body`),
+              CONSTRAINT `t_amount_chk` CHECK ((`amount` >= 0))
+            ) ENGINE=InnoDB;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(info.getIndexes()).extracting(i -> i.getIndexName()).containsExactly("ft_body", "IX_A", "ix_b_desc");
+        assertThat(info.getIndexColumnUsages().stream().filter(u -> u.getIndexName().equals("ix_b_desc")))
+            .extracting(u -> u.getColumnName() + "@" + u.getOrdinalPosition() + (u.isIsDescending() ? " desc" : ""))
+            .containsExactly("b@1 desc", "a@2");
+        assertThat(info.getCheckConstraints()).singleElement().satisfies(check -> {
+            assertThat(check.getConstraintName()).isEqualTo("t_amount_chk");
+            assertThat(check.getCheckClause()).isEqualTo("(`amount` >= 0)");
+        });
+    }
+
+    @Test
+    void aViewWithAHeaderTakesItsColumnTypesFromTheHeader() throws IOException
+    {
+        write("s.v.sql", """
+            -- @jooq-column `id` bigint unsigned NOT NULL DEFAULT '0'
+            -- @jooq-column `date` datetime DEFAULT NULL
+            -- @jooq-column `amount` decimal(15,5) DEFAULT NULL
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select `r`.`id` AS `id`,cast(`r`.`day` as datetime) AS `date`,cast(`r`.`value` as decimal(15,5)) AS `amount` from `s`.`measurements` `r` where (`r`.`batch` = (select max(`x`.`batch`) from `s`.`measurements` `x`));
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(info.getTables()).singleElement().satisfies(t -> assertThat(t.getTableType()).isEqualTo(TableType.VIEW));
+        assertThat(info.getViews()).singleElement().satisfies(v -> assertThat(v.getViewDefinition()).startsWith("create view `v` as select `r`.`id` AS `id`,"));
+        assertColumn(info, "id", "bigintunsigned", 0, 20, 0);
+        assertThat(column(info, "id").getColumnDefault()).isEqualTo("0");
+        assertThat(column(info, "id").isIsNullable()).isFalse();
+        assertColumn(info, "date", "datetime", 0, 0, 0);
+        assertThat(column(info, "date").isIsNullable()).isTrue();
+        assertColumn(info, "amount", "decimal", 0, 15, 5);
+    }
+
+    @Test
+    void aHeaderThatDoesNotMatchTheSelectFails() throws IOException
+    {
+        write("s.v.sql", """
+            -- @jooq-column `id` bigint unsigned NOT NULL
+            -- @jooq-column `renamed` datetime DEFAULT NULL
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select `r`.`id` AS `id`,cast(`r`.`day` as datetime) AS `date` from `s`.`measurements` `r`;
+            """);
+
+        assertThatThrownBy(this::read).isInstanceOf(MySqlDdlException.class)
+            .hasMessageContaining("s.v.sql")
+            .hasMessageContaining("[id, renamed]")
+            .hasMessageContaining("[id, date]");
+    }
+
+    @Test
+    void aPlainProjectionWithoutHeaderTakesTheColumnsOfItsTable() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+              `flag` tinyint(1) NOT NULL DEFAULT '1',
+              PRIMARY KEY (`id`)
+            ) ENGINE=InnoDB;
+            """);
+        write("legacy.t.sql", """
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `t` AS select `s`.`t`.`id` AS `id`,`s`.`t`.`flag` AS `enabled` from `s`.`t`;
+            """);
+
+        InformationSchema info = read();
+
+        List<Column> view = info.getColumns().stream().filter(c -> c.getTableSchema().equals("legacy")).toList();
+        assertThat(view).extracting(Column::getColumnName, Column::getDataType, Column::getColumnDefault).containsExactly(
+            // A view column over an AUTO_INCREMENT column reports DEFAULT 0, and is no identity.
+            tuple("id", "bigintunsigned", "0"),
+            tuple("enabled", "tinyint(1)", "1"));
+        assertThat(view.getFirst().isIsIdentity()).isNull();
+        assertThat(info.getTableConstraints()).extracting(TableConstraint::getTableSchema).containsOnly("s");
+    }
+
+    @Test
+    void aPlainProjectionOverAGeneratedColumnIsNoGeneratedColumn() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `a` int NOT NULL,
+              `doubled` int GENERATED ALWAYS AS ((`a` * 2)) STORED
+            ) ENGINE=InnoDB;
+            """);
+        write("s.v.sql", """
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select `s`.`t`.`doubled` AS `doubled` from `s`.`t`;
+            """);
+
+        Column view = read().getColumns().stream().filter(c -> c.getTableName().equals("v")).findFirst().orElseThrow();
+
+        assertThat(view.isIsGenerated()).isNull();
+        assertThat(view.getGenerationExpression()).isNull();
+        assertThat(view.getGenerationOption()).isNull();
+        assertThat(view.getDataType()).isEqualTo("int");
+    }
+
+    @Test
+    void theTableCommentIsTheCommentOptionNotTextInsideAnotherOption()
+    {
+        assertThat(MySqlDdlReader.tableComment(") ENGINE=InnoDB CONNECTION='mysql://host/db COMMENT=fake' COMMENT='the real one'")).isEqualTo("the real one");
+        assertThat(MySqlDdlReader.tableComment(") ENGINE=InnoDB CONNECTION='COMMENT=fake'")).isEmpty();
+    }
+
+    @Test
+    void aHeaderWithTheOldMarkerFailsAskingForAFreshExport() throws IOException
+    {
+        write("s.v.sql", """
+            -- @column `id` int NOT NULL
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select 1 AS `id`;
+            """);
+
+        assertThatThrownBy(this::read).isInstanceOf(MySqlDdlException.class)
+            .hasMessage("s.v.sql:1: a view column header line with the old marker '-- @column'; the marker is now '-- @jooq-column', so export the snapshot again");
+    }
+
+    @Test
+    void aComputedViewWithoutHeaderFailsNamingTheHeaderToAdd() throws IOException
+    {
+        write("s.v.sql", """
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select `r`.`id` AS `id`,cast(`r`.`day` as datetime) AS `date` from `s`.`measurements` `r`;
+            """);
+
+        assertThatThrownBy(this::read).isInstanceOf(MySqlDdlException.class)
+            .hasMessageContaining("s.v.sql")
+            .hasMessageContaining(ViewColumnHeader.MARKER)
+            .hasMessageContaining("TABLE_SCHEMA = 's' AND TABLE_NAME = 'v'");
+    }
+
+    @Test
+    void aHeaderLineReadsBackToTheValuesItWasWrittenFrom() throws IOException
+    {
+        String trickyDefault = "it's a \\ path\nwith a newline";
+        write("s.v.sql", String.join("\n",
+            MySqlViewColumnHeader.line("we`ird", "enum('A','B')", false, trickyDefault),
+            MySqlViewColumnHeader.line("n", "int unsigned", true, null, "a note, it's \\ here"),
+            "CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select 'A' AS `we``ird`,NULL AS `n`;",
+            ""));
+
+        InformationSchema info = read();
+
+        assertThat(column(info, "we`ird").getColumnDefault()).isEqualTo(trickyDefault);
+        assertThat(column(info, "we`ird").getDataType()).isEqualTo("enum('A','B')");
+        assertThat(column(info, "we`ird").isIsNullable()).isFalse();
+        assertThat(column(info, "n").getColumnDefault()).isNull();
+        assertThat(column(info, "n").getDataType()).isEqualTo("intunsigned");
+        assertThat(column(info, "n").getComment()).isEqualTo("a note, it's \\ here");
+        assertThat(column(info, "we`ird").getComment()).isEmpty();
+    }
+
+    @Test
+    void anUnknownConstructFailsNamingTheFileAndLine() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `id` int NOT NULL,
+              `tags` set('a','b') NOT NULL
+            ) ENGINE=InnoDB;
+            """);
+        write("s.u.sql", """
+            CREATE TABLE `u` (
+              `id` int NOT NULL,
+              `x` int NOT NULL SOMETHING_NEW
+            ) ENGINE=InnoDB;
+            """);
+
+        assertThatThrownBy(() -> MySqlDdlReader.read(List.of(dir.resolve("s.t.sql")))).isInstanceOf(MySqlDdlException.class)
+            .hasMessageContaining("s.t.sql").hasMessageContaining("set");
+        assertThatThrownBy(() -> MySqlDdlReader.read(List.of(dir.resolve("s.u.sql")))).isInstanceOf(MySqlDdlException.class)
+            .hasMessageStartingWith("s.u.sql:3: ").hasMessageContaining("SOMETHING_NEW");
+    }
+
+    @Test
+    void anObjectNeedsASchemaFromItsNameAUseOrTheFileName() throws IOException
+    {
+        write("schema.sql", "CREATE TABLE `t` (\n  `id` int NOT NULL\n) ENGINE=InnoDB;\n");
+
+        assertThatThrownBy(() -> MySqlDdlReader.read(dir.resolve("schema.sql"))).isInstanceOf(MySqlDdlException.class)
+            .hasMessageStartingWith("schema.sql:1: no schema for t");
+    }
+
+    @Test
+    void oneFileHoldsManyStatementsAcrossSchemas() throws IOException
+    {
+        write("schema.sql", """
+            CREATE TABLE `a`.`parent` (
+              `id` int NOT NULL,
+              PRIMARY KEY (`id`)
+            ) ENGINE=InnoDB;
+
+            -- any comment
+            USE `b`;
+
+            CREATE TABLE `child` (
+              `id` int NOT NULL,
+              `parent_id` int NOT NULL,
+              PRIMARY KEY (`id`),
+              KEY `fk_child_parent` (`parent_id`),
+              CONSTRAINT `fk_child_parent` FOREIGN KEY (`parent_id`) REFERENCES `a`.`parent` (`id`)
+            ) ENGINE=InnoDB;
+
+            -- @jooq-column `id` int NOT NULL
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `a`.`v` AS select `p`.`id` AS `id` from `a`.`parent` `p`;
+            """);
+
+        SnapshotReadResult result = MySqlDdlReader.read(dir.resolve("schema.sql"));
+
+        assertThat(result.informationSchema().getTables()).extracting(t -> t.getTableSchema() + "." + t.getTableName() + " " + t.getTableType())
+            .containsExactly("a.parent BASE TABLE", "b.child BASE TABLE", "a.v VIEW");
+        assertThat(result.informationSchema().getReferentialConstraints()).singleElement()
+            .satisfies(fk -> assertThat(fk.getUniqueConstraintSchema() + "." + fk.getUniqueConstraintName()).isEqualTo("a.KEY_parent_PRIMARY"));
+        assertThat(result.informationSchema().getViews()).singleElement()
+            .satisfies(v -> assertThat(v.getViewDefinition()).isEqualTo("create view `v` as select `p`.`id` AS `id` from `a`.`parent` `p`"));
+        assertThat(result.warnings()).isEmpty();
+    }
+
+    @Test
+    void manyFilesAndDirectoriesAreReadAsOneSchema() throws IOException
+    {
+        Path more = Files.createDirectories(dir.resolve("more"));
+        write("tables.sql", """
+            CREATE TABLE `s`.`parent` (
+              `id` int NOT NULL,
+              PRIMARY KEY (`id`)
+            ) ENGINE=InnoDB;
+            CREATE TABLE `s`.`other` (
+              `id` int NOT NULL
+            ) ENGINE=InnoDB;
+            """);
+        Files.writeString(more.resolve("s.child.sql"), """
+            CREATE TABLE `child` (
+              `parent_id` int NOT NULL,
+              KEY `fk_child_parent` (`parent_id`),
+              CONSTRAINT `fk_child_parent` FOREIGN KEY (`parent_id`) REFERENCES `parent` (`id`)
+            ) ENGINE=InnoDB
+            """);
+
+        InformationSchema info = MySqlDdlReader.read(List.of(dir.resolve("tables.sql"), more)).informationSchema();
+
+        assertThat(info.getTables()).extracting(t -> t.getTableName()).containsExactly("child", "parent", "other");
+        assertThat(info.getReferentialConstraints()).extracting(ReferentialConstraint::getUniqueConstraintName).containsExactly("KEY_parent_PRIMARY");
+    }
+
+    @Test
+    void crlfLineEndsReadLikeLf() throws IOException
+    {
+        write("schema.sql", """
+            -- @jooq-column `id` int NOT NULL
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` AS select `t`.`id` AS `id` from `s`.`t`;
+
+            CREATE TABLE `s`.`t` (
+              `id` int NOT NULL,
+              PRIMARY KEY (`id`)
+            ) ENGINE=InnoDB;
+            """.replace("\n", "\r\n"));
+
+        InformationSchema info = read();
+
+        assertThat(info.getTables()).extracting(t -> t.getTableName()).containsExactly("v", "t");
+        assertThat(info.getColumns()).extracting(Column::getColumnName).containsExactly("id", "id");
+        assertThat(info.getViews()).singleElement().satisfies(v -> assertThat(v.getViewDefinition()).doesNotContain("\r"));
+    }
+
+    @Test
+    void anObjectDefinedTwiceFails() throws IOException
+    {
+        write("one.sql", "CREATE TABLE `s`.`t` (\n  `id` int NOT NULL\n) ENGINE=InnoDB;\n");
+        write("two.sql", "USE `s`;\n\nCREATE TABLE `t` (\n  `id` int NOT NULL\n) ENGINE=InnoDB;\n");
+
+        assertThatThrownBy(this::read).isInstanceOf(MySqlDdlException.class).hasMessageContaining("s.t is defined twice: one.sql:1 and two.sql:3");
+    }
+
+    @Test
+    void statementsSplitAFileWithTheirCommentLines()
+    {
+        List<SnapshotStatement> statements = MySqlDdlReader.statements("schema.sql", """
+            CREATE TABLE `s`.`t` (
+              `id` int NOT NULL COMMENT 'ends with;'
+            ) ENGINE=InnoDB;
+
+            -- @jooq-column `id` int NOT NULL
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` AS select `t`.`id` AS `id` from `s`.`t`;
+            """);
+
+        assertThat(statements).extracting(SnapshotStatement::qualifiedName, SnapshotStatement::line).containsExactly(tuple("s.t", 1), tuple("s.v", 5));
+        assertThat(statements.get(1).text()).startsWith("-- @jooq-column `id` int NOT NULL\nCREATE ALGORITHM").endsWith("`s`.`t`;");
+    }
+
+    @Test
+    void selectAliasesAreTheTopLevelOnes()
+    {
+        assertThat(MySqlDdlReader.selectAliases("select `a`.`b` AS `x`,cast(`c` as decimal(10,2)) AS `y`,(select 1 AS `z` from `t`) AS `w` from `t` where `a` = ','"))
+            .containsExactly("x", "y", "w");
+        assertThat(MySqlDdlReader.selectAliases("select `a` from `t`")).isNull();
+    }
+
+    private void write(String name, String content) throws IOException
+    {
+        Files.writeString(dir.resolve(name), content);
+    }
+
+    private InformationSchema read() throws IOException
+    {
+        return MySqlDdlReader.read(dir).informationSchema();
+    }
+
+    private static Column column(InformationSchema info, String name)
+    {
+        return info.getColumns().stream().filter(c -> c.getColumnName().equals(name)).findFirst().orElseThrow();
+    }
+
+    private static void assertColumn(InformationSchema info, String name, String dataType, int length, int precision, int scale)
+    {
+        Column column = column(info, name);
+        assertThat(column.getDataType()).as(name).isEqualTo(dataType);
+        assertThat(column.getCharacterMaximumLength()).as(name).isEqualTo(length);
+        assertThat(column.getNumericPrecision()).as(name).isEqualTo(precision);
+        assertThat(column.getNumericScale()).as(name).isEqualTo(scale);
+    }
+}

@@ -1,0 +1,859 @@
+package org.framefork.jooq.schema.snapshot.mysql;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.Function;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
+import org.framefork.jooq.schema.snapshot.SnapshotReadResult;
+import org.framefork.jooq.schema.snapshot.SnapshotStatement;
+import org.framefork.jooq.schema.snapshot.ViewColumnHeader;
+import org.jooq.util.xml.jaxb.CheckConstraint;
+import org.jooq.util.xml.jaxb.Column;
+import org.jooq.util.xml.jaxb.ForeignKeyRule;
+import org.jooq.util.xml.jaxb.IdentityGeneration;
+import org.jooq.util.xml.jaxb.Index;
+import org.jooq.util.xml.jaxb.IndexColumnUsage;
+import org.jooq.util.xml.jaxb.InformationSchema;
+import org.jooq.util.xml.jaxb.KeyColumnUsage;
+import org.jooq.util.xml.jaxb.ReferentialConstraint;
+import org.jooq.util.xml.jaxb.Schema;
+import org.jooq.util.xml.jaxb.Table;
+import org.jooq.util.xml.jaxb.TableConstraint;
+import org.jooq.util.xml.jaxb.TableConstraintType;
+import org.jooq.util.xml.jaxb.TableType;
+import org.jooq.util.xml.jaxb.View;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * Reads MySQL 8 schema files, {@code SHOW CREATE TABLE} and {@code SHOW CREATE VIEW} statements, into jOOQ's information_schema model,
+ * the one jOOQ's XMLDatabase generates code from. The model equals what jOOQ's XMLGenerator exports
+ * from the live database through MySQLDatabase (with the ENUM columns written as {@link MySqlSnapshotDatabase} reads them), so code
+ * generated from it equals code generated from the database, without one.
+ *
+ * <p>It reads only MySQL's own canonical output, as {@link MySqlSchemaDumper} writes it: one table element per line, backticked
+ * identifiers, lower-case types, quoted defaults. Anything else fails with a {@link MySqlDdlException} naming the file and line, so a
+ * construct the reader does not know fails the build instead of generating something wrong.
+ *
+ * <p>A file holds any number of statements, each ending with {@code ;} at the end of a line. Each object's schema comes from its
+ * qualified name ({@code CREATE TABLE `s`.`t`}), else from the last {@code USE `s`;} in the file, else from a file name
+ * {@code <schema>.<object>.sql}. Supported types: the integer types,
+ * {@code decimal}, {@code double}, {@code float}, {@code bit}, {@code date}, {@code datetime}, {@code timestamp}, {@code time},
+ * {@code char}, {@code varchar}, {@code binary}, {@code varbinary}, {@code text}, {@code mediumtext}, {@code longtext},
+ * {@code longblob}, {@code json} and {@code enum}.
+ *
+ * <p>What it encodes is MySQL's, not jOOQ's: what {@code information_schema} reports for what {@code SHOW CREATE} prints, and which of
+ * it MySQLDatabase reads. Both can change with a MySQL or jOOQ release, so a build that can start the database should compare this
+ * reader's model with a live XMLGenerator export, table by table ({@link org.framefork.jooq.schema.snapshot.check.ModelDiff}).
+ *
+ * <p>A view's definition is taken as written. {@code information_schema.VIEWS}, which jOOQ reads, qualifies every table with its
+ * schema, while {@code SHOW CREATE VIEW} and mysqldump leave out the view's own schema; {@link MySqlSchemaDumper} writes the qualified
+ * form. From another source the view's DDL string in the generated code can differ in that qualification, nothing else.
+ *
+ * <p>A view's column types are not in its DDL. The reader takes them from a {@link ViewColumnHeader} above the view when there is one,
+ * infers them for a plain projection of one table ({@code select `s`.`t`.`c` AS `c`, … from `s`.`t`}), and fails otherwise.
+ */
+public final class MySqlDdlReader
+{
+
+    private static final String SQL_SUFFIX = ".sql";
+    private static final Pattern VERSION_COMMENT = Pattern.compile("/\\*!\\d{5} (.*?) ?\\*/");
+    private static final Pattern PLAIN_PROJECTION = Pattern.compile("^select (.*) from `([^`]+)`\\.`([^`]+)`$", Pattern.DOTALL);
+    private static final Pattern PLAIN_PROJECTION_COLUMN = Pattern.compile("`[^`]+`\\.`[^`]+`\\.`([^`]+)` AS `([^`]+)`");
+
+    private MySqlDdlReader()
+    {
+    }
+
+    /** Reads a file, or every {@code *.sql} file directly in a directory. */
+    public static SnapshotReadResult read(Path fileOrDirectory) throws IOException
+    {
+        return read(List.of(fileOrDirectory));
+    }
+
+    /**
+     * Reads the given files, and every {@code *.sql} file directly in the given directories, as one schema: a foreign key resolves only
+     * into a table among them, and an object defined twice fails.
+     */
+    public static SnapshotReadResult read(Collection<Path> filesOrDirectories) throws IOException
+    {
+        List<Path> files = new ArrayList<>();
+        for (Path path : filesOrDirectories) {
+            if (Files.isDirectory(path)) {
+                try (Stream<Path> list = Files.list(path)) {
+                    List<Path> inDirectory = list.filter(file -> Files.isRegularFile(file) && file.getFileName().toString().endsWith(SQL_SUFFIX)).toList();
+                    if (inDirectory.isEmpty()) {
+                        throw new MySqlDdlException("No " + SQL_SUFFIX + " files in " + path);
+                    }
+                    files.addAll(inDirectory);
+                }
+            } else {
+                files.add(path);
+            }
+        }
+        List<ParsedTable> tables = new ArrayList<>();
+        for (Path file : files.stream().sorted(Comparator.comparing(file -> file.getFileName().toString())).toList()) {
+            tables.addAll(parseFile(file.getFileName().toString(), Files.readString(file, StandardCharsets.UTF_8)));
+        }
+        return new ModelBuilder(tables).build();
+    }
+
+    /**
+     * Splits a schema file into its statements, without parsing them beyond the object name, for comparing two files object by object. A
+     * {@code USE `s`} statement has no schema and the name {@code s}.
+     *
+     * @param fileName names the file in errors, and gives the default schema when it is {@code <schema>.<object>.sql}
+     */
+    public static List<SnapshotStatement> statements(String fileName, String content)
+    {
+        return MySqlStatementSplitter.split(fileName, content).stream().map(MySqlStatementSplitter.RawStatement::statement).toList();
+    }
+
+    // ----------------------------------------------------------------------------------------------------------------------------
+    // Parsing
+
+    private static final class ParsedColumn
+    {
+        final String name;
+        final String type;
+        final List<String> args;
+        final boolean unsigned;
+        boolean nullable = true;
+        @Nullable String defaultValue;
+        boolean autoIncrement;
+        @Nullable String generated;
+        @Nullable String generationOption;
+        String comment = "";
+
+        ParsedColumn(String name, String type, List<String> args, boolean unsigned)
+        {
+            this.name = name;
+            this.type = type;
+            this.args = args;
+            this.unsigned = unsigned;
+        }
+    }
+
+    private enum KeyType
+    {
+        PRIMARY, UNIQUE, INDEX
+    }
+
+    private record ParsedKey(String name, KeyType type, List<String> columns, boolean functional, Set<String> descending)
+    {
+    }
+
+    private record ParsedForeignKey(String name, List<String> columns, String refSchema, String refTable, List<String> refColumns, String onDelete, String onUpdate)
+    {
+    }
+
+    private record ParsedCheck(String name, String clause)
+    {
+    }
+
+    /** A table or view by schema and name. */
+    record SchemaObject(String schema, String name)
+    {
+    }
+
+    private static final class ParsedTable
+    {
+        final String file;
+        final int line;
+        final String schema;
+        final String name;
+        final List<ParsedColumn> columns = new ArrayList<>();
+        final List<ParsedKey> keys = new ArrayList<>();
+        final List<ParsedForeignKey> foreignKeys = new ArrayList<>();
+        final List<ParsedCheck> checks = new ArrayList<>();
+        String comment = "";
+        @Nullable String viewDefinition;
+        /** A plain projection's source table and its (source column, alias) pairs, when the view has no header. */
+        @Nullable SchemaObject viewSource;
+        List<String[]> viewSourceColumns = List.of();
+
+        ParsedTable(String file, int line, String schema, String name)
+        {
+            this.file = file;
+            this.line = line;
+            this.schema = schema;
+            this.name = name;
+        }
+
+        boolean isView()
+        {
+            return viewDefinition != null;
+        }
+
+        String qualifiedName()
+        {
+            return schema + "." + name;
+        }
+
+        String location()
+        {
+            return file + ":" + line;
+        }
+    }
+
+    private static List<ParsedTable> parseFile(String fileName, String content)
+    {
+        List<ParsedTable> tables = new ArrayList<>();
+        for (MySqlStatementSplitter.RawStatement raw : MySqlStatementSplitter.split(fileName, content)) {
+            if (raw.statement().schema() == null) {
+                continue;
+            }
+            ParsedTable table = new ParsedTable(fileName, raw.sqlLine(), raw.statement().schema(), raw.statement().name());
+            if (raw.sql().startsWith("CREATE TABLE ")) {
+                if (!raw.header().isEmpty()) {
+                    throw new MySqlDdlException(fileName + ":" + raw.headerLines().getFirst() + ": a " + ViewColumnHeader.MARKER.strip() + " header belongs only above a CREATE VIEW");
+                }
+                parseTable(table, raw.sql(), raw.sqlLine() - 1);
+            } else {
+                parseView(table, raw.sql(), raw.header(), raw.headerLines());
+            }
+            tables.add(table);
+        }
+        return tables;
+    }
+
+    private static void parseTable(ParsedTable table, String statement, int firstLineIndex)
+    {
+        String[] lines = statement.split("\n", -1);
+        if (!lines[0].endsWith(" (")) {
+            throw new MySqlDdlException(table.file + ":" + (firstLineIndex + 1) + ": expected the CREATE TABLE line to end with ( and one table element per line");
+        }
+        boolean closed = false;
+        for (int i = 1; i < lines.length; i++) {
+            String line = lines[i].strip();
+            if (line.startsWith(")")) {
+                // The table options and partitioning: nothing jOOQ reads but the table comment.
+                table.comment = tableComment(line);
+                closed = true;
+                break;
+            }
+            if (line.endsWith(",")) {
+                line = line.substring(0, line.length() - 1);
+            }
+            try {
+                parseElement(table, VERSION_COMMENT.matcher(line).replaceAll("$1"));
+            } catch (IllegalArgumentException | IllegalStateException e) {
+                throw new MySqlDdlException(table.file + ":" + (firstLineIndex + i + 1) + ": " + e.getMessage(), e);
+            }
+        }
+        if (!closed) {
+            throw new MySqlDdlException(table.location() + ": the CREATE TABLE has no closing line starting with )");
+        }
+    }
+
+    private static void parseElement(ParsedTable table, String line)
+    {
+        MySqlLexer lexer = new MySqlLexer(line);
+        if (line.startsWith("`")) {
+            table.columns.add(parseColumn(lexer));
+        } else if (line.startsWith("PRIMARY KEY")) {
+            lexer.expect("PRIMARY");
+            lexer.expect("KEY");
+            KeyParts parts = keyParts(lexer);
+            table.keys.add(new ParsedKey("PRIMARY", KeyType.PRIMARY, parts.columns, false, Set.of()));
+        } else if (line.startsWith("UNIQUE KEY")) {
+            lexer.expect("UNIQUE");
+            lexer.expect("KEY");
+            String name = lexer.identifier();
+            KeyParts parts = keyParts(lexer);
+            table.keys.add(new ParsedKey(name, KeyType.UNIQUE, parts.columns, parts.functional, parts.descending));
+        } else if (line.startsWith("KEY")) {
+            lexer.expect("KEY");
+            String name = lexer.identifier();
+            KeyParts parts = keyParts(lexer);
+            table.keys.add(new ParsedKey(name, KeyType.INDEX, parts.columns, parts.functional, parts.descending));
+        } else if (line.startsWith("FULLTEXT KEY") || line.startsWith("SPATIAL KEY")) {
+            // MySQLDatabase reads FULLTEXT and SPATIAL keys from information_schema.STATISTICS like any other index.
+            lexer.word();
+            lexer.expect("KEY");
+            String name = lexer.identifier();
+            KeyParts parts = keyParts(lexer);
+            table.keys.add(new ParsedKey(name, KeyType.INDEX, parts.columns, parts.functional, parts.descending));
+        } else if (line.startsWith("CONSTRAINT") && line.contains(" FOREIGN KEY ")) {
+            table.foreignKeys.add(parseForeignKey(table, lexer));
+        } else if (line.startsWith("CONSTRAINT") && line.contains(" CHECK ")) {
+            lexer.expect("CONSTRAINT");
+            String name = lexer.identifier();
+            lexer.expect("CHECK");
+            table.checks.add(new ParsedCheck(name, informationSchemaExpression(lexer.parenthesised())));
+        } else {
+            throw new IllegalArgumentException("not a table element SHOW CREATE TABLE prints: " + line);
+        }
+    }
+
+    /**
+     * The {@code COMMENT='…'} among the table options of a {@code CREATE TABLE}'s closing line, or the empty string, as information_schema.TABLES
+     * reports it. The options are tokenized, so a quoted value of another option that contains {@code COMMENT=} is not mistaken for it.
+     */
+    static String tableComment(String closingLine)
+    {
+        MySqlLexer lexer = new MySqlLexer(closingLine);
+        while (!lexer.done()) {
+            if (lexer.next().equalsIgnoreCase("COMMENT=")) {
+                return MySqlLexer.unquoteString(lexer.string());
+            }
+        }
+        return "";
+    }
+
+    private static ParsedForeignKey parseForeignKey(ParsedTable table, MySqlLexer lexer)
+    {
+        lexer.expect("CONSTRAINT");
+        String name = lexer.identifier();
+        lexer.expect("FOREIGN");
+        lexer.expect("KEY");
+        List<String> columns = identifierList(lexer);
+        lexer.expect("REFERENCES");
+        String refSchema = table.schema;
+        String refTable = lexer.identifier();
+        if (lexer.peek().equals(".")) {
+            lexer.next();
+            refSchema = refTable;
+            refTable = lexer.identifier();
+        }
+        List<String> refColumns = identifierList(lexer);
+        String onDelete = "NO ACTION";
+        String onUpdate = "NO ACTION";
+        while (!lexer.done()) {
+            lexer.expect("ON");
+            String which = lexer.word().toUpperCase(Locale.ROOT);
+            String action = lexer.peekIs("SET") || lexer.peekIs("NO") ? lexer.word() + " " + lexer.word() : lexer.word();
+            action = action.toUpperCase(Locale.ROOT);
+            rule(action);
+            switch (which) {
+                case "DELETE" -> onDelete = action;
+                case "UPDATE" -> onUpdate = action;
+                default -> throw lexer.fail("expected ON DELETE or ON UPDATE");
+            }
+        }
+        return new ParsedForeignKey(name, columns, refSchema, refTable, refColumns, onDelete, onUpdate);
+    }
+
+    private static ParsedColumn parseColumn(MySqlLexer lexer)
+    {
+        String name = lexer.identifier();
+        String type = lexer.word().toLowerCase(Locale.ROOT);
+        List<String> args = lexer.peek().equals("(") ? lexer.parenthesisedList() : List.of();
+        boolean unsigned = false;
+        if (lexer.peekIs("unsigned")) {
+            lexer.next();
+            unsigned = true;
+        }
+        ParsedColumn column = new ParsedColumn(name, type, args, unsigned);
+        while (!lexer.done()) {
+            String attribute = lexer.word().toUpperCase(Locale.ROOT);
+            switch (attribute) {
+                case "ZEROFILL", "INVISIBLE", "VISIBLE" -> {
+                }
+                case "CHARACTER" -> {
+                    lexer.expect("SET");
+                    lexer.word();
+                }
+                case "COLLATE" -> lexer.word();
+                case "NOT" -> {
+                    lexer.expect("NULL");
+                    column.nullable = false;
+                }
+                case "NULL" -> column.nullable = true;
+                case "AUTO_INCREMENT" -> column.autoIncrement = true;
+                case "COMMENT" -> column.comment = MySqlLexer.unquoteString(lexer.string());
+                case "ON" -> {
+                    lexer.expect("UPDATE");
+                    lexer.word();
+                    if (!lexer.done() && lexer.peek().equals("(")) {
+                        lexer.parenthesised();
+                    }
+                }
+                case "GENERATED" -> {
+                    lexer.expect("ALWAYS");
+                    lexer.expect("AS");
+                    column.generated = informationSchemaExpression(lexer.parenthesised());
+                    column.generationOption = lexer.word().toUpperCase(Locale.ROOT);
+                }
+                case "DEFAULT" -> column.defaultValue = parseDefault(lexer);
+                default -> throw lexer.fail("unexpected column attribute " + attribute);
+            }
+        }
+        return column;
+    }
+
+    /** The default as information_schema.COLUMNS.COLUMN_DEFAULT stores it. */
+    private static @Nullable String parseDefault(MySqlLexer lexer)
+    {
+        String next = lexer.peek();
+        if (next.equals("(")) {
+            return informationSchemaExpression(lexer.parenthesised());
+        }
+        if (next.startsWith("'")) {
+            return MySqlLexer.unquoteString(lexer.string());
+        }
+        if (next.equalsIgnoreCase("NULL")) {
+            lexer.next();
+            return null;
+        }
+        if (next.equalsIgnoreCase("CURRENT_TIMESTAMP")) {
+            String value = lexer.word();
+            return !lexer.done() && lexer.peek().equals("(") ? value + "(" + lexer.parenthesised() + ")" : value;
+        }
+        if (next.equals("b")) {
+            lexer.next();
+            return "b" + lexer.string();
+        }
+        return lexer.word();
+    }
+
+    private record KeyParts(List<String> columns, boolean functional, Set<String> descending)
+    {
+    }
+
+    /** Index key parts: {@code `col`}, a {@code `col`(24)} prefix, {@code `col` DESC}, or a functional {@code ((expr))} part. */
+    private static KeyParts keyParts(MySqlLexer lexer)
+    {
+        MySqlLexer inner = new MySqlLexer(lexer.parenthesised());
+        List<String> columns = new ArrayList<>();
+        Set<String> descending = new HashSet<>();
+        boolean functional = false;
+        while (!inner.done()) {
+            if (inner.peek().equals("(")) {
+                inner.parenthesised();
+                functional = true;
+            } else {
+                columns.add(inner.identifier());
+            }
+            while (!inner.done() && !inner.peek().equals(",")) {
+                if (inner.peek().equals("(")) {
+                    inner.parenthesised();
+                } else if (inner.next().equalsIgnoreCase("DESC") && !functional) {
+                    descending.add(columns.getLast());
+                }
+            }
+            if (!inner.done()) {
+                inner.next();
+            }
+        }
+        return new KeyParts(columns, functional, descending);
+    }
+
+    private static List<String> identifierList(MySqlLexer lexer)
+    {
+        MySqlLexer inner = new MySqlLexer(lexer.parenthesised());
+        List<String> result = new ArrayList<>();
+        while (!inner.done()) {
+            result.add(inner.identifier());
+            if (!inner.done()) {
+                inner.expect(",");
+            }
+        }
+        return result;
+    }
+
+    private static void parseView(ParsedTable table, String statement, List<String> header, List<Integer> headerLines)
+    {
+        int as = statement.indexOf(" AS ");
+        if (as < 0) {
+            throw new MySqlDdlException(table.location() + ": a CREATE VIEW without AS");
+        }
+        String select = statement.substring(as + " AS ".length());
+        // information_schema.VIEWS.VIEW_DEFINITION is the select; MySQLDatabase prefixes it with `create view <name> as`.
+        table.viewDefinition = "create view `" + table.name + "` as " + select;
+        List<String> aliases = selectAliases(select);
+
+        if (!header.isEmpty()) {
+            for (int i = 0; i < header.size(); i++) {
+                try {
+                    table.columns.add(parseColumn(new MySqlLexer(header.get(i))));
+                } catch (IllegalArgumentException e) {
+                    throw new MySqlDdlException(table.file + ":" + headerLines.get(i) + ": " + e.getMessage(), e);
+                }
+            }
+            List<String> declared = table.columns.stream().map(column -> column.name).toList();
+            if (aliases == null) {
+                throw new MySqlDdlException(table.location() + ": cannot read the column aliases of the view's select to check the " + ViewColumnHeader.MARKER.strip() + " header against");
+            }
+            if (!declared.equals(aliases)) {
+                throw new MySqlDdlException(table.location() + ": the " + ViewColumnHeader.MARKER.strip() + " header declares " + declared + ", but the view selects " + aliases);
+            }
+            return;
+        }
+
+        PlainProjection projection = plainProjection(select);
+        if (projection != null) {
+            table.viewSource = projection.source();
+            table.viewSourceColumns = projection.columns();
+            return;
+        }
+        throw new MySqlDdlException(missingHeader(table, "it is not a plain projection of one table"));
+    }
+
+    /**
+     * A view's select that names only columns of one table, each fully qualified and with an alias: {@code select `s`.`t`.`c` AS `c`, … from `s`.`t`}.
+     * Such a view's column types are its table's, so the reader types it without a {@link ViewColumnHeader}, and the dumper's
+     * {@link ViewColumnHeader.Mode#WHEN_NEEDED} mode writes no header above it.
+     *
+     * @param source the table the view selects from
+     * @param columns the (source column, alias) pairs, in select order
+     */
+    record PlainProjection(SchemaObject source, List<String[]> columns)
+    {
+    }
+
+    /** The select as a {@link PlainProjection}, or null when it is none. */
+    static @Nullable PlainProjection plainProjection(String select)
+    {
+        Matcher projection = PLAIN_PROJECTION.matcher(select);
+        if (!projection.find()) {
+            return null;
+        }
+        List<String[]> columns = new ArrayList<>();
+        Matcher column = PLAIN_PROJECTION_COLUMN.matcher(projection.group(1));
+        while (column.find()) {
+            columns.add(new String[] {column.group(1), column.group(2)});
+        }
+        List<String> aliases = selectAliases(select);
+        if (aliases == null || columns.size() != aliases.size()) {
+            return null;
+        }
+        return new PlainProjection(new SchemaObject(projection.group(2), projection.group(3)), columns);
+    }
+
+    private static String missingHeader(ParsedTable table, String reason)
+    {
+        return table.location() + ": the column types of view " + table.qualifiedName() + " cannot be inferred, " + reason + ". Add one line per column above the CREATE VIEW, "
+            + "such as " + ViewColumnHeader.MARKER + "`id` bigint unsigned NOT NULL, as SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT FROM information_schema.COLUMNS "
+            + "WHERE TABLE_SCHEMA = '" + table.schema + "' AND TABLE_NAME = '" + table.name + "' ORDER BY ORDINAL_POSITION reports them";
+    }
+
+    /** The top-level {@code AS `alias`} of every item of the select list, or null when an item has none. */
+    static @Nullable List<String> selectAliases(String select)
+    {
+        MySqlLexer lexer = new MySqlLexer(select);
+        if (!lexer.peekIs("select")) {
+            return null;
+        }
+        lexer.next();
+        List<String> aliases = new ArrayList<>();
+        int depth = 0;
+        String previous = null;
+        String last = null;
+        while (true) {
+            String token = lexer.next();
+            boolean end = token.isEmpty() || (depth == 0 && (token.equals(",") || token.equalsIgnoreCase("from")));
+            if (end) {
+                if (last == null || !"AS".equalsIgnoreCase(previous) || !last.startsWith("`")) {
+                    return null;
+                }
+                aliases.add(MySqlLexer.unquoteIdentifier(last));
+                if (!token.equals(",")) {
+                    return aliases;
+                }
+                previous = null;
+                last = null;
+                continue;
+            }
+            if (token.equals("(")) {
+                depth++;
+            } else if (token.equals(")")) {
+                depth--;
+            }
+            previous = last;
+            last = token;
+        }
+    }
+
+    /** information_schema stores expressions with {@code \'} where SHOW CREATE writes {@code '}. */
+    private static String informationSchemaExpression(String expression)
+    {
+        return expression.replace("'", "\\'");
+    }
+
+    private static ForeignKeyRule rule(String action)
+    {
+        try {
+            return ForeignKeyRule.valueOf(action.replace(' ', '_'));
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("unknown foreign key action " + action, e);
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------------------------------------------
+    // The model, as MySQLDatabase and XMLGenerator export it
+
+    private static final class ModelBuilder
+    {
+
+        private final List<ParsedTable> tables;
+        private final Map<SchemaObject, ParsedTable> byName;
+        private final List<String> warnings = new ArrayList<>();
+        private final InformationSchema info = new InformationSchema();
+
+        ModelBuilder(List<ParsedTable> tables)
+        {
+            this.tables = tables;
+            this.byName = tables.stream().collect(Collectors.toMap(t -> new SchemaObject(t.schema, t.name), Function.identity(), (a, b) -> {
+                throw new MySqlDdlException(a.qualifiedName() + " is defined twice: " + a.location() + " and " + b.location());
+            }));
+        }
+
+        SnapshotReadResult build()
+        {
+            for (String schema : tables.stream().map(t -> t.schema).collect(Collectors.toCollection(TreeSet::new))) {
+                info.getSchemata().add(new Schema().withCatalogName("").withSchemaName(schema).withComment(""));
+            }
+            for (ParsedTable table : tables) {
+                info.getTables().add(new Table().withTableCatalog("").withTableSchema(table.schema).withTableName(table.name)
+                    .withTableType(table.isView() ? TableType.VIEW : TableType.BASE_TABLE).withComment(table.comment));
+                if (table.isView()) {
+                    addView(table);
+                } else {
+                    addTable(table);
+                }
+            }
+            return new SnapshotReadResult(info, warnings);
+        }
+
+        private void addView(ParsedTable view)
+        {
+            info.getViews().add(new View().withTableCatalog("").withTableSchema(view.schema).withTableName(view.name).withViewDefinition(view.viewDefinition));
+            if (view.viewSource == null) {
+                for (int i = 0; i < view.columns.size(); i++) {
+                    info.getColumns().add(column(view, view.columns.get(i), i + 1));
+                }
+                return;
+            }
+            ParsedTable source = byName.get(view.viewSource);
+            if (source == null || source.isView()) {
+                throw new MySqlDdlException(missingHeader(view, "its source table " + view.viewSource.schema() + "." + view.viewSource.name() + " is not among the files"));
+            }
+            for (int i = 0; i < view.viewSourceColumns.size(); i++) {
+                String[] pair = view.viewSourceColumns.get(i);
+                ParsedColumn sourceColumn = source.columns.stream().filter(c -> c.name.equals(pair[0])).findFirst()
+                    .orElseThrow(() -> new MySqlDdlException(view.location() + ": the view selects " + pair[0] + ", which " + source.qualifiedName() + " does not define"));
+                ParsedColumn column = new ParsedColumn(pair[1], sourceColumn.type, sourceColumn.args, sourceColumn.unsigned);
+                column.nullable = sourceColumn.nullable;
+                // A view column over an AUTO_INCREMENT column reports DEFAULT 0.
+                column.defaultValue = sourceColumn.autoIncrement ? "0" : sourceColumn.defaultValue;
+                // A view column over a generated column is no generated column: MySQL reports no generation expression for it.
+                // A view column reports the comment of the table column it selects.
+                column.comment = sourceColumn.comment;
+                info.getColumns().add(column(view, column, i + 1));
+            }
+        }
+
+        private void addTable(ParsedTable table)
+        {
+            for (int i = 0; i < table.columns.size(); i++) {
+                info.getColumns().add(column(table, table.columns.get(i), i + 1));
+            }
+
+            // Primary and unique keys, named KEY_<table>_<name> and sorted case-insensitively. A unique key with a functional key part
+            // is skipped like an index: MySQLDatabase does not see its columns.
+            List<ParsedKey> keys = table.keys.stream()
+                .filter(k -> k.type() != KeyType.INDEX && !k.functional())
+                .sorted(Comparator.comparing(k -> lower(constraintName(table, k))))
+                .toList();
+            for (ParsedKey key : keys) {
+                String name = constraintName(table, key);
+                info.getTableConstraints().add(tableConstraint(table, name, key.type() == KeyType.PRIMARY ? TableConstraintType.PRIMARY_KEY : TableConstraintType.UNIQUE));
+                addKeyColumnUsages(table, name, key.columns());
+            }
+
+            for (ParsedForeignKey foreignKey : table.foreignKeys.stream().sorted(Comparator.comparing(fk -> lower(fk.name()))).toList()) {
+                ParsedTable target = byName.get(new SchemaObject(foreignKey.refSchema(), foreignKey.refTable()));
+                ParsedKey targetKey = target == null ? null : target.keys.stream()
+                    .filter(k -> k.type() != KeyType.INDEX && k.columns().equals(foreignKey.refColumns()))
+                    .findFirst().orElse(null);
+                if (target == null || targetKey == null) {
+                    // MySQLDatabase drops a foreign key whose referenced key it does not read.
+                    warnings.add(table.qualifiedName() + ": foreign key " + foreignKey.name() + " references " + foreignKey.refSchema() + "." + foreignKey.refTable()
+                        + foreignKey.refColumns() + ", which is no primary or unique key in the files; left out");
+                    continue;
+                }
+                info.getTableConstraints().add(tableConstraint(table, foreignKey.name(), TableConstraintType.FOREIGN_KEY));
+                addKeyColumnUsages(table, foreignKey.name(), foreignKey.columns());
+                info.getReferentialConstraints().add(new ReferentialConstraint()
+                    .withConstraintCatalog("").withConstraintSchema(table.schema).withConstraintName(foreignKey.name())
+                    .withUniqueConstraintCatalog("").withUniqueConstraintSchema(target.schema).withUniqueConstraintName(constraintName(target, targetKey))
+                    .withDeleteRule(rule(foreignKey.onDelete())).withUpdateRule(rule(foreignKey.onUpdate())));
+            }
+
+            for (ParsedCheck check : table.checks) {
+                info.getTableConstraints().add(tableConstraint(table, check.name(), TableConstraintType.CHECK));
+                info.getCheckConstraints().add(new CheckConstraint()
+                    .withConstraintCatalog("").withConstraintSchema(table.schema).withConstraintName(check.name()).withCheckClause(check.clause()));
+            }
+
+            // MySQLDatabase.getIndexes0(), which reads no index comment: an index named like one of the table's constraints (the index MySQL creates for a foreign key)
+            // is no index for jOOQ, a functional key part makes it skip the whole index, and the indexes are sorted by name in MySQL's
+            // collation.
+            Set<String> constraintNames = new LinkedHashSet<>();
+            table.foreignKeys.forEach(fk -> constraintNames.add(fk.name()));
+            table.checks.forEach(check -> constraintNames.add(check.name()));
+            List<ParsedKey> indexes = table.keys.stream()
+                .filter(k -> k.type() == KeyType.INDEX && !k.functional() && !constraintNames.contains(k.name()))
+                .sorted(Comparator.comparing(k -> lower(k.name())))
+                .toList();
+            for (ParsedKey index : indexes) {
+                info.getIndexes().add(new Index().withIndexCatalog("").withIndexSchema(table.schema).withIndexName(index.name())
+                    .withTableCatalog("").withTableSchema(table.schema).withTableName(table.name).withIsUnique(false).withComment(""));
+                for (int i = 0; i < index.columns().size(); i++) {
+                    String column = index.columns().get(i);
+                    info.getIndexColumnUsages().add(new IndexColumnUsage().withIndexCatalog("").withIndexSchema(table.schema).withIndexName(index.name())
+                        .withTableCatalog("").withTableSchema(table.schema).withTableName(table.name)
+                        .withColumnName(column).withOrdinalPosition(i + 1).withIsDescending(index.descending().contains(column)));
+                }
+            }
+        }
+
+        private TableConstraint tableConstraint(ParsedTable table, String name, TableConstraintType type)
+        {
+            return new TableConstraint().withConstraintCatalog("").withConstraintSchema(table.schema).withConstraintName(name)
+                .withConstraintType(type).withTableCatalog("").withTableSchema(table.schema).withTableName(table.name).withEnforced(true).withComment("");
+        }
+
+        private void addKeyColumnUsages(ParsedTable table, String constraintName, List<String> columns)
+        {
+            for (int i = 0; i < columns.size(); i++) {
+                info.getKeyColumnUsages().add(new KeyColumnUsage().withColumnName(columns.get(i))
+                    .withConstraintCatalog("").withConstraintSchema(table.schema).withConstraintName(constraintName).withOrdinalPosition(i + 1)
+                    .withTableCatalog("").withTableSchema(table.schema).withTableName(table.name));
+            }
+        }
+
+        private static String constraintName(ParsedTable table, ParsedKey key)
+        {
+            return "KEY_" + table.name + "_" + key.name();
+        }
+
+        private static String lower(String name)
+        {
+            return name.toLowerCase(Locale.ROOT);
+        }
+
+        /** A column as MySQL 8 reports it in information_schema.COLUMNS, and as MySQLDatabase and XMLGenerator export it. */
+        private static Column column(ParsedTable table, ParsedColumn c, int position)
+        {
+            Integer n = c.args.isEmpty() ? null : integerOrNull(c.args.getFirst());
+            String dataType;
+            int length = 0;
+            int precision = 0;
+            int scale = 0;
+            switch (c.type) {
+                // MySQLTableDefinition: the type, "unsigned" and the display width MySQL 8 still prints (tinyint(1) only).
+                case "tinyint" -> {
+                    dataType = integerType(c);
+                    precision = 3;
+                }
+                case "smallint" -> {
+                    dataType = integerType(c);
+                    precision = 5;
+                }
+                case "mediumint" -> {
+                    dataType = integerType(c);
+                    precision = 7;
+                }
+                case "int" -> {
+                    dataType = integerType(c);
+                    precision = 10;
+                }
+                case "bigint" -> {
+                    dataType = integerType(c);
+                    precision = c.unsigned ? 20 : 19;
+                }
+                case "decimal" -> {
+                    dataType = "decimal";
+                    precision = n == null ? 10 : n;
+                    scale = c.args.size() > 1 ? Objects.requireNonNull(integerOrNull(c.args.get(1)), "decimal scale") : 0;
+                }
+                case "double" -> {
+                    dataType = "double";
+                    precision = 22;
+                }
+                case "float" -> {
+                    dataType = "float";
+                    precision = 12;
+                }
+                case "bit" -> {
+                    dataType = "bit";
+                    precision = n == null ? 1 : n;
+                }
+                case "datetime", "timestamp", "time" -> {
+                    dataType = c.type;
+                    precision = n == null ? 0 : n;
+                }
+                case "varchar", "char", "binary", "varbinary" -> {
+                    if (n == null) {
+                        throw new MySqlDdlException(table.location() + ": column " + c.name + " " + c.type + " has no length");
+                    }
+                    dataType = c.type;
+                    length = n;
+                }
+                case "text" -> {
+                    dataType = "text";
+                    length = 65535;
+                }
+                case "mediumtext" -> {
+                    dataType = "mediumtext";
+                    length = 16777215;
+                }
+                case "longtext", "longblob" -> {
+                    dataType = c.type;
+                    length = -1;
+                }
+                case "enum" -> {
+                    dataType = "enum(" + String.join(",", c.args) + ")";
+                    length = c.args.stream().mapToInt(literal -> MySqlLexer.unquoteString(literal).length()).max().orElse(0);
+                }
+                case "date", "json" -> dataType = c.type;
+                default -> throw new MySqlDdlException(table.location() + ": column " + c.name + " has the type " + c.type + ", which the reader does not support");
+            }
+            Column column = new Column().withTableCatalog("").withTableSchema(table.schema).withTableName(table.name).withColumnName(c.name)
+                .withDataType(dataType).withCharacterMaximumLength(length).withNumericPrecision(precision).withNumericScale(scale)
+                .withOrdinalPosition(position).withIsNullable(c.nullable).withColumnDefault(c.defaultValue).withComment(c.comment).withHidden(false).withReadonly(false);
+            if (c.type.equals("enum")) {
+                // The user type MySQLDatabase gives an ENUM column; MySqlSnapshotDatabase declares the enum under it.
+                column.withUdtSchema(table.schema).withUdtName(table.name + "_" + c.name);
+            }
+            if (c.autoIncrement) {
+                column.withIsIdentity(true).withIdentityGeneration(IdentityGeneration.BY_DEFAULT);
+            }
+            if (c.generated != null) {
+                column.withIsGenerated(true).withGenerationExpression(c.generated).withGenerationOption(c.generationOption);
+            }
+            return column;
+        }
+
+        private static String integerType(ParsedColumn c)
+        {
+            return c.type + (c.unsigned ? "unsigned" : "") + (c.args.isEmpty() ? "" : "(" + c.args.getFirst() + ")");
+        }
+
+        private static @Nullable Integer integerOrNull(String value)
+        {
+            try {
+                return Integer.valueOf(value);
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+    }
+}

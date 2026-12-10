@@ -1,0 +1,82 @@
+# MySQL reader rules
+
+`MySqlDdlReader` does not parse SQL in general. It reads MySQL's own canonical `SHOW CREATE TABLE` and `SHOW CREATE VIEW` output, as `MySqlSchemaDumper` writes it, and builds jOOQ's information_schema model from it. The model must equal what jOOQ's `XMLGenerator` exports from the live database through `MySQLDatabase`, so that the generated Java is the same as when jOOQ reads the database itself.
+
+What the reader encodes is therefore not a grammar but two sets of facts:
+
+- what MySQL reports in `information_schema` for what `SHOW CREATE` prints;
+- which of that `MySQLDatabase` reads, and how it filters and names it.
+
+Every rule below was found by diffing the reader's model against a live `XMLGenerator` export of the same database. The drift suite in `testing/testing-jooq-schema-snapshot-mysql` keeps them true: it dumps a fixture schema that has one of each construct, on MySQL 8.4 and on the newest MySQL 9, and compares the reader's model and the generated Java with jOOQ's live result. A rule that changes with a MySQL or jOOQ release fails that suite. The Gradle plugin's `verifyJooqSnapshot` task, added with the plugin, is meant to run the same check against a consumer's own schema.
+
+## Input
+
+- A file holds any number of statements. A statement ends with `;` at the end of a line.
+- An object's schema comes from its qualified name (`` CREATE TABLE `app`.`orders` ``), else from the last `` USE `app`; `` in the file, else from a file name `<schema>.<object>.sql`. The dumper always qualifies names, so each statement stands alone.
+- Comment lines above a statement are kept with it. Lines starting with the view column header marker (`-- @jooq-column `) belong to the `CREATE VIEW` below them; above anything else they fail. A line with the marker of the library's unpublished first versions (`-- @column `) fails and asks for a fresh export.
+- CRLF line ends read like LF, for checkouts with `core.autocrlf`.
+- Version comments such as `/*!80000 INVISIBLE */` are unwrapped.
+- Anything the reader does not recognize fails with a `MySqlDdlException` naming the file and line, so a new construct fails the build instead of generating something wrong.
+- Splitting and parsing are separate stages (`MySqlStatementSplitter`, then the parser), so another input format, such as `mysqldump --no-data` output, can be added as a second splitter.
+
+## Types
+
+- `data_type` is the base type, then `unsigned`, then the display width MySQL 8 still prints, all without spaces: `bigintunsigned`, `tinyint(1)`, `intunsigned`. `MySQLDatabase` reads it that way, and the `tinyint(1)` display width is what a `BOOLEAN` forced type matches.
+- `decimal(p,s) unsigned` reports plain `decimal`.
+- Precision and length are MySQL's fixed values: `tinyint` 3, `smallint` 5, `mediumint` 7, `int` 10, `bigint` 19 (20 unsigned), `double` 22, `float` 12, `bit(n)` n, `decimal(p,s)` p and s (10 and 0 without arguments), `datetime(n)`, `timestamp(n)` and `time(n)` n, `char(n)`, `varchar(n)`, `binary(n)` and `varbinary(n)` n, `text` 65535, `mediumtext` 16777215, `longtext` and `longblob` -1, and an `enum` the length of its longest literal.
+- Supported types: the integer types, `decimal`, `double`, `float`, `bit`, `date`, `datetime`, `timestamp`, `time`, `char`, `varchar`, `binary`, `varbinary`, `text`, `mediumtext`, `longtext`, `longblob`, `json` and `enum`. Any other type (`set`, `year`, `blob`, the spatial types) fails.
+
+## Columns
+
+- `NOT NULL` makes a column not nullable; anything else is nullable.
+- `AUTO_INCREMENT` is an identity column, generated `BY DEFAULT`.
+- Defaults are stored as `information_schema.COLUMNS.COLUMN_DEFAULT` stores them:
+  - a quoted literal is its value, unquoted, for numbers too (`DEFAULT '0'` is `0`);
+  - `DEFAULT NULL` and no default are no default;
+  - `CURRENT_TIMESTAMP(n)` and bit literals (`b'0'`) are kept verbatim;
+  - an expression default `(json_object(_utf8mb4'a',json_array()))` is the text inside the parentheses, with every `'` escaped as `\'`.
+- A generated column keeps its expression, escaped the same way, and its `VIRTUAL` or `STORED`.
+- A column's `COMMENT '…'` is its comment; a column without one has the empty comment, as live.
+- Table and column comments are kept verbatim, leading and trailing spaces included, in a table, in a view column that inherits its table column's comment, and in a view column header. `MySQLDatabase` reads them that way and the generated Java keeps the spaces. jOOQ's `MiniJAXB.unmarshal` trims every string it reads back from `XMLGenerator`'s XML (`StringAdapter` calls `String.trim()`), so the drift check puts the spaces back into its live model from `information_schema` (`MySqlLiveComments`) before it compares.
+- `CHARACTER SET`, `COLLATE`, `ON UPDATE`, `INVISIBLE` and `ZEROFILL` are read past; jOOQ does not use them.
+
+## Enums
+
+- An ENUM column's `data_type` is its full type, `enum('A','B')`, and its user type is `<schema>.<table>_<column>`, the name `MySQLDatabase` gives the generated enum.
+- jOOQ's information_schema format has no element for enum literals and the open-source `XMLDatabase` declares no enums, so `MySqlSnapshotDatabase` declares one enum per such column, parsing the literals from the data type the way `MySQLDatabase` does.
+- jOOQ's `XMLGenerator` export of a live database loses the literals; `MySqlEnumColumns` puts them back from `information_schema.COLUMNS` before the drift check compares the two models.
+
+## Keys and constraints
+
+- Primary and unique keys become constraints named `KEY_<table>_<key name>` (`KEY_orders_PRIMARY`), sorted by name case-insensitively.
+- A unique key with a functional key part is left out: `MySQLDatabase` does not see its columns.
+- A foreign key resolves its referenced columns to the referenced table's primary or unique key, which must be among the files read. A foreign key into a table outside them, or onto columns that are no primary or unique key, is left out with a warning, as `MySQLDatabase` leaves it out.
+- `ON DELETE` and `ON UPDATE` default to `NO ACTION`.
+- Check constraints keep their clause, escaped like expression defaults.
+- Schemas, tables, constraints and indexes have the empty comment, unless the table has a `COMMENT='…'`. `MySQLDatabase` reads no index comment.
+
+## Indexes
+
+- An index named like one of the table's foreign key or check constraints (the index MySQL creates behind a foreign key) is no index for jOOQ.
+- An index with a functional key part is skipped entirely.
+- `FULLTEXT` and `SPATIAL` indexes are kept.
+- Indexes are sorted by name case-insensitively, and `DESC` key parts are descending. A prefix length (`` `note`(20) ``) is read past.
+
+## Views
+
+- A view's definition is `` create view `<name>` as <select> ``, the select as `information_schema.VIEWS` stores it, which qualifies every table with its schema. `SHOW CREATE VIEW` leaves out the view's own schema, so the dumper puts the `information_schema.VIEWS` text after `AS`.
+- A view's column types are not in its DDL. The reader takes them from the view column header when there is one, and fails when the header's column names differ from the select's top-level aliases.
+- Without a header, a plain projection of one table (`` select `app`.`orders`.`id` AS `id`, … from `app`.`orders` ``) takes the types of its table's columns, which must be among the files read. Three MySQL quirks apply: a view column over an `AUTO_INCREMENT` column reports `DEFAULT 0` and is no identity, a view column over a generated column is no generated column, and a view column reports the comment of the table column it selects.
+- Any other view without a header fails, and the message names the header lines to add and the `information_schema.COLUMNS` query that gives them.
+- The header payload is MySQL's own column definition, built from `information_schema.COLUMNS` (`COLUMN_TYPE`, `IS_NULLABLE`, `COLUMN_DEFAULT`, `COLUMN_COMMENT`), so the reader reads it with the same column parser as a table's columns.
+
+## Loading the snapshot into a server
+
+The snapshot is ordered by name, not by foreign key dependencies, the way `mysqldump` orders tables. Load it with `SET FOREIGN_KEY_CHECKS = 0`, as a `mysqldump` file does. Tables come before views, and a view over another view is ordered by name only, so a view that selects from a later view does not load in file order.
+
+## Known gaps
+
+- Routines, triggers and events are not read; jOOQ's generated table code does not need them, and the dumper does not write them.
+- Partitioning and table options other than the comment are read past.
+- Reading `XMLGenerator`'s XML back trims every string of the live model, not only comments. The drift check puts back only the comments' spaces, so a column default or a generation expression that starts or ends with whitespace still shows as a false difference in the model comparison; the generated Java comparison is not affected.
+- The reader copies jOOQ's and MySQL's behavior, not MySQL's semantics. When either changes, the drift check fails, and the rule has to follow.
