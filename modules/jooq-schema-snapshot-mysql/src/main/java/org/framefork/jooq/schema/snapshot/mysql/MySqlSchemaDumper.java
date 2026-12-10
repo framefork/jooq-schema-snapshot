@@ -11,6 +11,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.SortedSet;
+import java.util.TreeSet;
 import java.util.regex.Pattern;
 import org.framefork.jooq.schema.snapshot.DumpOptions;
 import org.framefork.jooq.schema.snapshot.SchemaDumper;
@@ -209,6 +211,21 @@ public final class MySqlSchemaDumper implements SchemaDumper
                 return requireValue(rs.getString(1), "VIEW_DEFINITION of " + schema + "." + view);
             }
         }
+    }
+
+    /**
+     * The qualified names ({@code schema.name}) of the tables and views of the schemas, the objects {@link #dump} dumps when no include or exclude
+     * pattern applies, from {@code information_schema.TABLES} only.
+     */
+    public static SortedSet<String> objectNames(Connection connection, List<String> schemas) throws SQLException
+    {
+        SortedSet<String> names = new TreeSet<>();
+        for (String schema : schemas) {
+            for (DumpedObject object : objects(connection, schema)) {
+                names.add(object.schema() + "." + object.name());
+            }
+        }
+        return names;
     }
 
     private static List<DumpedObject> objects(Connection connection, String schema) throws SQLException

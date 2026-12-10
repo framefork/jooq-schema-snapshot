@@ -1,0 +1,191 @@
+package org.framefork.jooq.schema.snapshot.gradle.internal;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import org.framefork.jooq.schema.snapshot.SnapshotDialect;
+import org.framefork.jooq.schema.snapshot.SnapshotXMLDatabase;
+import org.gradle.api.GradleException;
+import org.jooq.codegen.GenerationTool;
+import org.jooq.codegen.JavaGenerator;
+import org.jooq.codegen.XMLGenerator;
+import org.jooq.meta.jaxb.Configuration;
+import org.jooq.meta.jaxb.Database;
+import org.jooq.meta.jaxb.Generator;
+import org.jooq.meta.jaxb.Logging;
+import org.jooq.meta.jaxb.OnError;
+import org.jooq.meta.jaxb.Property;
+import org.jooq.meta.jaxb.SchemaMappingType;
+import org.jooq.meta.jaxb.Target;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * Merges the consumer's jOOQ generator configuration with what the plugin owns: the {@code Database}, the target, the JDBC connection. Every method
+ * reads the consumer's file anew, so the configurations never share a mutable JAXB object.
+ *
+ * <ul>
+ *   <li>{@link #snapshotJava}: the consumer's configuration on the dialect's snapshot {@code Database} with {@code scripts} set; no JDBC.</li>
+ *   <li>{@link #liveJava}: the same on jOOQ's live {@code Database}, for the drift check; the caller hands the connection to {@link GenerationTool}.</li>
+ *   <li>{@link #liveModel}: neutral settings on the live {@code Database} for {@code XMLGenerator}: unsigned types kept, no forced types, no
+ *       naming strategy, only the schemas and the objects the dump holds.</li>
+ * </ul>
+ */
+final class CodegenConfigurations
+{
+
+    private final SnapshotDialect dialect;
+    private final @Nullable Path consumerConfiguration;
+    private final Path basedir;
+
+    CodegenConfigurations(SnapshotDialect dialect, @Nullable Path consumerConfiguration, Path basedir)
+    {
+        this.dialect = dialect;
+        this.consumerConfiguration = consumerConfiguration;
+        this.basedir = basedir;
+    }
+
+    /** The consumer's configuration for generating from the snapshot. */
+    Configuration snapshotJava(Path snapshot, List<String> schemas, String packageName, Path target) throws IOException
+    {
+        Configuration configuration = javaConfiguration(schemas, packageName, target);
+        Database database = configuration.getGenerator().getDatabase();
+        database.setName(dialect.snapshotDatabaseClass());
+        database.getProperties().removeIf(property -> SnapshotXMLDatabase.SCRIPTS_PROPERTY.equals(property.getKey()));
+        database.getProperties().add(new Property().withKey(SnapshotXMLDatabase.SCRIPTS_PROPERTY).withValue(snapshot.toAbsolutePath().toString()));
+        return configuration;
+    }
+
+    /**
+     * The consumer's configuration on the live database.
+     *
+     * @param notDumped a regular expression of the objects the dump left out, excluded here too, or {@code null}
+     */
+    Configuration liveJava(List<String> schemas, @Nullable String notDumped, String packageName, Path target) throws IOException
+    {
+        Configuration configuration = javaConfiguration(schemas, packageName, target);
+        Database database = configuration.getGenerator().getDatabase();
+        database.setName(dialect.liveDatabaseClass());
+        database.getProperties().removeIf(property -> SnapshotXMLDatabase.SCRIPTS_PROPERTY.equals(property.getKey()));
+        database.setExcludes(either(database.getExcludes(), notDumped));
+        return configuration;
+    }
+
+    /**
+     * Neutral settings for {@code XMLGenerator} on the live database, so the model compares with the reader's model of the dump, which no consumer
+     * setting filters either.
+     *
+     * @param schemas the schemas the dump holds
+     * @param notDumped a regular expression of the objects the dump left out, or {@code null}
+     */
+    Configuration liveModel(List<String> schemas, @Nullable String notDumped, Path target) throws IOException
+    {
+        Configuration consumer = load();
+        return new Configuration()
+            .withLogging(consumer.getLogging() != null ? consumer.getLogging() : Logging.WARN)
+            .withOnError(consumer.getOnError() != null ? consumer.getOnError() : OnError.FAIL)
+            .withBasedir(basedir.toString())
+            .withGenerator(new Generator()
+                .withName(XMLGenerator.class.getName())
+                .withDatabase(new Database()
+                    .withName(dialect.liveDatabaseClass())
+                    .withUnsignedTypes(true)
+                    .withIncludes(".*")
+                    .withExcludes(notDumped)
+                    .withSchemata(schemas.stream().map(schema -> new SchemaMappingType().withInputSchema(schema)).toList()))
+                .withTarget(new Target().withPackageName("snapshot").withDirectory(target.toAbsolutePath().toString()).withClean(true)));
+    }
+
+    private Configuration javaConfiguration(List<String> schemas, String packageName, Path target) throws IOException
+    {
+        Configuration configuration = load();
+        configuration.setJdbc(null);
+        if (configuration.getLogging() == null) {
+            configuration.setLogging(Logging.WARN);
+        }
+        if (configuration.getOnError() == null) {
+            configuration.setOnError(OnError.FAIL);
+        }
+        if (configuration.getBasedir() == null) {
+            configuration.setBasedir(basedir.toString());
+        }
+        Generator generator = configuration.getGenerator();
+        if (generator == null) {
+            generator = new Generator();
+            configuration.setGenerator(generator);
+        }
+        requireJavaGenerator(generator);
+        Database database = generator.getDatabase();
+        if (database == null) {
+            database = new Database();
+            generator.setDatabase(database);
+        }
+        if (database.getSchemata().isEmpty() && isBlank(database.getInputSchema())) {
+            database.setSchemata(schemas.stream().map(schema -> new SchemaMappingType().withInputSchema(schema)).toList());
+        }
+        Target generatorTarget = generator.getTarget();
+        if (generatorTarget == null) {
+            generatorTarget = new Target();
+            generator.setTarget(generatorTarget);
+        }
+        generatorTarget.setPackageName(packageName);
+        generatorTarget.setDirectory(target.toAbsolutePath().toString());
+        generatorTarget.setClean(true);
+        return configuration;
+    }
+
+    /** Whether the consumer's configuration names its own schemas, so the plugin's {@code schemas} do not apply to the generated code. */
+    boolean namesSchemas() throws IOException
+    {
+        Generator generator = load().getGenerator();
+        Database database = generator != null ? generator.getDatabase() : null;
+        return database != null && (!database.getSchemata().isEmpty() || !isBlank(database.getInputSchema()));
+    }
+
+    private void requireJavaGenerator(Generator generator)
+    {
+        String name = generator.getName();
+        if (isBlank(name)) {
+            generator.setName(JavaGenerator.class.getName());
+            return;
+        }
+        Class<?> generatorClass;
+        try {
+            generatorClass = Class.forName(name, false, Thread.currentThread().getContextClassLoader());
+        } catch (ClassNotFoundException e) {
+            throw new GradleException("The jOOQ codegen configuration names the generator " + name + ", which is not on the classpath; add its artifact to jooqSchemaSnapshotTooling.", e);
+        }
+        if (!JavaGenerator.class.isAssignableFrom(generatorClass)) {
+            throw new GradleException("The jOOQ codegen configuration names the generator " + name + ", which is no " + JavaGenerator.class.getName()
+                + "; jooq-schema-snapshot generates Java with JavaGenerator or a subclass of it.");
+        }
+    }
+
+    private Configuration load() throws IOException
+    {
+        if (consumerConfiguration == null) {
+            return new Configuration();
+        }
+        try (InputStream in = Files.newInputStream(consumerConfiguration)) {
+            return GenerationTool.load(in);
+        }
+    }
+
+    private static @Nullable String either(@Nullable String pattern, @Nullable String other)
+    {
+        if (isBlank(pattern)) {
+            return other;
+        }
+        if (isBlank(other)) {
+            return pattern;
+        }
+        return "(?:" + pattern + ")|(?:" + other + ")";
+    }
+
+    private static boolean isBlank(@Nullable String value)
+    {
+        return value == null || value.isBlank();
+    }
+
+}

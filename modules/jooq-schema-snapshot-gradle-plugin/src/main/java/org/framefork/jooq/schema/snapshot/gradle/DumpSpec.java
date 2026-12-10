@@ -1,0 +1,26 @@
+package org.framefork.jooq.schema.snapshot.gradle;
+
+import org.gradle.api.provider.ListProperty;
+import org.gradle.api.provider.MapProperty;
+import org.gradle.api.provider.Property;
+
+/** {@code jooqSchemaSnapshot { dump { } }}: what to dump and how, the dumper's {@code DumpOptions}. Both the export and the verify task dump with them. */
+public abstract class DumpSpec
+{
+
+    /** Regular expressions matched against the whole {@code schema.object}. Empty, the default, means every table and view of the schemas. */
+    public abstract ListProperty<String> getIncludes();
+
+    /** Regular expressions matched against the whole {@code schema.object}, applied after the includes, such as {@code app\.flyway_schema_history}. */
+    public abstract ListProperty<String> getExcludes();
+
+    /**
+     * Which views get a view column header: {@code always} (the default), {@code when-needed} (only views the reader cannot type from the select
+     * alone) or {@code never}.
+     */
+    public abstract Property<String> getViewColumnHeader();
+
+    /** Dialect-specific switches, keyed {@code <dialect>.<name>}, such as {@code mysql.stripTableOptions}. An unknown key fails the task. */
+    public abstract MapProperty<String, String> getDialectOptions();
+
+}

@@ -2,6 +2,9 @@ package org.framefork.jooq.schema.snapshot;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.List;
+import java.util.SortedSet;
+import java.util.TreeSet;
 import org.jooq.util.xml.jaxb.InformationSchema;
 
 /**
@@ -36,6 +39,23 @@ public interface SnapshotDialect
      */
     default void completeLiveModel(InformationSchema liveModel, Connection connection) throws SQLException
     {
+    }
+
+    /**
+     * The qualified names ({@code schema.name}) of every object the dumper dumps from these schemas when no include or exclude pattern applies. The
+     * drift check leaves the objects the patterns exclude out of jOOQ's live side with it.
+     *
+     * <p>The default dumps the schemas and splits the dump into statements, which works for any dialect but reads every object's definition, and
+     * fails on an object that cannot be dumped. A dialect should override it with a query of its catalog.
+     */
+    default SortedSet<String> objectNames(Connection connection, List<String> schemas) throws SQLException
+    {
+        String dump = dumper().dump(connection, DumpOptions.builder().schemas(schemas).viewColumnHeader(ViewColumnHeader.Mode.NEVER).build());
+        SortedSet<String> names = new TreeSet<>();
+        for (SnapshotStatement statement : reader().statements("objects.sql", dump)) {
+            names.add(statement.qualifiedName());
+        }
+        return names;
     }
 
 }

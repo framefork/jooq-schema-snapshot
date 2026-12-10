@@ -2,7 +2,7 @@
 
 Dump your database schema into one SQL file, commit it, and generate jOOQ classes from it. Compiling then needs no database and no Docker.
 
-> **Status: under development, not released.** The repository so far holds the dialect-neutral core (`org.framefork:jooq-schema-snapshot`) and the MySQL dialect (`org.framefork:jooq-schema-snapshot-mysql`). The Gradle plugin comes next; the sections that depend on it say so. Nothing is published to Maven Central yet.
+> **Status: under development, not released.** The repository holds the dialect-neutral core (`org.framefork:jooq-schema-snapshot`), the MySQL dialect (`org.framefork:jooq-schema-snapshot-mysql`) and the Gradle plugin (`org.framefork.jooq-schema-snapshot`). Nothing is published to Maven Central yet; a local build installs `0.1.0-SNAPSHOT` with `./gradlew publishToMavenLocal`.
 
 This project is not affiliated with jOOQ or Data Geekery GmbH. "jOOQ" is their trademark, used here to say what the library works with.
 
@@ -15,14 +15,14 @@ jOOQ generates its classes from a schema, and it has two ways to do that without
 
 Generating from a live database on every build needs Docker or a database server for every compile, which is what the two options above exist to avoid.
 
-This library takes a third way. A dialect's dumper writes the schema as plain, canonical SQL, as the database itself prints it: one schema-qualified statement per table and view, in a stable order. That file is small enough to review, and a new column is a one-line diff. The dialect's reader turns exactly that SQL into jOOQ's information_schema model, following the rules jOOQ applies when it reads the live database, so the generated code is the same as jOOQ would generate from the database itself. A drift check, which comes with the Gradle plugin, is meant to prove that on every build that can start the database; the core module already holds its comparisons.
+This library takes a third way. A dialect's dumper writes the schema as plain, canonical SQL, as the database itself prints it: one schema-qualified statement per table and view, in a stable order. That file is small enough to review, and a new column is a one-line diff. The dialect's reader turns exactly that SQL into jOOQ's information_schema model, following the rules jOOQ applies when it reads the live database, so the generated code is the same as jOOQ would generate from the database itself. A drift check proves that on every build that can start the database.
 
 ## How it works
 
 1. **Dump.** The dumper connects to a database that holds the schema: a throwaway container from your image, optionally migrated first, or an existing database. It writes the snapshot `.sql`.
 2. **Commit.** The snapshot goes into the repository next to the migration that changed it.
 3. **Generate.** jOOQ's code generator reads the snapshot through the dialect's snapshot `Database` (`SnapshotXMLDatabase` and its subclasses). No database, no temporary file: the reader's model goes to jOOQ in memory.
-4. **Verify** (comes with the Gradle plugin). In CI, a fresh dump is compared with the committed snapshot, and the reader's result with what jOOQ reads from the live database, both as a model and as generated Java. A difference fails the build.
+4. **Verify.** In CI, a fresh dump is compared with the committed snapshot, and the reader's result with what jOOQ reads from the live database, both as a model and as generated Java. A difference fails the build.
 
 The core module defines the pieces every dialect shares:
 
@@ -56,11 +56,114 @@ A PostgreSQL dialect is planned as a separate module with its own dumper and rea
 
 ## Installation
 
-Added with the Gradle plugin.
+The plugin is published to Maven Central, not to the Gradle Plugin Portal, so `pluginManagement` needs `mavenCentral()`:
+
+```kotlin
+// settings.gradle.kts
+pluginManagement {
+    repositories {
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+```
+
+```kotlin
+// build.gradle.kts
+plugins {
+    `java-library`
+    id("org.framefork.jooq-schema-snapshot") version "0.1.0"
+}
+
+repositories {
+    mavenCentral() // the workers resolve jOOQ, the dialect, the JDBC driver, Flyway and Testcontainers from the project's repositories
+}
+
+dependencies {
+    api("org.jooq:jooq:3.21.10") // the jOOQ the generated code compiles against; the plugin generates with the same version
+}
+```
+
+### Trying a local build
+
+`./gradlew publishToMavenLocal` installs `0.1.0-SNAPSHOT` into `~/.m2`. To use it from a consumer, add `mavenLocal()` with a content filter, so nothing else resolves from `~/.m2`. The plugin marker, the artifact Gradle resolves the plugin id through, has its own group, `org.framefork.jooq-schema-snapshot`, so a filter on `org.framefork` alone misses it:
+
+```kotlin
+// settings.gradle.kts
+pluginManagement {
+    repositories {
+        mavenLocal {
+            content {
+                includeModule("org.framefork", "jooq-schema-snapshot-gradle-plugin")
+                includeModule("org.framefork.jooq-schema-snapshot", "org.framefork.jooq-schema-snapshot.gradle.plugin") // the plugin marker
+            }
+        }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+```
+
+The workers resolve the core and the dialect from the project's repositories, so those need `mavenLocal()` as well:
+
+```kotlin
+repositories {
+    mavenLocal {
+        content {
+            includeModule("org.framefork", "jooq-schema-snapshot")
+            includeModule("org.framefork", "jooq-schema-snapshot-mysql")
+        }
+    }
+    mavenCentral()
+}
+```
+
+Requirements: Java 21 or newer for the Gradle daemon, Gradle 9 (the suite runs on 9.6.1; older 9.x releases are not tested yet), jOOQ 3.21 (the open-source edition; a commercial edition's group should work through `jooqGroup`, untested), and Docker for the export and verify tasks with the default database source.
+
+The plugin jar holds no jOOQ and no database tooling. Each task runs its work in an isolated class loader with the jOOQ version found on the source set's `compileClasspath`, so the generated code always comes from the jOOQ it compiles against. Gradle puts the build script's own classpath behind that worker classpath in the same class loader, so a jOOQ there (from another plugin, or build logic) does not win; the worker checks the version once more before it generates.
 
 ## Quick start
 
-Added with the Gradle plugin.
+A MySQL schema created by Flyway migrations, the most common setup:
+
+```kotlin
+jooqSchemaSnapshot {
+    dialect = "mysql"
+    packageName = "com.example.app.jooq"
+    migrations {
+        flyway {
+            locations.from(layout.projectDirectory.dir("src/main/resources/db/migration"))
+        }
+    }
+    dump {
+        excludes = listOf(".*\\.flyway_schema_history")
+    }
+}
+```
+
+Without `migrations { }` nothing is migrated, and the dump is of whatever the database holds, for example an image built with the schema in it:
+
+```kotlin
+jooqSchemaSnapshot {
+    dialect = "mysql"
+    packageName = "com.example.app.jooq"
+    database {
+        testcontainers {
+            image = "registry.example.com/app-db-with-schema:2026-12-01"
+        }
+    }
+}
+```
+
+Then:
+
+```shell
+./gradlew exportJooqSnapshot          # starts MySQL in Docker, migrates, writes src/main/jooq/schema.sql; commit it
+./gradlew compileJava                 # generateJooqFromSnapshot runs first, with no database and no Docker
+./gradlew verifyJooqSnapshot          # the drift check, also part of ./gradlew check
+```
+
+A build without Docker runs `./gradlew build -x test`: `check` then leaves `verifyJooqSnapshot` out.
 
 ## The snapshot file
 
@@ -118,43 +221,233 @@ try (Connection connection = DriverManager.getConnection(url, user, password)) {
 | `viewColumnHeader` | `ALWAYS` | Which views get a view column header, see above. |
 | `mysql.stripTableOptions` | `false` | Leaves `ENGINE=`, `DEFAULT CHARSET=`, `COLLATE=` and `ROW_FORMAT=` out of every `CREATE TABLE`, for teams whose servers differ in those defaults. The table comment stays. jOOQ's generated code does not use them. An unknown dialect option fails. |
 
+With the Gradle plugin, the same options go into `jooqSchemaSnapshot { }`, and `exportJooqSnapshot` and `verifyJooqSnapshot` both dump with them, so the verify task's dump compares byte for byte with the committed file:
+
+```kotlin
+jooqSchemaSnapshot {
+    schemas = listOf("app", "app_reporting")
+    dump {
+        includes = listOf("app\\..*", "app_reporting\\.report_.*")
+        excludes = listOf("app\\.flyway_schema_history")
+        viewColumnHeader = "when-needed" // always | when-needed | never
+        dialectOptions.put("mysql.stripTableOptions", "true")
+    }
+}
+```
+
+A dump that holds no table and no view fails, because an empty snapshot would generate an empty jOOQ schema without complaint.
+
 The file is written through a sibling `.<name>.partial` file and moved over the target once complete, so a failed dump leaves the old snapshot as it was.
 
 The MySQL connection needs to see every view definition of the dumped schemas: `SELECT` and `SHOW VIEW` on them. A root connection to a throwaway container has both; for an existing database, a read-only user with those two privileges is enough.
 
 ## Database source
 
-Added with the Gradle plugin.
+`database { }` holds exactly one source. Configuring both fails: when both blocks are there, while the build script is evaluated; when the JDBC URL is set through `database.jdbc.url` next to a `testcontainers { }` block, when the task graph is calculated.
+
+**Testcontainers** (`database { testcontainers { } }`, the default): a throwaway database from an image, started for every run and stopped after it. The dump then depends only on the image and the migrations, which makes `verifyJooqSnapshot` cacheable.
+
+| Property | Default | Notes |
+| --- | --- | --- |
+| `image` | the dialect's image, `mysql:8.4` | Pin a patch tag or a digest: the tag is part of the cache key, so a floating tag lets a cached verify result go stale. A prebuilt image with the schema in it works too. |
+| `tmpfs` | `true` | Mounts the data directory on tmpfs. |
+| `databaseName`, `username`, `password` | Testcontainers' defaults (`test`) | A prebuilt image needs the ones baked into it. |
+| `env`, `command`, `labels` | empty; the label `framefork.jooq-schema-snapshot=<task name>` is always set | `command` replaces the image's command, such as server flags. |
+| `startupTimeout` | Testcontainers' default | |
+
+The dumper connects as the privileged user (MySQL: root, with the container's password), because the application user may not see every view definition.
+
+**JDBC** (`database { jdbc { } }`): an existing database by URL, such as a local development database or a CI service container. It needs neither Docker nor Testcontainers: the plugin adds no Testcontainers to the worker classpath for this source and never loads it.
+
+```kotlin
+jooqSchemaSnapshot {
+    dialect = "mysql"
+    database {
+        jdbc {
+            url = "jdbc:mysql://localhost:3306/app"
+            username = "schema_reader"
+            password = providers.environmentVariable("SCHEMA_READER_PASSWORD")
+        }
+    }
+    verify {
+        addToCheck = false // a database the build does not own should not decide whether check passes
+    }
+}
+```
+
+| Property | Default | Notes |
+| --- | --- | --- |
+| `url` | none, required | |
+| `username`, `password` | none | Pass the password from an environment variable or a Gradle property, never as a literal: a literal lands in the configuration cache. |
+| `privilegedUsername`, `privilegedPassword` | `username`, `password` | The dumper's user, which must see every view definition (MySQL: `SELECT` and `SHOW VIEW` on the dumped schemas). |
+| `allowMigrations` | `false` | With migrations configured, the tasks fail unless this is `true`, because the migrations would change whatever database the URL points at. |
+
+With no migrations the tasks only read, so a read-only user is enough. `verifyJooqSnapshot` is never cached and never up to date with this source: the database's state is no task input. The dump of a long-lived database can hold objects no migration creates; `dump { excludes }` keeps them out of the snapshot.
 
 ## Migrations (optional)
 
-Added with the Gradle plugin.
+None by default. Every block is optional, and a block runs only when it is configured. Configured blocks run in this order, each as the application user: Flyway, then the SQL scripts, then the custom runner.
+
+```kotlin
+jooqSchemaSnapshot {
+    migrations {
+        flyway {
+            locations.from(layout.projectDirectory.dir("db/migration")) // without any, src/main/resources/db/migration
+            table = "flyway_schema_history"
+            defaultSchema = "app"
+            schemas = listOf("app")
+            outOfOrder = true
+            validateOnMigrate = false
+            properties.put("flyway.placeholders.env", "test") // any flyway.* key
+        }
+        sqlScripts {
+            scripts.from(layout.projectDirectory.dir("db/after-migrations"))
+        }
+        custom {
+            runnerClass = "com.example.LiquibaseRunner"
+            properties.put("changelog", "db/changelog.xml")
+        }
+    }
+}
+
+dependencies {
+    jooqSchemaSnapshotTooling(project(":db-migration-runner")) // the custom runner's classes
+}
+```
+
+- **Flyway**: the block runs as soon as it is there, even empty. Its `locations` default to `src/main/resources/db/migration`, and once you name one, only the named ones run. Every property maps to Flyway's `flyway.*` configuration key, and `properties` takes any other key, so the plugin mirrors none of Flyway's API. Unset properties are left to Flyway. The plugin adds `flyway-core` and the dialect's Flyway module to the worker classpath only when the block is configured.
+- **SQL scripts**: run when there is at least one script. Files, and the `.sql` files directly in the given directories, run ordered by file name, each file as one JDBC `execute`. MySQL connections allow several statements per file.
+- **Custom**: runs when `runnerClass` is set. A class implementing `org.framefork.jooq.schema.snapshot.migration.MigrationRunner` with a public no-arg constructor, from the `jooqSchemaSnapshotTooling` configuration. It gets the JDBC URL and credentials of the application user, the `schemas`, the project directory and its `properties`. A Liquibase runner, or the application's own migration code, plugs in here. Its `properties` are task inputs as strings only: a file they name, such as a changelog, is no input, so a change to it does not make a cached `verifyJooqSnapshot` run again.
+
+The worker classpath follows the build's versions through `jooqSchemaSnapshotTooling`: the plugin adds Flyway, the JDBC driver and Testcontainers at versions it is tested with, but only as preferred versions, so a platform wins:
+
+```kotlin
+dependencies {
+    jooqSchemaSnapshotTooling(platform("org.springframework.boot:spring-boot-dependencies:4.1.0"))
+}
+```
 
 ## Generator configuration
 
-Added with the Gradle plugin.
+The generator settings (forced types, `unsignedTypes`, includes and excludes, the `<generate>` flags, the naming strategy) live in a jOOQ configuration XML file, jOOQ's own format, which the worker reads with the build's jOOQ. The plugin mirrors none of jOOQ's settings, and the same file works with jOOQ's own codegen plugins.
+
+```kotlin
+jooqSchemaSnapshot {
+    codegenConfiguration = layout.projectDirectory.file("src/main/jooq/codegen.xml")
+}
+```
+
+```xml
+<configuration xmlns="http://www.jooq.org/xsd/jooq-codegen-3.21.0.xsd">
+  <generator>
+    <database>
+      <includes>.*</includes>
+      <forcedTypes>
+        <forcedType><name>BOOLEAN</name><includeTypes>(?i:tinyint\(1\))</includeTypes></forcedType>
+      </forcedTypes>
+    </database>
+    <generate>
+      <routines>false</routines>
+    </generate>
+  </generator>
+</configuration>
+```
+
+What the plugin sets on top of the file:
+
+| Element | Generation | Drift check, live Java | Drift check, live model |
+| --- | --- | --- | --- |
+| `<generator><name>` | `JavaGenerator`, unless the file names a subclass of it | same | `XMLGenerator` |
+| `<database><name>` | the dialect's snapshot `Database`, with `scripts` set to the snapshot | jOOQ's live `Database` (`MySQLDatabase`) | same |
+| `<jdbc>` | removed | the source database | same |
+| `<database><schemata>` | `schemas`, when the file names neither schemata nor an input schema | same, or the dumped schemas | the dumped schemas |
+| includes, excludes | the file's | the file's, plus the objects the dump's patterns left out | only the dumped objects |
+| forced types, strategy, `<generate>` | the file's | the file's | none: unsigned types kept, nothing forced |
+| `<target>` | `packageName`, `outputDirectory`, `clean = true` | under `reader-check/java/live` | a temporary directory |
+| `<logging>`, `<onError>` | `WARN` and `FAIL`, unless the file sets them | same | same |
+
+The snapshot holds tables and views only. Set `<routines>false</routines>` (or exclude the routines) when the database has stored procedures, or the drift check finds their classes on the live side only.
+
+The top-level properties override the file: `packageName` (default `<project group>.jooq`), `outputDirectory` (default `build/generated-sources/jooq`), `schemas`, and `sourceSet` (default `main`), which compiles the generated code and whose `compileClasspath` gives `jooqVersion` and `jooqGroup`.
+
+Static analysis of the generated code is the build's own business. With Error Prone (`net.ltgt.errorprone`) and Checkstyle, for example:
+
+```kotlin
+tasks.withType<JavaCompile>().configureEach {
+    options.errorprone.excludedPaths = ".*/generated-sources/jooq/.*"
+}
+tasks.named<Checkstyle>("checkstyleMain") {
+    exclude("com/example/app/jooq/**")
+}
+```
 
 ## Tasks
 
-Added with the Gradle plugin.
+| Task | Does | Docker | Cached |
+| --- | --- | --- | --- |
+| `generateJooqFromSnapshot` | Runs jOOQ's `JavaGenerator` on the dialect's snapshot `Database` over the committed snapshot. Its output is a source directory of `sourceSet`, so `compileJava` runs it. | no | yes, relocatable: the inputs are the snapshot, the codegen file, `dialect`, `schemas`, `packageName`, the jOOQ version and the worker classpath |
+| `exportJooqSnapshot` | Opens the database source, runs the migrations, dumps with the `dump { }` options, and writes the snapshot through a `.<name>.partial` file moved over it, so a failed run leaves the old snapshot. | Testcontainers source only | never, and never up to date |
+| `verifyJooqSnapshot` | The drift check, below. | Testcontainers source only | with the Testcontainers source; never with the JDBC source |
+
+`check` depends on `verifyJooqSnapshot`, unless `verify { addToCheck = false }`, or the build excludes `test` (`-x test`) while `verify { skipWhenTestExcluded }` is on, the default. All three tasks work with the configuration cache.
+
+| `verify { }` | Default | |
+| --- | --- | --- |
+| `addToCheck` | `true` | |
+| `skipWhenTestExcluded` | `true` | |
+| `readerDriftCheck` | `true` | Off, only the stale-snapshot check runs. Faster, not recommended. |
+| `reportDirectory` | `build/jooq-schema-snapshot` | |
+| `exportCommand` | `./gradlew <path of exportJooqSnapshot>`, prefixed with `cd <directory> && ` when the Gradle root project is below the directory that holds the repository's `.git` | Quoted in the stale-snapshot message, so it runs from the repository root. |
+
+The plugin creates three configurations: `jooqSchemaSnapshotTooling` for what you add, and the resolvable worker classpaths `jooqSchemaSnapshotGenerateClasspath` and `jooqSchemaSnapshotDatabaseClasspath`. For the `mysql` dialect the plugin adds `org.framefork:jooq-schema-snapshot-mysql` at its own version, `jooq-codegen` at the detected version, the MySQL JDBC driver, and Testcontainers' MySQL module and Flyway only when the source and the migrations need them. For a dialect id it does not know, it adds only `jooq-codegen`, and `jooqSchemaSnapshotTooling` brings the rest. Every jOOQ module on the worker classpaths is pinned to the detected group and version with `strictly`, so neither the dialect artifact nor a platform can raise it; a conflicting requirement fails the resolution instead.
 
 ## The drift check
 
-Added with the Gradle plugin.
+`verifyJooqSnapshot` opens the database source, runs the migrations and dumps, as the export does, into `build/jooq-schema-snapshot/`. While the database is still open, it also exports jOOQ's own model of it with `XMLGenerator`, and generates jOOQ's Java from it. Then it closes the database and runs three checks, and reports every problem it finds, not only the first.
+
+1. **Stale snapshot.** The committed file differs from the fresh dump. The message names the changed, missing and removed objects, and the fix is to export again:
+
+   ```
+   The committed jOOQ schema snapshot does not match the schema the migrations produce.
+     changed: app.orders
+     missing: app.notes
+   Run:  ./gradlew :exportJooqSnapshot
+   and commit src/main/jooq/schema.sql. The expected file is build/jooq-schema-snapshot/schema.sql.
+   ```
+
+2. **Reader drift, model.** The reader's model of the fresh dump differs from jOOQ's model of the live database, part by part (a table or view, or the schemata).
+3. **Reader drift, Java.** The Java generated from the fresh dump through the snapshot `Database` differs from the Java jOOQ generates from the live database, both with your full generator configuration. This is what the application compiles, so it covers your forced types and naming as well.
+
+The two reader checks report together as "The reader rules have drifted". Exporting again does not fix that: a jOOQ or database upgrade, or a schema construct the reader does not know yet, changed what jOOQ reads, and the reader has to follow. Both sides are kept for a look and for a bug report:
+
+```
+build/jooq-schema-snapshot/
+├── schema.sql                 # the fresh dump, the expected snapshot
+└── reader-check/              # only after a reader drift
+    ├── model/reader/app.orders.xml, model/live/app.orders.xml
+    └── java/reader/…, java/live/…
+```
+
+Run it in CI on every change, and always on a jOOQ or database upgrade.
 
 ## Using the library without our Gradle plugin
 
 `MySqlSnapshotDatabase` is an ordinary jOOQ `Database`. Name it in any jOOQ code generator configuration, with the property `scripts` set to the snapshot: a file, a directory of `.sql` files or a pattern, resolved against jOOQ's basedir, as for jOOQ's own `DDLDatabase`. No `dialect` property and no JDBC connection are needed. This route only generates; it has no dump and no drift check.
 
-With jOOQ's Gradle plugin (this route gets a test with the Gradle plugin module):
+With jOOQ's Gradle plugin (tested by the Gradle plugin's TestKit suite), the artifact goes on the build script's classpath, not into the `jooqCodegen` configuration. jOOQ's plugin loads `jooqCodegen` in a class loader of its own below the one that holds its jooq-meta, and the split package described under "Versioning and compatibility" works only within one class loader; from `jooqCodegen`, generation fails with an `IllegalAccessError` on `XMLDatabase.info`.
 
 ```kotlin
-plugins {
-    id("org.jooq.jooq-codegen-gradle") version "3.21.10"
+buildscript {
+    repositories {
+        mavenCentral()
+    }
+    dependencies {
+        classpath("org.framefork:jooq-schema-snapshot-mysql:0.1.0")
+    }
 }
 
-dependencies {
-    jooqCodegen("org.framefork:jooq-schema-snapshot-mysql:0.1.0")
+plugins {
+    id("org.jooq.jooq-codegen-gradle") version "3.21.10"
 }
 
 jooq {
@@ -223,20 +516,22 @@ The reader does not ask the database. It encodes two sets of rules that each can
 - what the database prints for a schema, and what it reports in its information schema for the same schema;
 - which of that jOOQ's own live `Database` reads, and how: which indexes it skips, how it names constraints, how it maps types.
 
-A database upgrade can change the first, and a jOOQ upgrade the second. In both cases the generated code still compiles, but it may no longer match what jOOQ would generate from the database. That is what the drift check is for. It comes with the Gradle plugin; the comparisons it runs are already in the core module (`check.SnapshotDiff`, `check.ModelDiff`, `check.SourceTreeDiff`). It compares the reader's model and the Java generated from it with jOOQ's own result on a live database of the same schema, and names the tables and files that differ. The recommendation is to run it in CI, and always on a jOOQ or database upgrade.
+A database upgrade can change the first, and a jOOQ upgrade the second. In both cases the generated code still compiles, but it may no longer match what jOOQ would generate from the database. That is what the drift check is for (`verifyJooqSnapshot`, whose comparisons live in the core module's `check` package, so other build tools can reuse them). It compares the reader's model and the Java generated from it with jOOQ's own result on a live database of the same schema, and names the tables and files that differ. The recommendation is to run it in CI, and always on a jOOQ or database upgrade.
 
 `SnapshotXMLDatabase` hands the reader's model to jOOQ in memory through `org.jooq.meta.xml.FrameforkInMemoryXMLDatabase`, a small class in jOOQ's own package that sets the model field jOOQ's `XMLDatabase` reads. This has two consequences:
 
-- It is a split package. It needs the classpath, with this library and jooq-meta in the same class loader, and does not work on the Java module path. jOOQ's own code generator runs on the classpath, so jOOQ's Gradle and Maven codegen plugins should work; the Gradle plugin route gets a test with the Gradle plugin module, and the Maven route is untested. The jars therefore ship an `Automatic-Module-Name` and no `module-info`.
+- It is a split package. It needs the classpath, with this library and jooq-meta in the same class loader, and does not work on the Java module path. jOOQ's own code generator runs on the classpath, so jOOQ's Gradle and Maven codegen plugins work, as long as this library sits in the class loader that holds their jooq-meta: the build script's classpath for jOOQ's Gradle plugin (tested), the plugin's `<dependencies>` for the Maven plugin (untested). This library's own Gradle plugin puts both into one worker class loader. The jars therefore ship an `Automatic-Module-Name` and no `module-info`.
 - If a jOOQ release renames that field, this library fails to compile against it instead of failing at runtime.
 
 Supported versions: Java 21+, jOOQ 3.21 (the open-source edition, `org.jooq`), MySQL 8.4 and 9.7. The drift suite in `testing/testing-jooq-schema-snapshot-mysql` runs on each tested MySQL version.
+
+A consumer with dependency locking pins the library's worker artifacts (the core and the dialect) in its `gradle.lockfile`, so an upgrade of the plugin, or the switch from a SNAPSHOT to a release, changes the lockfile too: run the build with `--write-locks` and commit the lockfile with the version bump.
 
 The library's own version starts at 0.x: the SPI and the per-dialect SQL forms may still change once the second dialect exists. The snapshot file format, including the view header marker, is a contract between the dumper and the reader of the same version. After a change to it, export the snapshot once again.
 
 ## Adding a dialect
 
-A dialect is one module: a `SnapshotDialect` with its `SchemaDumper` and `SnapshotReader`, a subclass of `SnapshotXMLDatabase` that jOOQ's configuration names as its `Database`, and optionally a `DialectTestcontainers`. The `SnapshotDialect` and the `DialectTestcontainers` are registered in `META-INF/services`, where `SnapshotDialects` and `DialectTestcontainersLookup` find them. The MySQL module is the one to copy: `modules/jooq-schema-snapshot-mysql` for the dialect, and `testing/testing-jooq-schema-snapshot-mysql` for the drift suite that compares its reader with jOOQ's live `Database` on real servers.
+A dialect is one module: a `SnapshotDialect` with its `SchemaDumper` and `SnapshotReader`, a subclass of `SnapshotXMLDatabase` that jOOQ's configuration names as its `Database`, and optionally a `DialectTestcontainers`. The `SnapshotDialect` and the `DialectTestcontainers` are registered in `META-INF/services`, where `SnapshotDialects` and `DialectTestcontainersLookup` find them. The Gradle plugin needs no change for a new dialect: with an id it does not know, it adds no default artifacts, and the build adds the dialect, its JDBC driver and, as needed, its Testcontainers module and Flyway support to `jooqSchemaSnapshotTooling`. The MySQL module is the one to copy: `modules/jooq-schema-snapshot-mysql` for the dialect, and `testing/testing-jooq-schema-snapshot-mysql` for the drift suite that compares its reader with jOOQ's live `Database` on real servers.
 
 ## License
 

@@ -6,6 +6,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Collection;
 import java.util.List;
+import java.util.SortedSet;
 import org.framefork.jooq.schema.snapshot.SchemaDumper;
 import org.framefork.jooq.schema.snapshot.SnapshotDialect;
 import org.framefork.jooq.schema.snapshot.SnapshotReadResult;
@@ -81,5 +82,12 @@ public final class MySqlSnapshotDialect implements SnapshotDialect
     {
         MySqlEnumColumns.addLiterals(liveModel, connection);
         MySqlLiveComments.restoreWhitespace(liveModel, connection);
+    }
+
+    /** From {@code information_schema.TABLES}, without reading any definition, see {@link MySqlSchemaDumper#objectNames}. */
+    @Override
+    public SortedSet<String> objectNames(Connection connection, List<String> schemas) throws SQLException
+    {
+        return MySqlSchemaDumper.objectNames(connection, schemas);
     }
 }

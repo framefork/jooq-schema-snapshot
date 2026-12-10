@@ -12,6 +12,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeSet;
 import java.util.stream.Stream;
 import org.framefork.jooq.schema.snapshot.DumpOptions;
 import org.framefork.jooq.schema.snapshot.SnapshotDialect;
@@ -188,6 +189,14 @@ abstract class MySqlDriftSuite
             .containsExactly("app.customers", "app.order_items", "app.orders", "app.active_orders", "app.item_lines", "app.order_totals");
         assertThat(objects(DumpOptions.builder().schemas(SCHEMAS).includes("app\\.order.*").excludes("app\\.order_totals").build()))
             .containsExactly("app.order_items", "app.orders");
+    }
+
+    @Test
+    void theObjectNamesAreTheObjectsOfAFullDump() throws Exception
+    {
+        try (Connection connection = root()) {
+            assertThat(dialect.objectNames(connection, SCHEMAS)).containsExactlyElementsOf(new TreeSet<>(objects(DumpOptions.builder().schemas(SCHEMAS).build())));
+        }
     }
 
     @Test

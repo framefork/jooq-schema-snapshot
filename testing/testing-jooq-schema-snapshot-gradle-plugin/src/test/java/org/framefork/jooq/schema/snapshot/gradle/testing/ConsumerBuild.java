@@ -1,0 +1,189 @@
+package org.framefork.jooq.schema.snapshot.gradle.testing;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import org.gradle.testkit.runner.BuildResult;
+import org.gradle.testkit.runner.GradleRunner;
+
+/**
+ * A consumer build under test: a project directory with a settings file that resolves the plugin from the hermetic TestKit repository by its marker,
+ * exactly as a consumer resolves it from Maven Central, and with that repository plus Maven Central for its dependencies.
+ */
+final class ConsumerBuild
+{
+
+    static final String REPOSITORY = Objects.requireNonNull(System.getProperty("testkit.repository"), "testkit.repository");
+    static final String PLUGIN_VERSION = Objects.requireNonNull(System.getProperty("testkit.pluginVersion"), "testkit.pluginVersion");
+    static final String JOOQ_VERSION = Objects.requireNonNull(System.getProperty("testkit.jooqVersion"), "testkit.jooqVersion");
+    private static final Path TESTKIT_DIR = Path.of(Objects.requireNonNull(System.getProperty("testkit.dir"), "testkit.dir"));
+
+    /** The MySQL image of the suite, pinned like the drift suite's. */
+    static final String MYSQL_IMAGE = "mysql:8.4.10";
+
+    final Path dir;
+    private final Map<String, String> environment = new HashMap<>();
+
+    ConsumerBuild(Path dir)
+    {
+        this.dir = dir;
+    }
+
+    /** The repositories block of the settings' pluginManagement and of every build script. */
+    static String repositories()
+    {
+        return """
+                maven { url = uri("%s") }
+                mavenCentral()
+            """.formatted(Path.of(REPOSITORY).toUri());
+    }
+
+    /** The TestKit daemons' memory: every jOOQ version a test runs gets an isolated worker class loader of its own. */
+    static final String GRADLE_PROPERTIES = "org.gradle.jvmargs=-Xmx1g -XX:MaxMetaspaceSize=1g\n";
+
+    /** A settings file that resolves the plugin from the TestKit repository, plus {@code extra}, and the daemon's memory settings. */
+    ConsumerBuild settings(String extra)
+    {
+        write("gradle.properties", GRADLE_PROPERTIES);
+        return write("settings.gradle.kts", """
+            pluginManagement {
+                repositories {
+            %s        gradlePluginPortal()
+                }
+            }
+
+            rootProject.name = "consumer"
+            %s
+            """.formatted(repositories(), extra));
+    }
+
+    /** A {@code java-library} build script with the plugin, jOOQ at {@code jooqVersion}, and {@code body} after it. */
+    ConsumerBuild buildScript(String jooqVersion, String body)
+    {
+        return write("build.gradle.kts", """
+            plugins {
+                `java-library`
+                id("org.framefork.jooq-schema-snapshot") version "%s"
+            }
+
+            group = "com.example"
+
+            repositories {
+            %s}
+
+            dependencies {
+                api("org.jooq:jooq:%s")
+            }
+
+            %s
+            """.formatted(PLUGIN_VERSION, repositories(), jooqVersion, body));
+    }
+
+    ConsumerBuild write(String relativePath, String content)
+    {
+        try {
+            Path file = dir.resolve(relativePath);
+            Files.createDirectories(file.getParent());
+            Files.writeString(file, content, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return this;
+    }
+
+    /** Copies a test resource under {@code /consumer/} to the relative path. */
+    ConsumerBuild copy(String resource, String relativePath)
+    {
+        try (InputStream in = Objects.requireNonNull(ConsumerBuild.class.getResourceAsStream("/consumer/" + resource), resource)) {
+            return write(relativePath, new String(in.readAllBytes(), StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /** Copies the drift-dialect fixture project, which the drift tests add to the worker classpath. */
+    ConsumerBuild copyDriftDialect()
+    {
+        for (String file : List.of(
+            "src/main/java/com/example/drift/ModelDriftDialect.java",
+            "src/main/java/com/example/drift/JavaDriftDialect.java",
+            "src/main/java/com/example/drift/NoEnumsSnapshotDatabase.java",
+            "src/main/java/com/example/drift/ModelDriftTestcontainers.java",
+            "src/main/java/com/example/drift/JavaDriftTestcontainers.java",
+            "src/main/resources/META-INF/services/org.framefork.jooq.schema.snapshot.SnapshotDialect",
+            "src/main/resources/META-INF/services/org.framefork.jooq.schema.snapshot.testcontainers.DialectTestcontainers")) {
+            copy("drift-dialect/" + file, "drift-dialect/" + file);
+        }
+        return write("drift-dialect/build.gradle.kts", """
+            plugins {
+                `java-library`
+            }
+
+            repositories {
+            %s}
+
+            dependencies {
+                implementation("org.framefork:jooq-schema-snapshot-mysql:%s")
+                compileOnly("org.testcontainers:testcontainers-mysql:2.0.5")
+            }
+            """.formatted(repositories(), PLUGIN_VERSION));
+    }
+
+    String read(String relativePath)
+    {
+        try {
+            return Files.readString(dir.resolve(relativePath), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    boolean exists(String relativePath)
+    {
+        return Files.exists(dir.resolve(relativePath));
+    }
+
+    /** Runs the build with this environment variable on top of the test's own environment. */
+    ConsumerBuild environment(String name, String value)
+    {
+        if (environment.isEmpty()) {
+            environment.putAll(System.getenv());
+        }
+        environment.put(name, value);
+        return this;
+    }
+
+    BuildResult build(String... arguments)
+    {
+        return runner(arguments).build();
+    }
+
+    BuildResult buildAndFail(String... arguments)
+    {
+        return runner(arguments).buildAndFail();
+    }
+
+    private GradleRunner runner(String... arguments)
+    {
+        List<String> all = new ArrayList<>(List.of(arguments));
+        all.add("--stacktrace");
+        GradleRunner runner = GradleRunner.create()
+            .withProjectDir(dir.toFile())
+            .withTestKitDir(TESTKIT_DIR.toFile())
+            .withArguments(all)
+            .forwardOutput();
+        if (!environment.isEmpty()) {
+            runner.withEnvironment(environment);
+        }
+        return runner;
+    }
+
+}

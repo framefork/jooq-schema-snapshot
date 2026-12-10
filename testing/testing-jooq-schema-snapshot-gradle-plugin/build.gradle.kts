@@ -1,0 +1,52 @@
+plugins {
+    id("org.framefork.build.library-internal")
+}
+
+// The plugin, the core and the MySQL dialect, published into a Maven repository in this module's build directory, which the builds under test resolve
+// the plugin marker and the worker's dialect artifact from, as a consumer resolves them from Maven Central. Never ~/.m2, so the suite is hermetic.
+// The published modules name the same directory, and order their publishing after this module's clean.
+val testkitRepository = layout.buildDirectory.dir("testkit-repository")
+val publishedProjects = listOf(":jooq-schema-snapshot", ":jooq-schema-snapshot-mysql", ":jooq-schema-snapshot-gradle-plugin")
+
+// The jars of the published projects, as an input of the test task, so a change to any of them reruns the suite.
+val pluginUnderTest = configurations.dependencyScope("pluginUnderTest")
+val pluginUnderTestJars = configurations.resolvable("pluginUnderTestJars") {
+    extendsFrom(pluginUnderTest.get())
+    attributes {
+        attribute(Usage.USAGE_ATTRIBUTE, objects.named(Usage.JAVA_RUNTIME))
+        attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category.LIBRARY))
+        attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named(LibraryElements.JAR))
+        attribute(Bundling.BUNDLING_ATTRIBUTE, objects.named(Bundling.EXTERNAL))
+    }
+}
+
+dependencies {
+    publishedProjects.forEach { "pluginUnderTest"(project(it)) }
+
+    testImplementation(gradleTestKit())
+    testImplementation(libs.assertj.core)
+    // The JDBC source test starts its own MySQL, which the build under test then dumps by URL.
+    testImplementation(libs.testcontainers.mysql)
+    testRuntimeOnly(libs.mysql.connector.j)
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+tasks.test {
+    publishedProjects.forEach { dependsOn("$it:publishAllPublicationsToTestkitRepository") }
+    inputs.files(pluginUnderTestJars).withNormalizer(ClasspathNormalizer::class).withPropertyName("pluginUnderTestJars")
+
+    val repository = testkitRepository.get().asFile.absolutePath
+    val testKitDir = layout.buildDirectory.dir("testkit").get().asFile.absolutePath
+    val pluginVersion = project.version.toString()
+    val jooqVersion = libs.versions.jooq.get()
+    jvmArgumentProviders.add(CommandLineArgumentProvider {
+        listOf(
+            "-Dtestkit.repository=$repository",
+            "-Dtestkit.dir=$testKitDir",
+            "-Dtestkit.pluginVersion=$pluginVersion",
+            "-Dtestkit.jooqVersion=$jooqVersion",
+        )
+    })
+    // Each build under test runs in a TestKit daemon of its own, and several start a MySQL container.
+    maxHeapSize = "512m"
+}

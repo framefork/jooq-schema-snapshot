@@ -1,0 +1,240 @@
+package org.framefork.jooq.schema.snapshot.gradle.testing;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import org.gradle.testkit.runner.BuildResult;
+import org.gradle.testkit.runner.TaskOutcome;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+/** Export and verify with the Testcontainers source: every build under test starts a MySQL container. Needs Docker. */
+class TestcontainersSourceTest
+{
+
+    @TempDir
+    Path dir;
+
+    @Test
+    void exportsThenVerifiesThenTakesTheVerificationFromTheCacheThenFindsTheSnapshotStale(@TempDir Path cache) throws IOException
+    {
+        // A build cache of this test's own, so an earlier run's cached result does not stand in for this run's first verification.
+        ConsumerBuild build = flywayConsumer("mysql", "").settings("""
+            buildCache {
+                local {
+                    directory = file("%s")
+                }
+            }
+            """.formatted(cache.toString().replace('\\', '/')));
+        String cc = "--configuration-cache";
+        String problems = "--configuration-cache-problems=fail";
+
+        BuildResult exported = build.build("exportJooqSnapshot", cc, problems);
+        assertThat(exported.task(":exportJooqSnapshot").getOutcome()).isEqualTo(TaskOutcome.SUCCESS);
+        assertThat(exported.getOutput()).contains("Configuration cache entry stored.", "[jooq-schema-snapshot] Flyway applied 1 migrations");
+        assertSnapshotIsTheFixture(build);
+
+        BuildResult verified = build.build("verifyJooqSnapshot", cc, problems, "--build-cache");
+        assertThat(verified.task(":verifyJooqSnapshot").getOutcome()).isEqualTo(TaskOutcome.SUCCESS);
+        assertThat(verified.getOutput()).contains("the committed snapshot matches the schema the migrations produce, and the reader reads it as jOOQ reads the database");
+        assertThat(build.read("build/jooq-schema-snapshot/schema.sql")).isEqualTo(build.read("src/main/jooq/schema.sql"));
+        assertThat(build.exists("build/jooq-schema-snapshot/reader-check")).as("removed when the reader matches").isFalse();
+
+        BuildResult reused = build.build("verifyJooqSnapshot", cc, problems, "--build-cache");
+        assertThat(reused.getOutput()).contains("Reusing configuration cache.");
+        assertThat(reused.task(":verifyJooqSnapshot").getOutcome()).isEqualTo(TaskOutcome.UP_TO_DATE);
+
+        // Without its output, the verification is not up to date any more, and the build cache has it: no container starts.
+        deleteRecursively(build.dir.resolve("build/jooq-schema-snapshot"));
+        BuildResult cached = build.build("verifyJooqSnapshot", cc, problems, "--build-cache");
+        assertThat(cached.task(":verifyJooqSnapshot").getOutcome()).isEqualTo(TaskOutcome.FROM_CACHE);
+        assertThat(cached.getOutput()).doesNotContain("[jooq-schema-snapshot] " + ConsumerBuild.MYSQL_IMAGE + " started");
+        assertThat(build.read("build/jooq-schema-snapshot/schema.sql")).isEqualTo(build.read("src/main/jooq/schema.sql"));
+
+        build.write("src/main/resources/db/migration/V2__notes.sql", """
+            ALTER TABLE orders ADD COLUMN note varchar(200) DEFAULT NULL;
+
+            CREATE TABLE notes (
+              id bigint unsigned NOT NULL AUTO_INCREMENT,
+              PRIMARY KEY (id)
+            );
+            """);
+        BuildResult stale = build.buildAndFail("verifyJooqSnapshot", cc, problems, "--build-cache");
+        assertThat(stale.getOutput()).contains(
+            "The committed jOOQ schema snapshot does not match the schema the migrations produce.",
+            "  changed: app.orders",
+            "  missing: app.notes",
+            "Run:  ./gradlew :exportJooqSnapshot",
+            "and commit src/main/jooq/schema.sql. The expected file is build/jooq-schema-snapshot/schema.sql.");
+        assertThat(stale.getOutput()).doesNotContain("The reader rules have drifted");
+    }
+
+    @Test
+    void flywayRunsOnlyTheGivenLocationsNotTheDefaultOne() throws IOException
+    {
+        // Since Gradle 8.7, from() on a file collection that holds only its convention adds to it; the plugin therefore sets no convention.
+        ConsumerBuild build = new ConsumerBuild(dir).settings("").buildScript(ConsumerBuild.JOOQ_VERSION, """
+                jooqSchemaSnapshot {
+                    dialect = "mysql"
+                    database {
+                        testcontainers {
+                            image = "%s"
+                            databaseName = "app"
+                        }
+                    }
+                    migrations {
+                        flyway {
+                            locations.from(layout.projectDirectory.dir("db/flyway"))
+                        }
+                    }
+                    dump {
+                        excludes = listOf("app\\\\.flyway_schema_history")
+                    }
+                }
+                """.formatted(ConsumerBuild.MYSQL_IMAGE))
+            .copy("db/migration/V1__orders.sql", "db/flyway/V1__orders.sql")
+            .write("src/main/resources/db/migration/V2__decoy.sql", "CREATE TABLE decoy (id int NOT NULL, PRIMARY KEY (id));\n");
+
+        build.build("exportJooqSnapshot");
+
+        assertSnapshotIsTheFixture(build);
+    }
+
+    @Test
+    void runsTheSqlScriptsAfterFlyway()
+    {
+        ConsumerBuild build = flywayConsumer("mysql", "sqlScripts { scripts.from(layout.projectDirectory.dir(\"db/after\")) }");
+        build.copy("db/after/01_audit.sql", "db/after/01_audit.sql");
+
+        BuildResult result = build.build("exportJooqSnapshot");
+
+        assertThat(result.getOutput()).contains("[jooq-schema-snapshot] ran 1 SQL scripts");
+        assertThat(build.read("src/main/jooq/schema.sql")).contains("CREATE TABLE `app`.`audit_archive`", "CREATE TABLE `app`.`audit_log`", "CREATE TABLE `app`.`orders`");
+    }
+
+    @Test
+    void withoutMigrationsAnEmptyDatabaseFailsTheDump()
+    {
+        ConsumerBuild build = new ConsumerBuild(dir).settings("").buildScript(ConsumerBuild.JOOQ_VERSION, """
+            jooqSchemaSnapshot {
+                dialect = "mysql"
+                database {
+                    testcontainers {
+                        image = "%s"
+                    }
+                }
+            }
+            """.formatted(ConsumerBuild.MYSQL_IMAGE));
+
+        BuildResult result = build.buildAndFail("exportJooqSnapshot");
+
+        assertThat(result.getOutput()).contains("The dump of the container " + ConsumerBuild.MYSQL_IMAGE + " holds no table and no view in the schemas [test]",
+            "Configure jooqSchemaSnapshot { migrations { } } that create the schema");
+        assertThat(build.exists("src/main/jooq/schema.sql")).isFalse();
+    }
+
+    @Test
+    void aReaderModelDriftFailsTheVerification()
+    {
+        ConsumerBuild build = driftConsumer("mysql-model-drift");
+
+        BuildResult result = build.buildAndFail("verifyJooqSnapshot");
+
+        assertThat(result.getOutput()).contains(
+            "The reader rules have drifted. The mysql-model-drift snapshot reader reads the dumped schema differently from how jOOQ reads the live database.",
+            "  model: app.orders",
+            "This is not fixed by exporting the snapshot again.",
+            "Written in build/jooq-schema-snapshot/reader-check/: model/reader, model/live");
+        assertThat(result.getOutput()).doesNotContain("generated Java:", "does not match the schema the migrations produce");
+        assertThat(build.read("build/jooq-schema-snapshot/reader-check/model/live/app.orders.xml")).contains("one row per order");
+        assertThat(build.read("build/jooq-schema-snapshot/reader-check/model/reader/app.orders.xml")).doesNotContain("one row per order");
+    }
+
+    @Test
+    void aReaderJavaDriftFailsTheVerification()
+    {
+        ConsumerBuild build = driftConsumer("mysql-java-drift");
+
+        BuildResult result = build.buildAndFail("verifyJooqSnapshot");
+
+        assertThat(result.getOutput()).contains(
+            "The reader rules have drifted. The mysql-java-drift snapshot reader reads the dumped schema differently from how jOOQ reads the live database.",
+            "  generated Java: ",
+            "com/example/jooq/enums/OrdersStatus.java",
+            "Written in build/jooq-schema-snapshot/reader-check/: java/reader, java/live");
+        assertThat(result.getOutput()).doesNotContain("  model: ", "does not match the schema the migrations produce");
+    }
+
+    /** A dialect from the consumer's own tooling: no default coordinates, so the build adds the dialect, the driver, Testcontainers and Flyway. */
+    private ConsumerBuild driftConsumer(String dialect)
+    {
+        ConsumerBuild build = flywayConsumer(dialect, "");
+        build.settings("include(\"drift-dialect\")").copyDriftDialect();
+        return build.write("build.gradle.kts", build.read("build.gradle.kts") + """
+
+            dependencies {
+                jooqSchemaSnapshotTooling(project(":drift-dialect"))
+                jooqSchemaSnapshotTooling("com.mysql:mysql-connector-j:9.7.0")
+                jooqSchemaSnapshotTooling("org.testcontainers:testcontainers-mysql:2.0.5")
+                jooqSchemaSnapshotTooling("org.flywaydb:flyway-mysql:13.14.0")
+            }
+            """);
+    }
+
+    private ConsumerBuild flywayConsumer(String dialect, String moreMigrations)
+    {
+        return new ConsumerBuild(dir)
+            .settings("")
+            .buildScript(ConsumerBuild.JOOQ_VERSION, """
+                jooqSchemaSnapshot {
+                    dialect = "%s"
+                    schemas = listOf("app")
+                    codegenConfiguration = layout.projectDirectory.file("src/main/jooq/codegen.xml")
+                    database {
+                        testcontainers {
+                            image = "%s"
+                            databaseName = "app"
+                        }
+                    }
+                    migrations {
+                        flyway { }
+                        %s
+                    }
+                    dump {
+                        excludes = listOf("app\\\\.flyway_schema_history")
+                    }
+                }
+                """.formatted(dialect, ConsumerBuild.MYSQL_IMAGE, moreMigrations))
+            .copy("db/migration/V1__orders.sql", "src/main/resources/db/migration/V1__orders.sql")
+            .copy("codegen.xml", "src/main/jooq/codegen.xml")
+            .copy("schema.sql", "src/main/jooq/schema.sql");
+    }
+
+    private static void deleteRecursively(Path directory) throws IOException
+    {
+        try (var files = Files.walk(directory)) {
+            for (Path file : files.sorted(Comparator.reverseOrder()).toList()) {
+                Files.delete(file);
+            }
+        }
+    }
+
+    /** The export equals the fixture snapshot the generation tests use; on a difference the export is kept next to the build for a look. */
+    static void assertSnapshotIsTheFixture(ConsumerBuild build) throws IOException
+    {
+        String exported = build.read("src/main/jooq/schema.sql");
+        String fixture;
+        try (var in = TestcontainersSourceTest.class.getResourceAsStream("/consumer/schema.sql")) {
+            fixture = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+        if (!exported.equals(fixture)) {
+            Files.writeString(Path.of(System.getProperty("testkit.dir")).resolveSibling("exported-schema.sql"), exported, StandardCharsets.UTF_8);
+        }
+        assertThat(exported).isEqualTo(fixture);
+    }
+
+}

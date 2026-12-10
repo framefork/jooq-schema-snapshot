@@ -1,0 +1,19 @@
+<configuration xmlns="http://www.jooq.org/xsd/jooq-codegen-3.21.0.xsd">
+  <generator>
+    <database>
+      <includes>.*</includes>
+      <forcedTypes>
+        <forcedType>
+          <name>BOOLEAN</name>
+          <includeTypes>(?i:tinyint\(1\))</includeTypes>
+        </forcedType>
+      </forcedTypes>
+    </database>
+    <generate>
+      <routines>false</routines>
+      <generatedAnnotation>true</generatedAnnotation>
+      <generatedAnnotationType>DETECT_FROM_JDK</generatedAnnotationType>
+      <generatedAnnotationDate>false</generatedAnnotationDate>
+    </generate>
+  </generator>
+</configuration>
