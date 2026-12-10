@@ -1,0 +1,12 @@
+[versions]
+# The floor every module compiles against. Consumers run their own jOOQ through the plugin's worker classpath.
+jooq = "3.21.10"
+junit-jupiter = "6.0.3"
+testcontainers = "2.0.5"
+
+[libraries]
+jooq-meta = { module = "org.jooq:jooq-meta", version.ref = "jooq" }
+jooq-codegen = { module = "org.jooq:jooq-codegen", version.ref = "jooq" }
+testcontainers-jdbc = { module = "org.testcontainers:testcontainers-jdbc", version.ref = "testcontainers" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter", version.ref = "junit-jupiter" }
+assertj-core = { module = "org.assertj:assertj-core", version = "3.27.7" }

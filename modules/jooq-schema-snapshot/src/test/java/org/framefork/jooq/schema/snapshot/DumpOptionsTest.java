@@ -1,0 +1,70 @@
+package org.framefork.jooq.schema.snapshot;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import java.util.Set;
+import java.util.regex.PatternSyntaxException;
+import org.junit.jupiter.api.Test;
+
+class DumpOptionsTest
+{
+
+    @Test
+    void defaultsIncludeEveryObjectWithAHeaderAboveEveryView()
+    {
+        DumpOptions options = DumpOptions.defaults();
+
+        assertThat(options.schemas()).isEmpty();
+        assertThat(options.viewColumnHeader()).isEqualTo(ViewColumnHeader.Mode.ALWAYS);
+        assertThat(options.dialectOptions()).isEmpty();
+        assertThat(options.selects("app", "orders")).isTrue();
+    }
+
+    @Test
+    void appliesTheExcludesAfterTheIncludesToTheWholeQualifiedName()
+    {
+        DumpOptions options = DumpOptions.builder()
+            .schemas("app", "reporting")
+            .includes("app\\..*", "reporting\\.report_.*")
+            .excludes("app\\.flyway_schema_history")
+            .build();
+
+        assertThat(options.selects("app", "orders")).isTrue();
+        assertThat(options.selects("app", "flyway_schema_history")).isFalse();
+        assertThat(options.selects("reporting", "report_daily")).isTrue();
+        assertThat(options.selects("reporting", "daily")).isFalse();
+        // matches(), not find(): a pattern must cover the whole name.
+        assertThat(DumpOptions.builder().includes("orders").build().selects("app", "orders")).isFalse();
+    }
+
+    @Test
+    void hasValueSemantics()
+    {
+        DumpOptions options = DumpOptions.builder().schemas("app").excludes("app\\.x").dialectOption("mysql.stripTableOptions", "true").build();
+
+        assertThat(options).isEqualTo(DumpOptions.builder().schemas("app").excludes("app\\.x").dialectOption("mysql.stripTableOptions", "true").build());
+        assertThat(options).hasSameHashCodeAs(DumpOptions.builder().schemas("app").excludes("app\\.x").dialectOption("mysql.stripTableOptions", "true").build());
+        assertThat(options).isNotEqualTo(DumpOptions.builder().schemas("app").build());
+        assertThat(options.toString()).contains("schemas=[app]", "excludes=[app\\.x]");
+    }
+
+    @Test
+    void rejectsAnInvalidPatternWhenBuilt()
+    {
+        assertThatThrownBy(() -> DumpOptions.builder().excludes("app\\.(").build()).isInstanceOf(PatternSyntaxException.class);
+    }
+
+    @Test
+    void failsOnADialectOptionTheDumperDoesNotKnow()
+    {
+        DumpOptions options = DumpOptions.builder().dialectOption("mysql.stripTableOptions", "true").dialectOption("mysql.typo", "x").build();
+
+        assertThat(options.dialectOption("mysql.stripTableOptions")).isEqualTo("true");
+        assertThat(options.dialectOption("mysql.other")).isNull();
+        assertThatThrownBy(() -> options.requireKnownDialectOptions("mysql", Set.of("mysql.stripTableOptions")))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessage("Unknown dump options for the mysql dialect: mysql.typo; it knows mysql.stripTableOptions");
+    }
+
+}

@@ -1,0 +1,36 @@
+import org.framefork.build.GenerateNullMarkedPackageInfoTask
+
+plugins {
+    id("org.framefork.build.library-published")
+}
+
+dependencies {
+    api(libs.jooq.meta)
+
+    // Only the container SPI (testcontainers.DialectTestcontainers) uses it; published as an optional dependency.
+    compileOnly(libs.testcontainers.jdbc)
+
+    testImplementation(libs.jooq.codegen)
+    testImplementation(libs.testcontainers.jdbc)
+    testImplementation(libs.junit.jupiter)
+    testImplementation(libs.assertj.core)
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+}
+
+project.description = "Generate jOOQ code from a committed SQL schema snapshot: the dialect SPI, the snapshot file layout and the drift comparisons"
+
+tasks.named<GenerateNullMarkedPackageInfoTask>("generateNullMarkedPackageInfo") {
+    // FrameforkInMemoryXMLDatabase lives in jOOQ's package org.jooq.meta.xml (a split package, see its Javadoc). A generated
+    // package-info there would put a second package-info.class of jOOQ's package into our jar, so the class carries @NullMarked itself.
+    val generated = outputDirectory
+    doLast {
+        generated.get().dir("org/jooq").asFile.deleteRecursively()
+    }
+}
+
+tasks.jar {
+    manifest {
+        // No module-info: the split package org.jooq.meta.xml is illegal on the module path, so codegen runs on the classpath.
+        attributes("Automatic-Module-Name" to "org.framefork.jooq.schema.snapshot")
+    }
+}
