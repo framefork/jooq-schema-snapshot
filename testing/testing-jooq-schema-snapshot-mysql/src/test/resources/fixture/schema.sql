@@ -160,6 +160,11 @@ CREATE VIEW `app_reporting`.`monthly_sales` AS SELECT extract(YEAR_MONTH FROM `d
 
 CREATE VIEW `app_reporting`.`sales_totals` (`days`, `amount`) AS SELECT count(0), sum(`amount`) FROM `app_reporting`.`daily_sales`;
 
+-- Foreign keys across schemas, in both directions.
+ALTER TABLE `app`.`order_items` ADD COLUMN `sold_on` date DEFAULT NULL, ADD CONSTRAINT `order_items_day` FOREIGN KEY (`sold_on`) REFERENCES `app_reporting`.`daily_sales` (`day`);
+
+ALTER TABLE `app_reporting`.`daily_sales` ADD COLUMN `best_customer` bigint unsigned DEFAULT NULL, ADD CONSTRAINT `daily_sales_customer` FOREIGN KEY (`best_customer`) REFERENCES `app`.`customers` (`id`);
+
 -- MySQL gives a table without a primary key the invisible AUTO_INCREMENT column my_row_id.
 SET SESSION sql_generate_invisible_primary_key = ON;
 

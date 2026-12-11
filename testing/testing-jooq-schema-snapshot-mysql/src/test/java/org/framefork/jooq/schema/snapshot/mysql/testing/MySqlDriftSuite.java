@@ -14,15 +14,18 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.framefork.jooq.schema.snapshot.DumpMode;
 import org.framefork.jooq.schema.snapshot.DumpOptions;
+import org.framefork.jooq.schema.snapshot.PartialSnapshotReadResult;
 import org.framefork.jooq.schema.snapshot.SnapshotDialect;
 import org.framefork.jooq.schema.snapshot.SnapshotDialects;
 import org.framefork.jooq.schema.snapshot.SnapshotStatement;
+import org.framefork.jooq.schema.snapshot.UntypedView;
 import org.framefork.jooq.schema.snapshot.ViewColumnHeader;
 import org.framefork.jooq.schema.snapshot.check.ModelDiff;
 import org.framefork.jooq.schema.snapshot.check.SourceTreeDiff;
@@ -45,11 +48,13 @@ import org.jooq.meta.jaxb.SchemaMappingType;
 import org.jooq.meta.jaxb.Target;
 import org.jooq.util.jaxb.tools.MiniJAXB;
 import org.jooq.util.xml.jaxb.InformationSchema;
+import org.jooq.util.xml.jaxb.Table;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
+import org.testcontainers.containers.Container.ExecResult;
 import org.testcontainers.containers.JdbcDatabaseContainer;
 import org.testcontainers.utility.DockerImageName;
 
@@ -62,6 +67,10 @@ abstract class MySqlDriftSuite
 {
 
     private static final List<String> SCHEMAS = List.of("app", "app_reporting");
+
+    /** The views whose column types the reader does not get from mysqldump's output, or not as the database reports them. */
+    private static final Set<String> NOT_IN_MYSQLDUMP = Set.of("big_orders", "counts", "event_marks", "expensive", "first_ids", "measures", "numbers", "order_labels", "order_totals",
+        "site_extremes", "value_rows", "labelled_days", "monthly_sales", "sales_totals");
 
     final SnapshotDialect dialect = SnapshotDialects.find("mysql");
     private final DialectTestcontainers testcontainers = DialectTestcontainersLookup.find("mysql");
@@ -440,6 +449,163 @@ abstract class MySqlDriftSuite
                 }
             }
         }
+    }
+
+    @Test
+    void theTablesOfMysqldumpsOutputAreTheTablesOfOurDump(@TempDir Path dumps) throws Exception
+    {
+        try (Connection connection = root(); Statement statement = connection.createStatement()) {
+            statement.execute("CREATE TRIGGER `app`.`orders_bi` BEFORE INSERT ON `app`.`orders` FOR EACH ROW BEGIN SET NEW.note = coalesce(NEW.note, 'n;a'); SET NEW.express = 0; END");
+            statement.execute("CREATE EVENT `app`.`purge` ON SCHEDULE EVERY 1 DAY DO BEGIN UPDATE `app`.`orders` SET note = 'a;'; END");
+            statement.execute("CREATE VIEW `app`.`expensive` AS SELECT `id`, `total` FROM `app`.`order_items` WHERE `total` > 10 WITH CHECK OPTION");
+            statement.execute("CREATE USER 'dumper'@'%' IDENTIFIED BY 'dumper'");
+            statement.execute("GRANT SELECT, SHOW VIEW, TRIGGER ON `app`.* TO 'dumper'@'%'");
+            try {
+                InformationSchema app = tablesOfOurDump("app");
+                InformationSchema both = tablesOfOurDump("app", "app_reporting");
+                String full = "--routines --triggers --events ";
+                // Every run gets a schema, as a file without USE does not hold it.
+                for (String arguments : List.of("app", "--databases app", "--compact app", "--skip-comments --skip-triggers app", full + "app", full + "--compact app",
+                    "--set-gtid-purged=OFF app", "--skip-opt app", "--add-drop-database --add-drop-trigger --databases app")) {
+                    assertModelsEqual(tablesOf(mysqldump(dumps, "root", arguments), "app"), app, arguments);
+                }
+                assertModelsEqual(tablesOf(mysqldump(dumps, "root", "--databases app app_reporting"), null), both, "two databases");
+                assertModelsEqual(tablesOf(mysqldump(dumps, "root", full + "--compact --databases app app_reporting"), null), both, "two databases, compact");
+                assertModelsEqual(tablesOf(mysqldump(dumps, "dumper", "--single-transaction --no-tablespaces --set-gtid-purged=OFF app"), "app"), app, "a user without privileges");
+
+                Path dump = mysqldump(dumps, "root", full + "--databases app app_reporting");
+                assertThat(Files.readString(dump)).contains("EVENT `purge`", "TRIGGER `orders_bi`", "PROCEDURE `all_types`", "WITH CASCADED CHECK OPTION");
+                PartialSnapshotReadResult read = dialect.reader().readPartially(List.of(dump), null);
+                assertThat(read.untypedViews()).extracting(UntypedView::name).containsExactlyInAnyOrder("big_orders", "counts", "expensive", "first_ids", "measures", "numbers",
+                    "order_labels", "order_totals", "site_extremes", "value_rows", "labelled_days", "monthly_sales", "sales_totals");
+                assertThat(read.result().warnings()).singleElement().asString().contains("app.all_types", "app.ansi", "app.it's a `proc`; žluť", "app_reporting.day_label");
+                assertThat(dialect.reader().foreignFormat("schema.sql", Files.readString(dump))).isEqualTo("mysqldump output");
+            } finally {
+                statement.execute("DROP TRIGGER `app`.`orders_bi`");
+                statement.execute("DROP EVENT `app`.`purge`");
+                statement.execute("DROP VIEW `app`.`expensive`");
+                statement.execute("DROP USER 'dumper'@'%'");
+            }
+        }
+    }
+
+    @Test
+    void mysqldumpsOutputOfADatabaseWhoseCharacterSetChangedReads(@TempDir Path dumps) throws Exception
+    {
+        try (Connection connection = root(); Statement statement = connection.createStatement()) {
+            statement.execute("CREATE DATABASE `changed` CHARACTER SET latin1");
+            try {
+                statement.execute("CREATE TABLE `changed`.`t` (`id` int NOT NULL)");
+                statement.execute("CREATE PROCEDURE `changed`.`p`() SELECT 1");
+                statement.execute("CREATE TRIGGER `changed`.`t_bi` BEFORE INSERT ON `changed`.`t` FOR EACH ROW SET NEW.id = 1");
+                statement.execute("CREATE EVENT `changed`.`e` ON SCHEDULE EVERY 1 DAY DO SELECT 1");
+                statement.execute("ALTER DATABASE `changed` CHARACTER SET utf8mb4");
+
+                Path dump = mysqldump(dumps, "root", "--routines --triggers --events changed");
+
+                assertThat(Files.readString(dump)).contains("ALTER DATABASE `changed`");
+                assertThat(dialect.reader().readPartially(List.of(dump), "changed").result().informationSchema().getTables()).extracting(Table::getTableName).containsExactly("t");
+            } finally {
+                statement.execute("DROP DATABASE `changed`");
+            }
+        }
+    }
+
+    @Test
+    void theJavaGeneratedFromMysqldumpsOutputEqualsTheJavaGeneratedFromTheLiveDatabase(@TempDir Path dumps) throws Exception
+    {
+        Path dump = mysqldump(dumps, "root", "--databases app app_reporting");
+        Path fromDump = dir.resolve("java/mysqldump");
+        GenerationTool.generate(forMysqldump(javaConfiguration(snapshotDatabase(dump), null, fromDump)));
+        Path fromLive = dir.resolve("java/live-for-mysqldump");
+        GenerationTool.generate(forMysqldump(javaConfiguration(new Database().withName(dialect.liveDatabaseClass()), jdbc(), fromLive)));
+
+        assertThat(SourceTreeDiff.compare(fromDump, fromLive)).isEmpty();
+        assertThat(fromDump.resolve("com/example/jooq/app/tables/SiteList.java")).exists();
+        // To a table later in the file, in another schema.
+        assertThat(Files.readString(fromDump.resolve("com/example/jooq/app/tables/OrderItems.java"))).contains("ORDER_ITEMS_DAY");
+    }
+
+    /** The configuration without what mysqldump's output does not tell. */
+    private static Configuration forMysqldump(Configuration configuration)
+    {
+        configuration.getGenerator().getDatabase().withIncludeRoutines(false).withExcludes(String.join("|", NOT_IN_MYSQLDUMP));
+        configuration.getGenerator().getGenerate().setSourcesOnViews(false);
+        return configuration;
+    }
+
+    /** The README's way from a mysqldump file to a full snapshot: the plugin runs the file as one statement. */
+    @Test
+    void mysqldumpsOutputWithoutItsSqlModeLoadsWithTheColumnTypesOfTheOriginalViews(@TempDir Path dumps) throws Exception
+    {
+        try (Connection connection = root(); Statement statement = connection.createStatement()) {
+            statement.execute("CREATE DATABASE `original`");
+            try {
+                statement.execute("CREATE TABLE `original`.`a` (`id` int NOT NULL, `email` varchar(255) NOT NULL, PRIMARY KEY (`id`))");
+                statement.execute("CREATE VIEW `original`.`v` AS SELECT `id`, upper(`email`) AS `email_upper` FROM `original`.`a`");
+                DumpOptions options = DumpOptions.builder().schemas("original").build();
+                String original = dialect.dumper().dump(connection, options);
+                String dumped = Files.readString(mysqldump(dumps, "root", "--skip-triggers --set-gtid-purged=OFF original"));
+                String withoutSqlMode = dumped.replace(", SQL_MODE='NO_AUTO_VALUE_ON_ZERO'", "");
+
+                assertThat(reloaded(withoutSqlMode)).isEqualTo(original);
+                assertThat(reloaded(dumped)).as("with mysqldump's SQL mode").isNotEqualTo(original);
+            } finally {
+                statement.execute("DROP DATABASE `original`");
+            }
+        }
+    }
+
+    /** Our dump of a database that the script has created, with the name of the original. */
+    private String reloaded(String script) throws Exception
+    {
+        try (Connection connection = root(); Statement statement = connection.createStatement()) {
+            statement.execute("CREATE DATABASE `reloaded`");
+            try {
+                String url = "jdbc:mysql://" + container.getHost() + ":" + container.getMappedPort(3306) + "/reloaded?allowMultiQueries=true";
+                try (Connection multi = DriverManager.getConnection(url, "root", container.getPassword()); Statement all = multi.createStatement()) {
+                    all.execute(script);
+                }
+                return dialect.dumper().dump(connection, DumpOptions.builder().schemas("reloaded").build()).replace("`reloaded`", "`original`");
+            } finally {
+                statement.execute("DROP DATABASE `reloaded`");
+            }
+        }
+    }
+
+    /** The model of our own dump, as {@link #tablesOf(Path, String)} gives that of mysqldump's. */
+    private InformationSchema tablesOfOurDump(String... schemas) throws Exception
+    {
+        return tablesOf(dump(DumpOptions.builder().schemas(schemas).views(DumpMode.FULL).routines(DumpMode.NONE).build(), "ours-" + schemas.length + ".sql"), null);
+    }
+
+    /**
+     * The tables and the plain projections in the file. Their definitions are left out: mysqldump's name no schema. So is {@code event_marks}, since a view
+     * over a bit column reports another default than the column.
+     */
+    private InformationSchema tablesOf(Path file, String defaultSchema) throws IOException
+    {
+        InformationSchema model = dialect.reader().readPartially(List.of(file), defaultSchema).result().informationSchema();
+        model.getViews().clear();
+        model.getTables().removeIf(table -> NOT_IN_MYSQLDUMP.contains(table.getTableName()));
+        model.getColumns().removeIf(column -> NOT_IN_MYSQLDUMP.contains(column.getTableName()));
+        return model;
+    }
+
+    private static void assertModelsEqual(InformationSchema dumped, InformationSchema ours, String arguments)
+    {
+        ModelDiff diff = ModelDiff.compare(dumped, ours);
+        assertThat(diff.readerXml()).as("mysqldump " + arguments).isEqualTo(diff.liveXml());
+        assertThat(ours.getTables()).hasSizeGreaterThan(6);
+    }
+
+    /** What the container's own {@code mysqldump --no-data} prints. */
+    private Path mysqldump(Path directory, String user, String arguments) throws Exception
+    {
+        ExecResult result = container.execInContainer(StandardCharsets.UTF_8, "sh", "-c",
+            "MYSQL_PWD=" + (user.equals("root") ? container.getPassword() : user) + " mysqldump -u" + user + " --default-character-set=utf8mb4 --no-data " + arguments);
+        assertThat(result.getExitCode()).as(arguments + ": " + result.getStderr()).isZero();
+        return Files.writeString(Files.createTempFile(directory, "dump", ".sql"), result.getStdout());
     }
 
     @Test

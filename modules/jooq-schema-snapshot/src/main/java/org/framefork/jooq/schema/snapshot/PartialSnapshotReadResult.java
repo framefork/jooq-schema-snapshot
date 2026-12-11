@@ -9,9 +9,17 @@ import java.util.stream.Collectors;
  *
  * @param result the model and the warnings; an untyped view is in the model without columns
  * @param untypedViews the views whose column types the reader could not tell, in the order of the files
+ * @param foreign whether a file is in a format that the dialect's dumper does not write, see {@link SnapshotReader#foreignFormat}. The warnings then tell
+ *     what the generated code lacks, so they go to the log as warnings.
  */
-public record PartialSnapshotReadResult(SnapshotReadResult result, List<UntypedView> untypedViews)
+public record PartialSnapshotReadResult(SnapshotReadResult result, List<UntypedView> untypedViews, boolean foreign)
 {
+
+    /** The result of a read whose files are all in the format of the dialect's dumper. */
+    public PartialSnapshotReadResult(SnapshotReadResult result, List<UntypedView> untypedViews)
+    {
+        this(result, untypedViews, false);
+    }
 
     public PartialSnapshotReadResult
     {

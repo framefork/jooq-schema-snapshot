@@ -1,6 +1,6 @@
 # MySQL reader rules
 
-`MySqlDdlReader` does not parse SQL in general. It reads MySQL's own canonical `SHOW CREATE TABLE` and `SHOW CREATE VIEW` output and the headers of functions and procedures, as `MySqlSchemaDumper` writes them, and builds jOOQ's information_schema model from it. The model must equal what jOOQ's `XMLGenerator` exports from the live database through `MySQLDatabase`, so that the generated Java is the same as when jOOQ reads the database itself.
+`MySqlDdlReader` does not parse SQL in general. It reads MySQL's own canonical `SHOW CREATE TABLE` and `SHOW CREATE VIEW` output and the headers of functions and procedures, as `MySqlSchemaDumper` writes them, or the tables and views of [mysqldump](#mysqldump-output), and builds jOOQ's information_schema model from it. The model must equal what jOOQ's `XMLGenerator` exports from the live database through `MySQLDatabase`, so that the generated Java is the same as when jOOQ reads the database itself.
 
 What the reader encodes is therefore not a grammar but two sets of facts:
 
@@ -12,12 +12,27 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 ## Input
 
 - A file holds any number of statements. A statement ends with `;` at the end of a line. A routine with a body stands in a `DELIMITER` block instead. The first line that holds only the delimiter ends it, and `DELIMITER ;` has to follow. The dumper picks a delimiter that is nowhere in the statement.
-- An object's schema comes from its qualified name (`` CREATE TABLE `app`.`orders` ``), else from the last `` USE `app`; `` in the file, else from a file name `<schema>.<object>.sql`. The dumper always qualifies names, so each statement stands alone.
+- An object's schema comes from its qualified name (`` CREATE TABLE `app`.`orders` ``), else from the last `` USE `app`; `` or header comment of mysqldump above it in the file, else it is the default schema given to the reader, else it comes from a file name `<schema>.<object>.sql`. The dumper always qualifies names, so each statement stands alone.
 - Comment lines above a statement are kept with it. Lines starting with the view column header marker (`-- @column `) belong to the `CREATE VIEW` below them; above anything else they fail.
 - CRLF line ends read like LF, for checkouts with `core.autocrlf`.
 - Version comments such as `/*!80000 INVISIBLE */` are unwrapped.
 - Anything the reader does not recognize fails with a `MySqlDdlException` naming the file and line, so a new construct fails the build instead of generating something wrong.
-- Splitting and parsing are separate stages (`MySqlStatementSplitter`, then the parser), so another input format, such as `mysqldump --no-data` output, can be added as a second splitter.
+- Splitting and parsing are separate stages: `MySqlStatementSplitter`, then the parser.
+
+## mysqldump output
+
+`mysqldump --no-data` prints a table as `SHOW CREATE TABLE` does, so the rules below apply to it. `MySqlDump` holds what differs, and nothing in it applies to a statement that the dumper writes.
+
+- Statements that say nothing about the schema are skipped. The list is fixed, in mysqldump's exact form: `SET`, `DROP`, `CREATE DATABASE`, `ALTER DATABASE … CHARACTER SET`, and `INSERT … VALUES` or `REPLACE … VALUES` with the `LOCK TABLES`, `DISABLE KEYS` and `set autocommit` around it, and `FLUSH PRIVILEGES`. All but the `SET` of the GTID set and the rows have to stand on one line, so that a missing `;` cannot swallow the statement after it.
+- A `DELIMITER` block is the dumper's when its statement is a `CREATE FUNCTION` or `CREATE PROCEDURE` with a qualified name. mysqldump never qualifies the name. Any other block has to hold a trigger, an event or a routine, and is skipped whole, because a body can hold anything, a `CREATE TABLE` at the start of a line included. The block ends at a line `DELIMITER ;` after a line that ends with the delimiter. Skipped routines give a warning.
+- mysqldump writes a view twice: first a placeholder (`` CREATE VIEW `v` AS SELECT 1 AS `id` ``), then the view, in several version comments. The placeholder is skipped, and the file fails if the view does not follow. The view is read without its `WITH … CHECK OPTION`.
+- mysqldump leaves the view's own schema out of its select. A table without a schema there is one of the view's schema.
+- A file without any `CREATE TABLE` fails. So does a file that drops a table it creates above.
+- The header comment (`-- Host: …    Database: app`) names the schema of what follows it, until the next header or `USE`. It goes before a default schema, so the configuration cannot give the tables of one database to another. It counts only between two statements, and below the line `-- MySQL dump …`.
+- A file with the header comment but without its closing line `-- Dump completed` gives a warning that it may be cut off.
+- `USE` is read in every form that MySQL's client takes, and ends with its line.
+- The tables and views of MySQL's own schemas (`mysql`, `sys`, `information_schema`, `performance_schema`) are left out.
+- A file that is not valid UTF-8 fails. A byte order mark is ignored.
 
 ## Types
 

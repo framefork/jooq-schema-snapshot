@@ -45,7 +45,7 @@ The core module defines the pieces every dialect shares:
 
 Limits of the MySQL reader:
 
-- It reads the dumper's canonical form only: normalized `SHOW CREATE` output, one table element per line, and the dumper's own form of a routine. Plain `mysqldump` output is not supported.
+- It reads the dumper's canonical form: normalized `SHOW CREATE` output, one table element per line, and the dumper's own form of a routine. It also reads the tables and views of `mysqldump --no-data` output, see [A mysqldump file as the snapshot](#a-mysqldump-file-as-the-snapshot). Any other SQL fails with the file and line.
 - A column type outside the list above fails with the file and line.
 - A view needs a view column header, unless the snapshot holds its SQL and it is a plain projection of one table that is in the snapshot. A view without column types fails the build only when jOOQ would generate its class, see [Views without column types](#views-without-column-types).
 - An expression in a check constraint, a default or a generated column can read differently from how jOOQ reads it from the live database, when it holds a non-ASCII string, or a string in another character set than `utf8mb4`. The generated code then differs, and `verifyJooqSnapshot` reports it. To pass the check, leave the table out with the dump's `excludes`.
@@ -258,6 +258,84 @@ Limits of `full` on MySQL:
 - CRLF line ends in a body become LF, also inside string literals.
 - A routine in another language than SQL, such as JavaScript on MySQL 9, fails the dump. Leave it out with `excludes`, or use `signatures`.
 
+### A mysqldump file as the snapshot
+
+`generateJooqFromSnapshot` and `MySqlSnapshotDatabase` also read what MySQL's own `mysqldump` writes, in place of a snapshot from `exportJooqSnapshot`:
+
+```shell
+mysqldump --no-data --skip-triggers --set-gtid-purged=OFF app > src/main/jooq/schema.sql
+```
+
+`--skip-triggers` and `--set-gtid-purged=OFF` are not necessary for the reader. The first leaves out what jOOQ does not use. The second keeps a value out of the file that changes with every transaction on the server.
+
+```kotlin
+jooqSchemaSnapshot {
+    dialect = "mysql"
+    generateViews = false // if the generated code needs no views
+    verify {
+        addToCheck = false // verifyJooqSnapshot fails on a mysqldump file
+    }
+}
+```
+
+What differs between two dumps of the same schema, such as `AUTO_INCREMENT=` values, dates or definers, shows in the file's diff, and does not change the generated code.
+
+The schema of a table:
+
+- **A dump of one database:** you do nothing. mysqldump names the database in a comment at the top of the file (`-- Host: …    Database: app`). A dump with `--skip-comments` or `--compact` has no such comment. Then set `schemas = listOf("app")`, or dump with `--databases app`.
+- **A dump of several databases** (`--databases app reporting`, `--all-databases`): you do nothing. The file has a `USE` for each database. MySQL's own databases are left out.
+- **Dumps joined by hand into one file:** you do nothing if each part still has its comment or its `USE`. Otherwise, write a `USE app;` line above each part.
+
+- **A dump of a database with another name than in the generated code:** set the dump's name as the input schema and the other one as jOOQ's `outputSchema`, in your [generator configuration](#generator-configuration). Leave `schemas` unset.
+
+  ```xml
+  <database>
+    <inputSchema>app_dev</inputSchema>
+    <outputSchema>app</outputSchema>
+  </database>
+  ```
+
+The reader takes the first of these: the qualified name of the table, the last `USE` or comment of mysqldump above it, the default schema, a file name `<schema>.<object>.sql`. The default schema is the entry in `schemas`, if there is exactly one. With jOOQ's own plugins it is the database property `defaultSchema`, next to `scripts`, and with the Java API a parameter of `MySqlDdlReader.read`.
+
+What the reader takes from the file:
+
+- **Tables** are read as from a snapshot.
+- **Views:** mysqldump writes no column types. The reader takes the types of a view that selects plain columns of one table from that table. For any other view, see [Views without column types](#views-without-column-types). A column header in the file is lost with the next dump. On MySQL 9.7, the live database gives a view's `bit` column another default than its table's, and code generated from the file has the table's.
+- **Functions and procedures** (`--routines`) are left out, with a warning that names them.
+- **The drift check:** `verifyJooqSnapshot` fails with an explanation, because the file never equals a fresh dump.
+
+The reader skips a fixed list of statements that say nothing about the schema, in the form `mysqldump` from MySQL 8.4 and 9.7 writes them: `SET`, `DROP`, `CREATE DATABASE`, `ALTER DATABASE`, triggers, events, `FLUSH PRIVILEGES`, and rows (`INSERT`, `REPLACE`) with their locks and transactions. Everything else fails. The file has to be UTF-8: mysqldump with rows can write binary values, unless you use `--hex-blob`. Output of `mariadb-dump` is not supported.
+
+#### From a mysqldump file to a full snapshot
+
+If a build can use Docker, let `exportJooqSnapshot` load the file into a throwaway database and dump that. The snapshot then has the column types of all views, and `verifyJooqSnapshot` works:
+
+```shell
+mysqldump --no-data --skip-triggers --set-gtid-purged=OFF app \
+  | sed "s/, SQL_MODE='NO_AUTO_VALUE_ON_ZERO'//" > src/main/mysql/app.sql
+```
+
+```kotlin
+jooqSchemaSnapshot {
+    dialect = "mysql"
+    database {
+        testcontainers {
+            databaseName = "app"
+            username = "root" // the DEFINER of a view needs a privileged user
+        }
+    }
+    migrations {
+        sqlScripts {
+            scripts.from(layout.projectDirectory.file("src/main/mysql/app.sql"))
+        }
+    }
+}
+```
+
+- Do not use `--routines`, `--events` or `--compact`. The first two write `DELIMITER`, which only the `mysql` client understands. With `--compact`, the foreign key checks stay on, and a table that refers to a later one fails.
+- `sed` keeps the strict SQL mode of the server. mysqldump's own mode is not strict, and MySQL can then report other nullability and defaults for a view's column than in the original database. An example is `upper(email)`, which becomes `NOT NULL`. The drift check cannot find that, because it loads the same file.
+- A view that calls a function does not load, because the file has no functions. Leave the view out with `--ignore-table=app.<view>`.
+
 ## Dumping a schema
 
 The dumper is a feature of its own, usable from any Java code with a JDBC connection; the caller brings the connection and the JDBC driver:
@@ -456,7 +534,7 @@ What the plugin sets on top of the file:
 | `<database><name>` | the dialect's snapshot `Database`, with `scripts` set to the snapshot | jOOQ's live `Database` (`MySQLDatabase`) | same |
 | `<jdbc>` | removed | the source database | same |
 | `<database><schemata>` | `schemas`, when the file names neither schemata nor an input schema | same, or the dumped schemas | the dumped schemas |
-| `<database><properties>` | the file's; plus `includeViews = false` with `generateViews = false` | the file's, plus `dump { dialectOptions }` | `dump { dialectOptions }` |
+| `<database><properties>` | the file's; plus `includeViews = false` with `generateViews = false`, and `defaultSchema` with one entry in `schemas` | the file's, plus `dump { dialectOptions }` | `dump { dialectOptions }` |
 | includes, excludes | the file's | the file's, plus the objects the dump's options left out | only the dumped objects |
 | views | the file's; none with `generateViews = false` | same | all the dump holds |
 | routines | the file's; none with `dump { routines = "none" }` | same | all; none with `dump { routines = "none" }` |
@@ -525,6 +603,8 @@ build/jooq-schema-snapshot/
     ├── model/reader/app.orders.xml, model/live/app.orders.xml
     └── java/reader/…, java/live/…
 ```
+
+If the committed file is [mysqldump output](#a-mysqldump-file-as-the-snapshot), the task fails before it opens the database.
 
 Run it in CI on every change, and always on a jOOQ or database upgrade.
 
@@ -644,6 +724,8 @@ Even before the export, the generated code can differ from 0.1.0's in places whe
 - With `never`, set another mode and export the snapshot, or [leave the view out of the generated code](#views-without-column-types).
 
 **A Flyway location that does not exist fails the export** and the verification. Correct the location, or set `properties.put("flyway.failOnMissingLocations", "false")` in the `flyway` block to ignore it.
+
+**Schemas that are not in the snapshot fail the generation**, if it holds none of the schemas that `schemas` or your generator configuration names. Correct the names. They are case-sensitive.
 
 In the Java API, **`SnapshotObject.Kind` has new constants**: `SCHEMA`, `FUNCTION` and `PROCEDURE`. A `switch` expression over it without a `default` needs branches for them.
 

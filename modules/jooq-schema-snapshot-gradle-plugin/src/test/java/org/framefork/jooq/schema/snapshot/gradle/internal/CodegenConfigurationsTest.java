@@ -83,7 +83,7 @@ class CodegenConfigurationsTest
         assertThat(database.getInputSchema()).isEqualTo("app");
         assertThat(database.getSchemata()).as("the file names its schema, so the plugin's schemas do not apply").isEmpty();
         assertThat(database.getForcedTypes()).hasSize(1);
-        assertThat(database.getProperties()).extracting(Property::getKey).containsExactly("other", "scripts");
+        assertThat(database.getProperties()).extracting(Property::getKey).containsExactly("other", "scripts", "defaultSchema");
         assertThat(snapshot.getGenerator().getTarget().getPackageName()).isEqualTo("com.example.jooq");
         assertThat(snapshot.getGenerator().getTarget().isClean()).isTrue();
 
@@ -279,6 +279,24 @@ class CodegenConfigurationsTest
     }
 
     @Test
+    void theDefaultSchemaOfTheSnapshotIsTheOneSchemaUnlessTheConsumersPropertyNamesOne() throws Exception
+    {
+        assertThat(configurations(null).defaultSchema(List.of())).isNull();
+        assertThat(configurations(null).defaultSchema(List.of("app"))).isEqualTo("app");
+        assertThat(configurations(null).defaultSchema(List.of("app", "reporting"))).isNull();
+
+        Path file = dir.resolve("codegen.xml");
+        Files.writeString(file, """
+            <configuration><generator><database><properties>
+              <property><key>defaultSchema</key><value>theirs</value></property>
+            </properties></database></generator></configuration>
+            """);
+        assertThat(configurations(file).defaultSchema(List.of("app"))).isEqualTo("theirs");
+        assertThat(configurations(file).snapshotJava(dir.resolve("schema.sql"), List.of("app"), null, "com.example.jooq", dir.resolve("out")).getGenerator().getDatabase().getProperties())
+            .extracting(Property::getKey, Property::getValue).contains(tuple("defaultSchema", "theirs")).doesNotContain(tuple("defaultSchema", "app"));
+    }
+
+    @Test
     void theGeneratedCodeHasNoViewsWhenThePluginOrTheConsumersPropertySaysSo() throws Exception
     {
         CodegenConfigurations off = new CodegenConfigurations(new TestDialect(), null, dir, DumpMode.SIGNATURES, Map.of(), false);
@@ -290,7 +308,7 @@ class CodegenConfigurationsTest
         CodegenConfigurations on = configurations(null);
         assertThat(on.generatesViews()).isTrue();
         assertThat(on.snapshotJava(dir.resolve("schema.sql"), List.of("app"), null, "com.example.jooq", dir.resolve("out")).getGenerator().getDatabase().getProperties())
-            .extracting(Property::getKey).containsExactly("scripts");
+            .extracting(Property::getKey).containsExactly("scripts", "defaultSchema");
 
         Path file = dir.resolve("codegen.xml");
         Files.writeString(file, """

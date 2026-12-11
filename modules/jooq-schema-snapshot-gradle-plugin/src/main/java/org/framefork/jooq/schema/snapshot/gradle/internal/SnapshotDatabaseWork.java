@@ -23,6 +23,7 @@ import org.framefork.jooq.schema.snapshot.PartialSnapshotReadResult;
 import org.framefork.jooq.schema.snapshot.SnapshotDialect;
 import org.framefork.jooq.schema.snapshot.SnapshotDialects;
 import org.framefork.jooq.schema.snapshot.SnapshotException;
+import org.framefork.jooq.schema.snapshot.SnapshotFile;
 import org.framefork.jooq.schema.snapshot.ViewColumnHeader;
 import org.framefork.jooq.schema.snapshot.check.DriftMessages;
 import org.framefork.jooq.schema.snapshot.check.ModelDiff;
@@ -89,6 +90,7 @@ final class SnapshotDatabaseWork
             JooqRuntime.requireVersion(parameters.getJooqVersion().get(), parameters.getJooqGroup().get());
         }
         Path committed = parameters.getSnapshotFile().get().getAsFile().toPath().toAbsolutePath();
+        requireOwnFormat(committed);
         Path report = parameters.getReportDirectory().get().getAsFile().toPath().toAbsolutePath();
         deleteRecursively(report);
         Files.createDirectories(report);
@@ -136,7 +138,7 @@ final class SnapshotDatabaseWork
             }
 
             List<String> problems = new ArrayList<>();
-            String committedContent = Files.exists(committed) ? Files.readString(committed, StandardCharsets.UTF_8) : "";
+            String committedContent = Files.exists(committed) ? SnapshotFile.read(committed) : "";
             Optional<SnapshotDiff> stale = SnapshotDiff.compare(dialect.reader(), committed.getFileName().toString(), committedContent, dump.content());
             stale.ifPresent(diff -> problems.add(DriftMessages.staleSnapshot(diff, migrationsConfigured(), parameters.getExportCommand().get(), relative(committed), relative(expected))));
             if (liveModel != null) {
@@ -157,6 +159,24 @@ final class SnapshotDatabaseWork
         log.lifecycle(readerDriftCheck
             ? "[jooq-schema-snapshot] the committed snapshot matches {}, and the reader reads it as jOOQ reads the database"
             : "[jooq-schema-snapshot] the committed snapshot matches {}", migrationsConfigured() ? "the schema the migrations produce" : "the database schema");
+    }
+
+    /** Fails on a committed file that no dump can equal, before a database starts. */
+    private void requireOwnFormat(Path committed) throws IOException
+    {
+        if (!Files.exists(committed)) {
+            return;
+        }
+        String content;
+        try {
+            content = SnapshotFile.read(committed);
+        } catch (SnapshotException e) {
+            throw new GradleException("Cannot read the jOOQ schema snapshot: " + e.getMessage(), e);
+        }
+        String format = dialect.reader().foreignFormat(committed.getFileName().toString(), content);
+        if (format != null) {
+            throw new GradleException(DriftMessages.foreignFormat(format, parameters.getExportCommand().get(), relative(committed)));
+        }
     }
 
     private DatabaseSource open() throws Exception

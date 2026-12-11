@@ -674,7 +674,7 @@ class MySqlDdlReaderTest
             CREATE VIEW `s`.`z` AS select 1 AS `n`;
             """);
 
-        PartialSnapshotReadResult read = MySqlDdlReader.readPartially(List.of(dir));
+        PartialSnapshotReadResult read = MySqlDdlReader.readPartially(List.of(dir), null);
 
         assertThat(read.untypedViews()).containsExactly(
             new UntypedView("s", "a", "schema.sql:1", "its source s.z is a view"),
@@ -686,7 +686,7 @@ class MySqlDdlReaderTest
         assertThatThrownBy(this::read).isInstanceOf(MySqlDdlException.class).hasMessageStartingWith("schema.sql:1: the column types of view s.a cannot be inferred, its source s.z is a view. Add one line");
 
         write("broken.sql", "CREATE TABLE `s`.`t` (\n  `m` int NOT NULL\n) ENGINE=InnoDB;\n");
-        assertThatThrownBy(() -> MySqlDdlReader.readPartially(List.of(dir))).isInstanceOf(MySqlDdlException.class).hasMessageContaining("schema.sql:6: the view selects n, which s.t does not define");
+        assertThatThrownBy(() -> MySqlDdlReader.readPartially(List.of(dir), null)).isInstanceOf(MySqlDdlException.class).hasMessageContaining("schema.sql:6: the view selects n, which s.t does not define");
     }
 
     @Test

@@ -16,6 +16,7 @@ import org.jooq.FilePattern;
 import org.jooq.SQLDialect;
 import org.jooq.Source;
 import org.jooq.impl.DSL;
+import org.jooq.meta.SchemaDefinition;
 import org.jooq.meta.TableDefinition;
 import org.jooq.meta.xml.FrameforkInMemoryXMLDatabase;
 import org.jooq.tools.JooqLogger;
@@ -26,7 +27,8 @@ import org.jooq.util.xml.jaxb.InformationSchema;
  * dialect's {@link SnapshotReader} and hands the model to jOOQ's {@code XMLDatabase} in memory, with no XML file.
  *
  * <p>The {@code scripts} property has the name and meaning of jOOQ's {@code DDLDatabase} property: a file, a directory (every {@code .sql} file directly
- * in it) or a pattern, resolved against jOOQ's basedir. The reader's warnings go to jOOQ's log at {@code INFO}; a reader error fails the generation
+ * in it) or a pattern, resolved against jOOQ's basedir. The reader's warnings go to jOOQ's log at {@code INFO}, or at {@code WARN} for a file that the
+ * dialect's dumper does not write; a reader error fails the generation
  * with the file and line, unless the generator's {@code onError} says otherwise. A view whose column types the reader cannot tell fails the generation
  * only when jOOQ would generate it: its includes and excludes select it, and the property {@value #INCLUDE_VIEWS_PROPERTY} is not {@code false}. Nothing else counts as
  * leaving the view out: no programmatic filter of jOOQ's, and no generator flags such as {@code tables} and {@code records}. No {@code dialect} property is needed: {@link #dialect()} gives it.
@@ -40,10 +42,16 @@ public abstract class SnapshotXMLDatabase extends FrameforkInMemoryXMLDatabase
     /** The property that leaves every view out of the generated code when it is {@code false}. The default is {@code true}. */
     public static final String INCLUDE_VIEWS_PROPERTY = "includeViews";
 
+    /** The property that names the schema of an object for which the files give none, if the dialect's reader takes one. */
+    public static final String DEFAULT_SCHEMA_PROPERTY = "defaultSchema";
+
     private static final JooqLogger log = JooqLogger.getLogger(SnapshotXMLDatabase.class);
 
     /** The views of the model without column types. Set when the model is loaded. */
     private List<UntypedView> untypedViews = List.of();
+
+    /** Whether a file of the model is the output of another tool. Set when the model is loaded. */
+    private boolean foreign;
 
     /** The reader of the dialect's snapshot SQL. */
     protected abstract SnapshotReader reader();
@@ -63,15 +71,36 @@ public abstract class SnapshotXMLDatabase extends FrameforkInMemoryXMLDatabase
         List<Path> files = scriptFiles();
         PartialSnapshotReadResult read;
         try {
-            read = reader().readPartially(files, null);
+            read = reader().readPartially(files, getProperties().getProperty(DEFAULT_SCHEMA_PROPERTY));
         } catch (IOException e) {
             throw new UncheckedIOException("Cannot read the jOOQ schema snapshot " + files, e);
         }
         for (String warning : read.result().warnings()) {
-            log.info("jOOQ schema snapshot", warning);
+            if (read.foreign()) {
+                log.warn("jOOQ schema snapshot", warning);
+            } else {
+                log.info("jOOQ schema snapshot", warning);
+            }
         }
         untypedViews = read.untypedViews();
+        foreign = read.foreign();
         return read.result().informationSchema();
+    }
+
+    /** @throws SnapshotException when the snapshot holds none of the schemas to generate, where jOOQ would generate nothing without failing */
+    @Override
+    protected List<SchemaDefinition> getSchemata0()
+    {
+        List<SchemaDefinition> schemata = super.getSchemata0();
+        // Empty while jOOQ asks for the schemas because the configuration names none.
+        List<String> wanted = getInputSchemata();
+        List<String> held = schemata.stream().map(SchemaDefinition::getName).toList();
+        if (!wanted.isEmpty() && wanted.stream().noneMatch(held::contains)) {
+            throw new SnapshotException("The schema snapshot holds none of the schemas to generate, " + wanted + ". It holds " + held + ". Schema names are case-sensitive."
+                + (foreign ? " The file itself names them, and that goes before the configuration. To give the generated code another schema name, set jOOQ's inputSchema to the name in the file"
+                    + " and its outputSchema to the other one." : ""));
+        }
+        return schemata;
     }
 
     /**

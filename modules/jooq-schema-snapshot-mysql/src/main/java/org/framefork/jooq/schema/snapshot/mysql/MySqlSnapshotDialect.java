@@ -35,13 +35,19 @@ public final class MySqlSnapshotDialect implements SnapshotDialect
         @Override
         public PartialSnapshotReadResult readPartially(Collection<Path> filesOrDirectories, @Nullable String defaultSchema) throws IOException
         {
-            return MySqlDdlReader.readPartially(filesOrDirectories);
+            return MySqlDdlReader.readPartially(filesOrDirectories, defaultSchema);
         }
 
         @Override
         public List<SnapshotStatement> statements(String fileName, String content)
         {
             return MySqlDdlReader.statements(fileName, content);
+        }
+
+        @Override
+        public @Nullable String foreignFormat(String fileName, String content)
+        {
+            return MySqlDdlReader.isMysqldump(fileName, content) ? "mysqldump output" : null;
         }
     };
 

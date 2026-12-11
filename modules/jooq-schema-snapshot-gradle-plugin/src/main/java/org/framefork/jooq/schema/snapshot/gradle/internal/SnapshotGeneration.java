@@ -5,10 +5,10 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import org.framefork.jooq.schema.snapshot.DumpMode;
+import org.framefork.jooq.schema.snapshot.PartialSnapshotReadResult;
 import org.framefork.jooq.schema.snapshot.SnapshotDialect;
 import org.framefork.jooq.schema.snapshot.SnapshotDialects;
 import org.framefork.jooq.schema.snapshot.SnapshotException;
-import org.framefork.jooq.schema.snapshot.SnapshotReadResult;
 import org.gradle.api.GradleException;
 import org.gradle.api.logging.Logger;
 import org.gradle.api.logging.Logging;
@@ -41,15 +41,16 @@ final class SnapshotGeneration
         // Read once up front: a reader error then names the snapshot's file and line without jOOQ's wrapping, and the warnings reach Gradle's log
         // even though the generator logs only warnings of its own.
         long started = System.nanoTime();
-        SnapshotReadResult read;
+        PartialSnapshotReadResult read;
         try {
             // A view without column types fails the generation below, and only when jOOQ generates it.
-            read = dialect.reader().readPartially(List.of(snapshot), null).result();
+            read = dialect.reader().readPartially(List.of(snapshot), configurations.defaultSchema(parameters.getSchemas().get()));
         } catch (SnapshotException e) {
             throw new GradleException("Cannot read the jOOQ schema snapshot: " + e.getMessage(), e);
         }
-        for (String warning : read.warnings()) {
-            log.info("[jooq-schema-snapshot] {}", warning);
+        if (!read.foreign()) {
+            // jOOQ logs the warnings of the others itself, at a level that its default logging here shows.
+            read.result().warnings().forEach(warning -> log.info("[jooq-schema-snapshot] {}", warning));
         }
 
         Path output = parameters.getOutputDirectory().get().getAsFile().toPath();

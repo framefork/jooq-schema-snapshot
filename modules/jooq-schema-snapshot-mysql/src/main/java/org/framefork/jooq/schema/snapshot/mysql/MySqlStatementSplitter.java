@@ -11,8 +11,7 @@ import org.jspecify.annotations.Nullable;
 /**
  * The input stage of {@link MySqlDdlReader}: splits a file of MySQL's canonical {@code SHOW CREATE} output, and of the routines
  * {@link MySqlRoutineDumper} writes, into its statements, each with the {@link ViewColumnHeader} above it, and names the object each one creates,
- * without parsing it further. The parser stage takes the statements it yields, so another input format, such as {@code mysqldump} output, can come
- * in as a second splitter.
+ * without parsing it further. It splits the output of {@code mysqldump --no-data} as well: {@link MySqlDump} tells what to skip there.
  */
 final class MySqlStatementSplitter
 {
@@ -26,15 +25,25 @@ final class MySqlStatementSplitter
     {
     }
 
+    private static final Pattern PER_OBJECT = Pattern.compile("^([^.]+)\\.(.+)\\.sql$");
     private static final Pattern DELIMITER = Pattern.compile("^DELIMITER (\\S+)$");
-    private static final Pattern USE = Pattern.compile("^USE (`(?:[^`]|``)+`)$");
+    /** The {@code USE} of MySQL's client, which ends with the line. */
+    private static final Pattern USE =
+        Pattern.compile("\\s*USE\\s+(`(?:[^`]++|``)++`|\"[^\"]+\"|[^\\s;`\"']+)\\s*;?\\s*(?:(?:--\\s|#).*|/\\*.*\\*/\\s*;?\\s*)?", Pattern.CASE_INSENSITIVE);
 
-    static List<RawStatement> split(String fileName, String content)
+    /** A routine in the form of the dumper, which always names the schema, and no definer. */
+    private static final Pattern OWN_ROUTINE = Pattern.compile("^CREATE (?:FUNCTION|PROCEDURE) `(?:[^`]|``)+`\\.`");
+
+    /**
+     * @param defaultSchema the schema of an object for which neither its name, nor a {@code USE} or mysqldump's header comment above it gives one, or null to
+     *     take it from the file name
+     * @param dump collects what is mysqldump's in the file
+     */
+    static List<RawStatement> split(String fileName, String content, @Nullable String defaultSchema, MySqlDump dump)
     {
-        Matcher perObject = Pattern.compile("^([^.]+)\\.(.+)\\.sql$").matcher(fileName);
-        String currentSchema = perObject.matches() ? perObject.group(1) : null;
         // A checkout with core.autocrlf can turn the file's line ends into CRLF.
         String[] lines = content.replace("\r\n", "\n").split("\n", -1);
+        CurrentSchema current = new CurrentSchema(fileName, defaultSchema);
         List<RawStatement> result = new ArrayList<>();
         List<String> header = new ArrayList<>();
         List<Integer> headerLines = new ArrayList<>();
@@ -59,14 +68,35 @@ final class MySqlStatementSplitter
                     continue;
                 }
                 if (line.startsWith("--")) {
+                    String database = dump.headerDatabase(lines, i);
+                    if (database != null) {
+                        current.set(database);
+                    }
                     continue;
                 }
+                Matcher use = USE.matcher(line);
+                if (use.matches()) {
+                    requireNoHeader(fileName, header, headerLines);
+                    String name = use.group(1);
+                    current.set(name.startsWith("`") || name.startsWith("\"") ? MySqlLexer.unquoteIdentifier(name) : name);
+                    String text = String.join("\n", List.of(lines).subList(textStart, i + 1)).strip();
+                    result.add(new RawStatement(new SnapshotStatement(null, String.valueOf(current.schema()), text, textStart + 1), line.strip(), List.of(), List.of(), i + 1, current.schema()));
+                    textStart = -1;
+                    continue;
+                }
+                String currentSchema = current.schema();
                 Matcher block = DELIMITER.matcher(line.stripTrailing());
                 if (block.matches()) {
+                    if (i == lastNonBlank || !OWN_ROUTINE.matcher(lines[i + 1]).find()) {
+                        requireNoHeader(fileName, header, headerLines);
+                        i = dump.skipBlock(fileName, lines, i, block.group(1), currentSchema);
+                        textStart = -1;
+                        continue;
+                    }
                     int end = blockEnd(fileName, lines, i, block.group(1));
                     String sql = String.join("\n", List.of(lines).subList(i + 1, end)).strip();
                     String text = String.join("\n", List.of(lines).subList(textStart, end + 2)).strip();
-                    result.add(new RawStatement(statement(fileName, i + 2, sql, currentSchema, text, textStart + 1), sql, List.copyOf(header), List.copyOf(headerLines), i + 2, currentSchema));
+                    result.add(new RawStatement(statement(fileName, i + 2, sql, currentSchema, dump, text, textStart + 1), sql, List.copyOf(header), List.copyOf(headerLines), i + 2, currentSchema));
                     header.clear();
                     headerLines.clear();
                     textStart = -1;
@@ -82,28 +112,69 @@ final class MySqlStatementSplitter
                     sql = sql.substring(0, sql.length() - 1);
                 }
                 String text = String.join("\n", List.of(lines).subList(textStart, i + 1)).strip();
-                Matcher use = USE.matcher(sql);
-                SnapshotStatement statement;
-                if (use.matches()) {
-                    if (!header.isEmpty()) {
-                        throw new MySqlDdlException(fileName + ":" + headerLines.getFirst() + ": a " + ViewColumnHeader.MARKER.strip() + " header belongs only above a CREATE VIEW");
-                    }
-                    currentSchema = MySqlLexer.unquoteIdentifier(use.group(1));
-                    statement = new SnapshotStatement(null, currentSchema, text, textStart + 1);
-                } else {
-                    statement = statement(fileName, sqlStart + 1, sql, currentSchema, text, textStart + 1);
-                }
-                result.add(new RawStatement(statement, sql, List.copyOf(header), List.copyOf(headerLines), sqlStart + 1, currentSchema));
-                header.clear();
-                headerLines.clear();
+                int textLine = textStart + 1;
+                int sqlLine = sqlStart + 1;
                 textStart = -1;
                 sqlStart = -1;
+                String currentSchema = current.schema();
+                if (dump.skips(sql, currentSchema, sqlLine)) {
+                    requireNoHeader(fileName, header, headerLines);
+                    String dropped = MySqlDump.dropped(sql, currentSchema);
+                    if (dropped != null && result.stream().anyMatch(raw -> raw.statement().schema() != null && raw.statement().qualifiedName().equals(dropped))) {
+                        throw new MySqlDdlException(fileName + ":" + sqlLine + ": the file drops " + dropped + ", which it creates above");
+                    }
+                    continue;
+                }
+                String view = dump.view(sql);
+                if (view != null) {
+                    sql = view;
+                }
+                SnapshotStatement statement = statement(fileName, sqlLine, sql, currentSchema, dump, text, textLine);
+                // Only mysqldump dumps these, with all databases.
+                if (!dump.found() || !MySqlDump.isSystemSchema(statement.schema())) {
+                    result.add(new RawStatement(statement, sql, List.copyOf(header), List.copyOf(headerLines), sqlLine, currentSchema));
+                }
+                header.clear();
+                headerLines.clear();
             }
         }
         if (!header.isEmpty()) {
             throw new MySqlDdlException(fileName + ":" + headerLines.getFirst() + ": a " + ViewColumnHeader.MARKER.strip() + " header without a CREATE VIEW below it");
         }
+        dump.requireViews(fileName, result.stream().map(RawStatement::statement).toList());
         return result;
+    }
+
+    /** The schema of an unqualified name at the place in the file. What the file says goes before the default. */
+    private static final class CurrentSchema
+    {
+
+        private final @Nullable String otherwise;
+        private @Nullable String named;
+
+        CurrentSchema(String fileName, @Nullable String defaultSchema)
+        {
+            Matcher perObject = PER_OBJECT.matcher(fileName);
+            this.otherwise = defaultSchema != null || !perObject.matches() ? defaultSchema : perObject.group(1);
+        }
+
+        /** @param schema what a {@code USE} or the header comment of mysqldump names, empty when the header is of several databases */
+        void set(String schema)
+        {
+            named = schema.isEmpty() ? null : schema;
+        }
+
+        @Nullable String schema()
+        {
+            return named != null ? named : otherwise;
+        }
+    }
+
+    private static void requireNoHeader(String fileName, List<String> header, List<Integer> headerLines)
+    {
+        if (!header.isEmpty()) {
+            throw new MySqlDdlException(fileName + ":" + headerLines.getFirst() + ": a " + ViewColumnHeader.MARKER.strip() + " header belongs only above a CREATE VIEW");
+        }
     }
 
     /**
@@ -123,13 +194,19 @@ final class MySqlStatementSplitter
         throw new MySqlDdlException(fileName + ":" + (start + 1) + ": no line " + delimiter + " ends the statement of this DELIMITER block");
     }
 
-    private static SnapshotStatement statement(String fileName, int sqlLine, String sql, @Nullable String currentSchema, String text, int textLine)
+    private static SnapshotStatement statement(String fileName, int sqlLine, String sql, @Nullable String currentSchema, MySqlDump dump, String text, int textLine)
     {
         String[] name = objectName(fileName, sqlLine, sql);
         String schema = name[0] != null ? name[0] : currentSchema;
         if (schema == null) {
+            if (dump.found()) {
+                throw new MySqlDdlException(fileName + ":" + sqlLine + ": no schema for " + name[1] + ". The file is mysqldump output that does not name its database."
+                    + " Set schemas = listOf(\"…\") in jooqSchemaSnapshot { } (without the Gradle plugin, the property defaultSchema of MySqlSnapshotDatabase or the parameter"
+                    + " defaultSchema of MySqlDdlReader), or dump again with mysqldump --databases. You can also add a USE statement to the file");
+            }
             throw new MySqlDdlException(fileName + ":" + sqlLine + ": no schema for " + name[1]
-                + "; qualify the name (`schema`.`" + name[1] + "`), add a USE statement above it, or name the file <schema>.<object>.sql");
+                + "; qualify the name (`schema`.`" + name[1] + "`), add a USE statement above it, name the file <schema>.<object>.sql, or name the default schema: one entry in jooqSchemaSnapshot { schemas },"
+                + " the property defaultSchema of MySqlSnapshotDatabase, or the parameter defaultSchema of MySqlDdlReader");
         }
         return new SnapshotStatement(schema, name[1], text, textLine);
     }
@@ -140,7 +217,14 @@ final class MySqlStatementSplitter
         MySqlLexer lexer = new MySqlLexer(sql);
         try {
             lexer.expect("CREATE");
-            if (lexer.peekIs("TABLE") || lexer.peekIs("FUNCTION") || lexer.peekIs("PROCEDURE")) {
+            if (lexer.peekIs("TABLE")) {
+                lexer.next();
+                if (lexer.peekIs("IF")) {
+                    lexer.next();
+                    lexer.expect("NOT");
+                    lexer.expect("EXISTS");
+                }
+            } else if (lexer.peekIs("FUNCTION") || lexer.peekIs("PROCEDURE")) {
                 lexer.next();
             } else {
                 // CREATE ALGORITHM=… SQL SECURITY … VIEW

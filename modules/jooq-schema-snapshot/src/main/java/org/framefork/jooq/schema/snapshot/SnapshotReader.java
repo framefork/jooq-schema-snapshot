@@ -37,4 +37,16 @@ public interface SnapshotReader
      */
     List<SnapshotStatement> statements(String fileName, String content);
 
+    /**
+     * What the content is when the reader reads it and the dialect's dumper does not write it, as words for a message, such as
+     * {@code mysqldump output}, or {@code null}. The stale-snapshot check cannot compare such a file, and says so in place of calling every object
+     * changed. The default is {@code null}.
+     *
+     * @param fileName names the file in errors
+     */
+    default @Nullable String foreignFormat(String fileName, String content)
+    {
+        return null;
+    }
+
 }

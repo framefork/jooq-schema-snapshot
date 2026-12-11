@@ -2,7 +2,11 @@ package org.framefork.jooq.schema.snapshot.gradle.testing;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import org.gradle.testkit.runner.BuildResult;
 import org.gradle.testkit.runner.TaskOutcome;
 import org.junit.jupiter.api.Test;
@@ -217,6 +221,105 @@ class GenerateFromSnapshotTest
         build.build("jooqCodegen");
         assertThat(build.exists("build/generated-sources/jooq/com/example/app/jooq/tables/Orders.java")).isTrue();
         assertThat(build.exists("build/generated-sources/jooq/com/example/app/jooq/tables/PaidOrders.java")).isFalse();
+    }
+
+    @Test
+    void generatesFromTheOutputOfMysqldump()
+    {
+        // The file has no USE, and needs no configuration: the header comment names the database.
+        ConsumerBuild build = consumer(dir, ConsumerBuild.JOOQ_VERSION).copy("mysqldump.sql", "src/main/jooq/schema.sql");
+        String script = build.read("build.gradle.kts");
+
+        assertThat(build.buildAndFail("generateJooqFromSnapshot").getOutput()).contains("  app.customer_totals (schema.sql:").doesNotContain("  app.paid_orders (");
+
+        build.write("build.gradle.kts", script.replace("dialect = \"mysql\"", "dialect = \"mysql\"\n    generateViews = false"));
+        BuildResult result = build.build("compileJava");
+        assertThat(result.getOutput()).containsOnlyOnce("app.close_order");
+        assertThat(build.exists(GENERATED + "tables/Orders.java")).isTrue();
+        assertThat(build.exists(GENERATED + "tables/PaidOrders.java")).isFalse();
+
+        build.write("src/main/jooq/schema.sql", build.read("src/main/jooq/schema.sql").replaceAll("(?m)^-- Dump completed.*\n", ""));
+        assertThat(build.build("generateJooqFromSnapshot").getOutput()).containsOnlyOnce("schema.sql may be cut off");
+
+        // Without the header, the one schema of the extension is the file's schema.
+        build.write("src/main/jooq/schema.sql", build.read("src/main/jooq/schema.sql").replaceAll("(?m)^--.*\n", ""));
+        assertThat(build.buildAndFail("generateJooqFromSnapshot").getOutput()).contains("no schema for customers. The file is mysqldump output that does not name its database.");
+        build.write("build.gradle.kts", build.read("build.gradle.kts").replace("generateViews = false", "generateViews = false\n    schemas = listOf(\"app\")"));
+        build.build("generateJooqFromSnapshot");
+    }
+
+    @Test
+    void aMysqldumpFileOfADatabaseWithAnotherNameThanInTheCode()
+    {
+        ConsumerBuild build = consumer(dir, ConsumerBuild.JOOQ_VERSION);
+        build.write("src/main/jooq/schema.sql", ConsumerBuild.resource("mysqldump.sql").replace("Database: app", "Database: app_dev"));
+        String script = build.read("build.gradle.kts").replace("dialect = \"mysql\"", "dialect = \"mysql\"\n    generateViews = false");
+        build.write("build.gradle.kts", script.replace("generateViews = false", "generateViews = false\n    schemas = listOf(\"app\")"));
+        assertThat(build.buildAndFail("generateJooqFromSnapshot").getOutput())
+            .contains("The schema snapshot holds none of the schemas to generate, [app]. It holds [app_dev]. Schema names are case-sensitive. The file itself names them,", "outputSchema");
+
+        build.write("build.gradle.kts", script);
+        build.write("src/main/jooq/codegen.xml", build.read("src/main/jooq/codegen.xml").replace("<database>", "<database><inputSchema>app_dev</inputSchema><outputSchema>app</outputSchema>"));
+        build.build("compileJava");
+        assertThat(build.read(GENERATED + "App.java")).contains("DSL.name(\"app\")");
+        assertThat(build.exists(GENERATED + "enums/OrdersStatus.java")).isTrue();
+
+        // A dump joined by hand from one without a header and one with it.
+        build.write("src/main/jooq/codegen.xml", ConsumerBuild.resource("codegen.xml"));
+        build.write("build.gradle.kts", script.replace("generateViews = false", "generateViews = false\n    schemas = listOf(\"app\")"));
+        build.write("src/main/jooq/schema.sql", "USE app;\nDROP TABLE IF EXISTS `joined`;\nCREATE TABLE `joined` (\n  `id` int NOT NULL\n) ENGINE=InnoDB;\n" + ConsumerBuild.resource("mysqldump.sql"));
+        build.build("generateJooqFromSnapshot");
+        assertThat(build.exists(GENERATED + "tables/Joined.java")).isTrue();
+        assertThat(build.exists(GENERATED + "tables/Orders.java")).isTrue();
+    }
+
+    @Test
+    void aSnapshotWithNoneOfTheSchemasToGenerateFails()
+    {
+        ConsumerBuild build = consumer(dir, ConsumerBuild.JOOQ_VERSION);
+        build.write("build.gradle.kts", build.read("build.gradle.kts").replace("dialect = \"mysql\"", "dialect = \"mysql\"\n    schemas = listOf(\"App\")"));
+
+        assertThat(build.buildAndFail("generateJooqFromSnapshot").getOutput()).contains("The schema snapshot holds none of the schemas to generate, [App]. It holds [app].");
+    }
+
+    @Test
+    void jooqsOwnCodegenPluginGeneratesFromTheOutputOfMysqldump()
+    {
+        // The warning is a warning: it shows when jOOQ logs nothing below that.
+        ConsumerBuild build = jooqPluginConsumer(dir).copy("mysqldump.sql", "src/main/jooq/schema.sql");
+        build.write("build.gradle.kts", build.read("build.gradle.kts")
+            .replace("inputSchema = \"app\"", "inputSchema = \"app\"\n excludes = \"customer_totals\"")
+            .replace("configuration {\n", "configuration {\n logging = org.jooq.meta.jaxb.Logging.WARN\n"));
+
+        assertThat(build.build("compileJava").getOutput()).containsOnlyOnce("app.close_order");
+
+        assertThat(build.exists("build/generated-sources/jooq/com/example/app/jooq/tables/Orders.java")).isTrue();
+        assertThat(build.exists("build/generated-sources/jooq/com/example/app/jooq/tables/PaidOrders.java")).isTrue();
+    }
+
+    @Test
+    void theVerificationOfMysqldumpsOutputFailsBeforeADatabaseStarts()
+    {
+        ConsumerBuild build = consumer(dir, ConsumerBuild.JOOQ_VERSION).copy("mysqldump.sql", "src/main/jooq/schema.sql");
+
+        BuildResult result = build.buildAndFail("verifyJooqSnapshot");
+
+        assertThat(result.getOutput()).contains("src/main/jooq/schema.sql is mysqldump output, which verifyJooqSnapshot cannot compare with the database.",
+            "Run ./gradlew :exportJooqSnapshot to replace it with a snapshot, or set jooqSchemaSnapshot { verify { addToCheck = false } }.").doesNotContain("mysql:8.4 started");
+    }
+
+    @Test
+    void aSnapshotThatIsNotUtf8FailsWithItsNameAndTheWaysOut() throws IOException
+    {
+        byte[] latin1 = (ConsumerBuild.resource("mysqldump.sql") + "INSERT INTO `customers` VALUES (1,_binary 'ÿþ');\n").getBytes(StandardCharsets.ISO_8859_1);
+        ConsumerBuild build = consumer(dir.resolve("plugin"), ConsumerBuild.JOOQ_VERSION);
+        Files.write(build.dir.resolve("src/main/jooq/schema.sql"), latin1);
+        ConsumerBuild jooqs = jooqPluginConsumer(dir.resolve("jooqs"));
+        Files.write(jooqs.dir.resolve("src/main/jooq/schema.sql"), latin1);
+
+        for (BuildResult result : List.of(build.buildAndFail("generateJooqFromSnapshot"), build.buildAndFail("verifyJooqSnapshot"), jooqs.buildAndFail("jooqCodegen"))) {
+            assertThat(result.getOutput()).contains("schema.sql is not valid UTF-8. ", "--no-data", "--hex-blob", "--default-character-set=utf8mb4").doesNotContain("mysql:8.4 started");
+        }
     }
 
     /** The fixture snapshot with a view the reader cannot type, and a view over it. */

@@ -82,10 +82,22 @@ final class CodegenConfigurations
     /** Whether the code generated from the snapshot has views: {@code generateViews}, unless the consumer's file has the database's property for it. */
     boolean generatesViews() throws IOException
     {
-        Generator generator = load().getGenerator();
+        return generateViews && !"false".equalsIgnoreCase(property(load(), SnapshotXMLDatabase.INCLUDE_VIEWS_PROPERTY));
+    }
+
+    /** The schema of an object for which the snapshot gives none: the consumer's property of the database for it, else the only one of the schemas. */
+    @Nullable String defaultSchema(List<String> schemas) throws IOException
+    {
+        String property = property(load(), SnapshotXMLDatabase.DEFAULT_SCHEMA_PROPERTY);
+        return property != null || schemas.size() != 1 ? property : schemas.getFirst();
+    }
+
+    /** A property of the configuration's database. */
+    private static @Nullable String property(Configuration configuration, String key)
+    {
+        Generator generator = configuration.getGenerator();
         Database database = generator != null ? generator.getDatabase() : null;
-        return generateViews && (database == null || database.getProperties().stream()
-            .noneMatch(property -> SnapshotXMLDatabase.INCLUDE_VIEWS_PROPERTY.equals(property.getKey()) && "false".equalsIgnoreCase(property.getValue())));
+        return database == null ? null : database.getProperties().stream().filter(property -> key.equals(property.getKey())).map(Property::getValue).findFirst().orElse(null);
     }
 
     /**
@@ -100,6 +112,10 @@ final class CodegenConfigurations
         database.setName(dialect.snapshotDatabaseClass());
         database.getProperties().removeIf(property -> SnapshotXMLDatabase.SCRIPTS_PROPERTY.equals(property.getKey()));
         database.getProperties().add(scripts(snapshot));
+        String defaultSchema = defaultSchema(schemas);
+        if (defaultSchema != null && property(configuration, SnapshotXMLDatabase.DEFAULT_SCHEMA_PROPERTY) == null) {
+            database.getProperties().add(new Property().withKey(SnapshotXMLDatabase.DEFAULT_SCHEMA_PROPERTY).withValue(defaultSchema));
+        }
         if (!generateViews) {
             database.getProperties().removeIf(property -> SnapshotXMLDatabase.INCLUDE_VIEWS_PROPERTY.equals(property.getKey()));
             database.getProperties().add(new Property().withKey(SnapshotXMLDatabase.INCLUDE_VIEWS_PROPERTY).withValue("false"));
