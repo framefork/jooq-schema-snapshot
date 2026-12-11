@@ -366,12 +366,18 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
         }
     }
 
-    /** Adds the generated sources to the chosen source set, which makes its {@code compileJava} depend on the generation. */
+    /**
+     * Adds the generated sources to the chosen source set, which makes its {@code compileJava} depend on the generation. No other source set may depend
+     * on it, because its classes can be on the generation's worker classpath, such as a generator strategy. So the task's output is inside the mapped
+     * value: {@code output.zip(...)} or {@code output.map(...)} would carry the dependency with an empty list as well.
+     */
     private static void wireSourceSet(Project project, JooqSchemaSnapshotExtension extension, TaskProvider<GenerateJooqFromSnapshot> generate)
     {
         Provider<Directory> output = generate.flatMap(GenerateJooqFromSnapshot::getOutputDirectory);
-        project.getExtensions().getByType(SourceSetContainer.class).configureEach(sourceSet -> sourceSet.getJava().srcDir(
-            output.zip(extension.getSourceSet(), (directory, name) -> name.equals(sourceSet.getName()) ? List.of(directory) : List.<Directory>of())));
+        project.getExtensions().getByType(SourceSetContainer.class).configureEach(sourceSet -> {
+            String name = sourceSet.getName();
+            sourceSet.getJava().srcDir(extension.getSourceSet().map(chosen -> chosen.equals(name) ? List.of(output) : List.<Provider<Directory>>of()));
+        });
     }
 
     /**
