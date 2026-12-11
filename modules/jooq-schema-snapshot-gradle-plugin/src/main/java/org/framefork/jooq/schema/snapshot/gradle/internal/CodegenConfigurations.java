@@ -30,6 +30,7 @@ import org.jspecify.annotations.Nullable;
  * <ul>
  *   <li>{@link #snapshotJava}: the consumer's configuration on the dialect's snapshot {@code Database} with {@code scripts} set; no JDBC.</li>
  *   <li>{@link #liveJava}: the same on jOOQ's live {@code Database}, for the drift check; the caller hands the connection to {@link GenerationTool}.</li>
+ *   <li>{@link #snapshotModel}: the settings of {@link #liveModel} on the dialect's snapshot {@code Database}.</li>
  *   <li>{@link #liveModel}: neutral settings on the live {@code Database} for {@code XMLGenerator}: unsigned types kept, no forced types, no
  *       naming strategy, only the schemas and the objects the dump holds.</li>
  * </ul>
@@ -62,7 +63,7 @@ final class CodegenConfigurations
         Database database = configuration.getGenerator().getDatabase();
         database.setName(dialect.snapshotDatabaseClass());
         database.getProperties().removeIf(property -> SnapshotXMLDatabase.SCRIPTS_PROPERTY.equals(property.getKey()));
-        database.getProperties().add(new Property().withKey(SnapshotXMLDatabase.SCRIPTS_PROPERTY).withValue(snapshot.toAbsolutePath().toString()));
+        database.getProperties().add(scripts(snapshot));
         return configuration;
     }
 
@@ -91,14 +92,33 @@ final class CodegenConfigurations
      */
     Configuration liveModel(List<String> schemas, @Nullable String notDumped, Path target) throws IOException
     {
+        Configuration configuration = model(dialect.liveDatabaseClass(), schemas, notDumped, target);
+        addDialectOptions(configuration.getGenerator().getDatabase());
+        return configuration;
+    }
+
+    /**
+     * The settings of {@link #liveModel} on a snapshot, for a dialect that {@linkplain SnapshotDialect#comparesExportedModels() compares two exports}.
+     * Nothing is excluded here: an object that the dump holds against its options has to show as a difference.
+     *
+     * @param schemas the schemas the dump holds
+     */
+    Configuration snapshotModel(Path snapshot, List<String> schemas, Path target) throws IOException
+    {
+        Configuration configuration = model(dialect.snapshotDatabaseClass(), schemas, null, target);
+        configuration.getGenerator().getDatabase().getProperties().add(scripts(snapshot));
+        return configuration;
+    }
+
+    private Configuration model(String databaseClass, List<String> schemas, @Nullable String notDumped, Path target) throws IOException
+    {
         Configuration consumer = load();
         Database database = new Database()
-            .withName(dialect.liveDatabaseClass())
+            .withName(databaseClass)
             .withUnsignedTypes(true)
             .withIncludes(".*")
             .withExcludes(notDumped)
             .withSchemata(schemas.stream().map(schema -> new SchemaMappingType().withInputSchema(schema)).toList());
-        addDialectOptions(database);
         applyRoutineMode(database);
         return new Configuration()
             .withLogging(consumer.getLogging() != null ? consumer.getLogging() : Logging.WARN)
@@ -147,6 +167,11 @@ final class CodegenConfigurations
         generatorTarget.setDirectory(target.toAbsolutePath().toString());
         generatorTarget.setClean(true);
         return configuration;
+    }
+
+    private static Property scripts(Path snapshot)
+    {
+        return new Property().withKey(SnapshotXMLDatabase.SCRIPTS_PROPERTY).withValue(snapshot.toAbsolutePath().toString());
     }
 
     private void addDialectOptions(Database database)

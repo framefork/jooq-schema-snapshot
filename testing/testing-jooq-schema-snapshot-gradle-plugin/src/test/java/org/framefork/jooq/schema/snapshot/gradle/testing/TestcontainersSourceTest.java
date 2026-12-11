@@ -169,6 +169,30 @@ class TestcontainersSourceTest
         assertThat(result.getOutput()).doesNotContain("  model: ", "does not match the schema the migrations produce");
     }
 
+    @Test
+    void aDialectThatComparesExportedModelsVerifiesWhateverItsReadersModelHolds()
+    {
+        ConsumerBuild build = driftConsumer("mysql-exported-model");
+
+        BuildResult result = build.build("verifyJooqSnapshot");
+
+        assertThat(result.getOutput()).contains("the committed snapshot matches the schema the migrations produce, and the reader reads it as jOOQ reads the database");
+    }
+
+    @Test
+    void aDifferenceBetweenTheExportedModelsFailsTheVerification()
+    {
+        ConsumerBuild build = driftConsumer("mysql-exported-model-drift");
+
+        BuildResult result = build.buildAndFail("verifyJooqSnapshot");
+
+        assertThat(result.getOutput()).contains(
+            "The reader rules have drifted. The mysql-exported-model-drift snapshot reader reads the dumped schema differently from how jOOQ reads the live database.",
+            "  model: app.orders\n");
+        assertThat(build.read("build/jooq-schema-snapshot/reader-check/model/live/app.orders.xml")).contains("one row per order");
+        assertThat(build.read("build/jooq-schema-snapshot/reader-check/model/reader/app.orders.xml")).doesNotContain("one row per order");
+    }
+
     /** A dialect from the consumer's own tooling: no default coordinates, so the build adds the dialect, the driver, Testcontainers and Flyway. */
     private ConsumerBuild driftConsumer(String dialect)
     {

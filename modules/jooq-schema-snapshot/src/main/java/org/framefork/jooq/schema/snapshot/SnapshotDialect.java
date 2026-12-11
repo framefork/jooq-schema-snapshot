@@ -42,6 +42,21 @@ public interface SnapshotDialect
     }
 
     /**
+     * Whether the model half of the drift check compares two exports of jOOQ's {@code XMLGenerator}, one through {@link #snapshotDatabaseClass()} and one
+     * through {@link #liveDatabaseClass()}. The default, {@code false}, compares the live export with the model {@link #reader()} reads.
+     *
+     * <p>The export loses some of what jOOQ knows about a database, such as enum literals and domains. A dialect whose reader gives a richer model
+     * than the live export returns {@code true}: both sides then lose the same. The check reports no difference in what the export loses, so only its
+     * other half, which compares the generated Java, covers that.
+     *
+     * <p>{@link #completeLiveModel} runs on the live export in both cases. It usually has nothing to do when this is {@code true}.
+     */
+    default boolean comparesExportedModels()
+    {
+        return false;
+    }
+
+    /**
      * The qualified names ({@code schema.name}) of every object in these schemas that the dumper can dump, routines and views included. The drift
      * check leaves the ones {@link DumpOptions#selects} rejects out of jOOQ's live side.
      *

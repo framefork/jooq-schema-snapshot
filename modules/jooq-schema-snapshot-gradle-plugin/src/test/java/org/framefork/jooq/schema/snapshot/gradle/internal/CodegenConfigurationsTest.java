@@ -121,6 +121,22 @@ class CodegenConfigurationsTest
     }
 
     @Test
+    void theSnapshotModelHasTheSettingsOfTheLiveModelOnTheSnapshotDatabaseAndExcludesNothing() throws Exception
+    {
+        CodegenConfigurations configurations = configurations(null);
+        Path snapshot = dir.resolve("schema.sql");
+
+        Configuration model = configurations.snapshotModel(snapshot, List.of("app"), dir.resolve("xml"));
+
+        Database database = model.getGenerator().getDatabase();
+        assertThat(database.getName()).isEqualTo(SNAPSHOT_DATABASE);
+        assertThat(database.getProperties()).extracting(Property::getKey, Property::getValue).containsExactly(tuple("scripts", snapshot.toAbsolutePath().toString()));
+        database.setName(LIVE_DATABASE);
+        database.getProperties().clear();
+        assertThat(model).isEqualTo(configurations.liveModel(List.of("app"), null, dir.resolve("xml")));
+    }
+
+    @Test
     void theDialectOptionsReachBothLiveDatabasesAndNotTheSnapshotDatabase() throws Exception
     {
         Path file = consumerFile("""
@@ -210,6 +226,7 @@ class CodegenConfigurationsTest
         return List.of(
             configurations.snapshotJava(dir.resolve("schema.sql"), List.of("app"), "com.example.jooq", dir.resolve("out")).getGenerator().getDatabase(),
             configurations.liveJava(List.of("app"), null, "com.example.jooq", dir.resolve("live")).getGenerator().getDatabase(),
+            configurations.snapshotModel(dir.resolve("schema.sql"), List.of("app"), dir.resolve("xml")).getGenerator().getDatabase(),
             configurations.liveModel(List.of("app"), null, dir.resolve("xml")).getGenerator().getDatabase());
     }
 

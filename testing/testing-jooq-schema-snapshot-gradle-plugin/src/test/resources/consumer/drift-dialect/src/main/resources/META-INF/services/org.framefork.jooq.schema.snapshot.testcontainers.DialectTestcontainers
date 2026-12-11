@@ -1,2 +1,4 @@
 com.example.drift.ModelDriftTestcontainers
 com.example.drift.JavaDriftTestcontainers
+com.example.drift.ExportedModelTestcontainers
+com.example.drift.ExportedModelDriftTestcontainers

@@ -1,2 +1,4 @@
 com.example.drift.ModelDriftDialect
 com.example.drift.JavaDriftDialect
+com.example.drift.ExportedModelDialect
+com.example.drift.ExportedModelDriftDialect

@@ -119,7 +119,7 @@ final class SnapshotDatabaseWork
             Optional<SnapshotDiff> stale = SnapshotDiff.compare(dialect.reader(), committed.getFileName().toString(), committedContent, dump.content());
             stale.ifPresent(diff -> problems.add(DriftMessages.staleSnapshot(diff, migrationsConfigured(), parameters.getExportCommand().get(), relative(committed), relative(expected))));
             if (liveModel != null) {
-                String readerProblem = compareReader(expected, liveModel, configurations, javaSchemas, readerCheck);
+                String readerProblem = compareReader(expected, dump, liveModel, configurations, javaSchemas, readerCheck, temporary);
                 if (readerProblem == null) {
                     // Both sides matter only when they differ, and the cached output should hold only the expected snapshot.
                     deleteRecursively(readerCheck);
@@ -258,30 +258,52 @@ final class SnapshotDatabaseWork
     /** jOOQ's XMLGenerator on the live database with neutral settings, completed by the dialect: the live side of the model comparison. */
     private InformationSchema liveModel(DatabaseSource source, CodegenConfigurations configurations, Dump dump, Path temporary) throws Exception
     {
-        Path target = temporary.resolve("xml");
+        Path target = temporary.resolve("xml/live");
         try (Connection connection = source.privilegedConnection()) {
             GenerationTool tool = new GenerationTool();
             tool.setConnection(connection);
             tool.run(configurations.liveModel(dump.schemas(), dump.notDumped(), target));
-            Path xml;
-            try (Stream<Path> files = Files.walk(target)) {
-                xml = files.filter(file -> file.toString().endsWith(".xml")).findFirst()
-                    .orElseThrow(() -> new GradleException("jOOQ's XMLGenerator wrote no information_schema XML into " + target));
-            }
-            InformationSchema model = MiniJAXB.unmarshal(Files.readString(xml, StandardCharsets.UTF_8), InformationSchema.class);
+            InformationSchema model = exportedModel(target);
             dialect.completeLiveModel(model, connection);
             return model;
         }
     }
 
-    /** The reader on the fresh dump against jOOQ on the live database: the model part by part, then the generated Java file by file. */
-    private @Nullable String compareReader(Path expected, InformationSchema liveModel, CodegenConfigurations configurations, List<String> javaSchemas, Path readerCheck)
+    /** The model of the fresh dump that the live model is compared with: the reader's own, or jOOQ's XMLGenerator's on the snapshot {@code Database}. */
+    private InformationSchema snapshotModel(Path expected, Dump dump, CodegenConfigurations configurations, Path temporary) throws Exception
+    {
+        InformationSchema readerModel = dialect.reader().read(List.of(expected)).informationSchema();
+        if (!dialect.comparesExportedModels()) {
+            return readerModel;
+        }
+        Path target = temporary.resolve("xml/snapshot");
+        GenerationTool.generate(configurations.snapshotModel(expected, dump.schemas(), target));
+        return exportedModel(target);
+    }
+
+    /** The model XMLGenerator wrote into the directory. */
+    private static InformationSchema exportedModel(Path directory) throws IOException
+    {
+        Path xml;
+        try (Stream<Path> files = Files.walk(directory)) {
+            xml = files.filter(file -> file.toString().endsWith(".xml")).findFirst()
+                .orElseThrow(() -> new GradleException("jOOQ's XMLGenerator wrote no information_schema XML into " + directory));
+        }
+        return MiniJAXB.unmarshal(Files.readString(xml, StandardCharsets.UTF_8), InformationSchema.class);
+    }
+
+    /** The snapshot side on the fresh dump against jOOQ on the live database: the model part by part, then the generated Java file by file. */
+    private @Nullable String compareReader(Path expected, Dump dump, InformationSchema liveModel, CodegenConfigurations configurations, List<String> javaSchemas, Path readerCheck,
+        Path temporary)
     {
         InformationSchema readerModel;
         try {
-            readerModel = dialect.reader().read(List.of(expected)).informationSchema();
+            readerModel = snapshotModel(expected, dump, configurations, temporary);
         } catch (SnapshotException | IOException e) {
             return DriftMessages.readerDriftError("The " + dialect.id() + " snapshot reader cannot read the dumped schema: " + e.getMessage(), relative(readerCheck),
+                DriftMessages.writtenSides(readerCheck));
+        } catch (Exception e) {
+            return DriftMessages.readerDriftError("jOOQ cannot export its model of the dumped schema through " + dialect.snapshotDatabaseClass() + ": " + e, relative(readerCheck),
                 DriftMessages.writtenSides(readerCheck));
         }
         ModelDiff modelDiff = ModelDiff.compare(readerModel, liveModel);

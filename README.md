@@ -415,7 +415,7 @@ The plugin creates three configurations: `jooqSchemaSnapshotTooling` for what yo
    and commit src/main/jooq/schema.sql. The expected file is build/jooq-schema-snapshot/schema.sql.
    ```
 
-2. **Reader drift, model.** The reader's model of the fresh dump differs from jOOQ's model of the live database, part by part (a table or view, the routines, or the schemata).
+2. **Reader drift, model.** The reader's model of the fresh dump differs from jOOQ's model of the live database, part by part (a table or view, the routines, or the schemata). A dialect can have jOOQ export both models with `XMLGenerator` instead, when that export loses something the reader's model has.
 3. **Reader drift, Java.** The Java generated from the fresh dump through the snapshot `Database` differs from the Java jOOQ generates from the live database, both with your full generator configuration. This is what the application compiles, so it covers your forced types and naming as well.
 
 The two reader checks report together as "The reader rules have drifted". Exporting again does not fix that: a jOOQ or database upgrade, or a schema construct the reader does not know, changed what jOOQ reads, and the reader has to follow. Both sides are kept for a look and for a bug report:
