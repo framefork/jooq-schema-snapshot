@@ -143,7 +143,8 @@ public final class MySqlDdlReader
         /** Null when the definition names none. */
         @Nullable String characterSet;
         boolean autoIncrement;
-        boolean invisible;
+        /** Whether MySQL adds INVISIBLE or NOT SECONDARY to the column's EXTRA. */
+        boolean otherExtra;
         @Nullable String generated;
         @Nullable String generationOption;
         String comment = "";
@@ -401,15 +402,21 @@ public final class MySqlDdlReader
             switch (attribute) {
                 case "ZEROFILL", "VISIBLE" -> {
                 }
-                case "INVISIBLE" -> column.invisible = true;
+                case "INVISIBLE" -> column.otherExtra = true;
                 case "CHARACTER" -> {
                     lexer.expect("SET");
                     column.characterSet = lexer.word();
                 }
-                case "COLLATE", "SRID" -> lexer.word();
+                case "COLLATE", "SRID", "COLUMN_FORMAT", "STORAGE" -> lexer.word();
+                case "ENGINE_ATTRIBUTE", "SECONDARY_ENGINE_ATTRIBUTE" -> lexer.string();
                 case "NOT" -> {
-                    lexer.expect("NULL");
-                    column.nullable = false;
+                    if (lexer.peekIs("SECONDARY")) {
+                        lexer.next();
+                        column.otherExtra = true;
+                    } else {
+                        lexer.expect("NULL");
+                        column.nullable = false;
+                    }
                 }
                 case "NULL" -> column.nullable = true;
                 case "AUTO_INCREMENT" -> column.autoIncrement = true;
@@ -1026,11 +1033,11 @@ public final class MySqlDdlReader
                 column.withUdtSchema(table.schema).withUdtName(table.name + "_" + c.name);
             }
             MySqlUserTypes.addTo(column);
-            // MySQLTableDefinition compares EXTRA with exactly auto_increment, STORED GENERATED and VIRTUAL GENERATED, and MySQL adds INVISIBLE to it.
-            if (c.autoIncrement && !c.invisible) {
+            // MySQLTableDefinition compares EXTRA with exactly auto_increment, STORED GENERATED and VIRTUAL GENERATED, and MySQL adds INVISIBLE or NOT SECONDARY to it.
+            if (c.autoIncrement && !c.otherExtra) {
                 column.withIsIdentity(true).withIdentityGeneration(IdentityGeneration.BY_DEFAULT);
             }
-            if (c.generated != null && !c.invisible) {
+            if (c.generated != null && !c.otherExtra) {
                 column.withIsGenerated(true).withGenerationExpression(c.generated).withGenerationOption(c.generationOption);
             }
             return column;

@@ -43,7 +43,7 @@ CREATE TABLE `app`.`order_items` (
 ) ENGINE=InnoDB COMMENT=' one row per order line ';
 
 CREATE TABLE `app`.`flyway_schema_history` (
-  `installed_rank` int NOT NULL,
+  `installed_rank` int NOT NULL AUTO_INCREMENT NOT SECONDARY,
   `version` varchar(50) DEFAULT NULL,
   PRIMARY KEY (`installed_rank`)
 ) ENGINE=InnoDB;
@@ -91,6 +91,8 @@ CREATE TABLE `app`.`sites` (
   `mark` varbinary(9) DEFAULT 'ž\\''\n',
   `signature` varbinary(9) DEFAULT 0xff41,
   `nothing` varbinary(3) DEFAULT '',
+  `drawers` int STORAGE DISK COLUMN_FORMAT FIXED NOT NULL DEFAULT '3' SECONDARY_ENGINE_ATTRIBUTE '{"a": "it''s"}',
+  `drawer_pairs` int GENERATED ALWAYS AS (`drawers` * 2) VIRTUAL NOT SECONDARY,
   `owner` bigint unsigned DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `u_b` (`id`,`opened`),

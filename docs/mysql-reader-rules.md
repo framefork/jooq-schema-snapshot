@@ -31,17 +31,17 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 ## Columns
 
 - `NOT NULL` makes a column not nullable; anything else is nullable.
-- `AUTO_INCREMENT` is an identity column, generated `BY DEFAULT`, unless the column is `INVISIBLE`: `MySQLDatabase` reads no identity of an invisible column. MySQL's generated invisible primary key `my_row_id` is one.
+- `AUTO_INCREMENT` is an identity column, generated `BY DEFAULT`, unless the column is `INVISIBLE` or `NOT SECONDARY`: `MySQLDatabase` reads no identity of such a column. MySQL's generated invisible primary key `my_row_id` is one.
 - Defaults are stored as `information_schema.COLUMNS.COLUMN_DEFAULT` stores them:
   - a quoted literal is its value, unquoted, for numbers too (`DEFAULT '0'` is `0`);
   - a literal of a `binary` or `varbinary` column is its bytes in hexadecimal, up to the first zero byte (`DEFAULT 'ab'` is `0x6162`), unless it is empty;
   - `DEFAULT NULL` and no default are no default;
   - `CURRENT_TIMESTAMP(n)` and bit literals (`b'0'`) are kept verbatim;
   - an expression default `(json_object(_utf8mb4'a',json_array()))` is the text inside the parentheses, with every `'` escaped as `\'` and every `\` as `\\`.
-- A generated column keeps its expression, escaped the same way, and its `VIRTUAL` or `STORED`. An `INVISIBLE` one is an ordinary column: `MySQLDatabase` does not read it as generated.
+- A generated column keeps its expression, escaped the same way, and its `VIRTUAL` or `STORED`. An `INVISIBLE` or `NOT SECONDARY` one is an ordinary column: `MySQLDatabase` does not read it as generated.
 - A column's `COMMENT '…'` is its comment; a column without one has the empty comment, as live.
 - Table and column comments are kept verbatim, spaces, tabs and line breaks included, in a table, in a view column that inherits its table column's comment, and in a view column header. `MySQLDatabase` reads them that way and the generated Java comes from them. jOOQ's XML export changes them: `XMLGenerator` writes tabs as spaces, an XML parser reads CRLF as LF, and `MiniJAXB.unmarshal` trims every string (`StringAdapter` calls `String.trim()`). So the drift check puts the whitespace back into its live model from `information_schema` (`MySqlLiveComments`) before it compares.
-- `COLLATE`, `SRID`, `ON UPDATE` and `ZEROFILL` are read past; jOOQ does not use them. So is `CHARACTER SET`, except for the length of a text type.
+- `COLLATE`, `SRID`, `ON UPDATE`, `ZEROFILL`, `COLUMN_FORMAT`, `STORAGE`, `ENGINE_ATTRIBUTE` and `SECONDARY_ENGINE_ATTRIBUTE` are read past; jOOQ does not use them. So is `CHARACTER SET`, except for the length of a text type.
 
 ## Enums
 

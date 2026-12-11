@@ -234,6 +234,30 @@ class MySqlDdlReaderTest
     }
 
     @Test
+    void storageAttributesOfAColumnAreReadPast() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `a` int /*!50606 STORAGE DISK */ /*!50606 COLUMN_FORMAT FIXED */ NOT NULL DEFAULT '1' COMMENT 'COLUMN_FORMAT',
+              `b` point NOT NULL /*!80003 SRID 4326 */ /*!50606 COLUMN_FORMAT DYNAMIC */ /*!50606 STORAGE MEMORY */,
+              `c` int DEFAULT NULL COMMENT 'x' /*!80021 ENGINE_ATTRIBUTE '{"a": 1}' */ /*!80021 SECONDARY_ENGINE_ATTRIBUTE '{"a": "it''s"}' */,
+              `d` int NOT SECONDARY NOT NULL AUTO_INCREMENT,
+              `e` int GENERATED ALWAYS AS ((`a` + 1)) VIRTUAL NOT SECONDARY
+            ) ENGINE=InnoDB;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(info.getColumns()).extracting(Column::getColumnName).containsExactly("a", "b", "c", "d", "e");
+        assertThat(column(info, "a").getColumnDefault()).isEqualTo("1");
+        assertThat(column(info, "a").getComment()).isEqualTo("COLUMN_FORMAT");
+        assertThat(column(info, "c").getComment()).isEqualTo("x");
+        // MySQLDatabase reads the column's EXTRA, where MySQL adds NOT SECONDARY, as neither of them.
+        assertThat(column(info, "d").isIsIdentity()).isNull();
+        assertThat(column(info, "e").isIsGenerated()).isNull();
+    }
+
+    @Test
     void commentsAreReadAsInformationSchemaReportsThemAndEmptyWhereThereIsNone() throws IOException
     {
         write("s.t.sql", """
