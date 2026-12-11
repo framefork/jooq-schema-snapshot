@@ -68,13 +68,14 @@ public abstract class MigrationsSpec
         return customConfigured || getCustom().getRunnerClass().isPresent();
     }
 
-    /** {@code migrations { flyway { } }}. Unset properties are left to Flyway's own defaults. */
+    /** {@code migrations { flyway { } }}. Unset properties are left to Flyway's own defaults, {@code flyway.failOnMissingLocations} aside. */
     public abstract static class FlywaySpec
     {
 
         /**
          * The migration directories, passed to Flyway as {@code filesystem:} locations. When none is given, {@code src/main/resources/db/migration}
-         * of the project; once one is given, only the given ones.
+         * of the project; once one is given, only the given ones. A location that does not exist fails the task, unless {@link #getProperties()} sets
+         * {@code flyway.failOnMissingLocations} to {@code false}.
          */
         public abstract ConfigurableFileCollection getLocations();
 

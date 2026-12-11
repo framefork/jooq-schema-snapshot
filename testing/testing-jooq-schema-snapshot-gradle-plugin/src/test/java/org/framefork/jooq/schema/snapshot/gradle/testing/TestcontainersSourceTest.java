@@ -105,6 +105,33 @@ class TestcontainersSourceTest
     }
 
     @Test
+    void aFlywayLocationThatDoesNotExistFailsTheExport()
+    {
+        ConsumerBuild build = flywayConsumer("mysql", "flyway { locations.from(\"src/main/resources/db/migration\", \"db/mistyped\") }");
+        String committed = build.read("src/main/jooq/schema.sql");
+
+        BuildResult result = build.buildAndFail("exportJooqSnapshot");
+
+        assertThat(result.getOutput()).contains("Failed to find filesystem location: " + build.dir.resolve("db/mistyped"));
+        assertThat(build.read("src/main/jooq/schema.sql")).isEqualTo(committed);
+    }
+
+    @Test
+    void aFlywayPropertyAllowsALocationThatDoesNotExist() throws IOException
+    {
+        ConsumerBuild build = flywayConsumer("mysql", """
+            flyway {
+                locations.from("src/main/resources/db/migration", "db/mistyped")
+                properties.put("flyway.failOnMissingLocations", "false")
+            }
+            """);
+
+        build.build("exportJooqSnapshot");
+
+        assertSnapshotIsTheFixture(build);
+    }
+
+    @Test
     void runsTheSqlScriptsAfterFlyway()
     {
         ConsumerBuild build = flywayConsumer("mysql", "sqlScripts { scripts.from(layout.projectDirectory.dir(\"db/after\")) }");
