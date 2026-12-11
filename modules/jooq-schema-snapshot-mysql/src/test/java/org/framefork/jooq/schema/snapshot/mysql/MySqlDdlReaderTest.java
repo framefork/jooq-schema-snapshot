@@ -183,6 +183,27 @@ class MySqlDdlReaderTest
     }
 
     @Test
+    void aVersionCommentInQuotedTextIsText() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `a /*!80000 x */` int DEFAULT NULL COMMENT 'a /*!80023 INVISIBLE */ b',
+              `b` varchar(50) DEFAULT '\\'/*!80000 x */' /*!80023 INVISIBLE */ COMMENT 'it''s /*!80000 x */',
+              `c` enum('/*!80000 x */') DEFAULT NULL,
+              KEY `i` (`b`) /*!80000 INVISIBLE */
+            ) ENGINE=InnoDB;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(info.getColumns()).extracting(Column::getColumnName).containsExactly("a /*!80000 x */", "b", "c");
+        assertThat(info.getColumns()).extracting(Column::getComment).containsExactly("a /*!80023 INVISIBLE */ b", "it's /*!80000 x */", "");
+        assertThat(column(info, "b").getColumnDefault()).isEqualTo("'/*!80000 x */");
+        assertThat(column(info, "c").getDataType()).isEqualTo("enum('/*!80000 x */')");
+        assertThat(info.getIndexes()).hasSize(1);
+    }
+
+    @Test
     void commentsKeepTheirLeadingAndTrailingSpacesInTablesInheritedViewColumnsAndHeaders() throws IOException
     {
         // MySQLDatabase reads the comments verbatim and the generated Java keeps the spaces; only reading jOOQ's XML back trims them.

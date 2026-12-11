@@ -76,7 +76,8 @@ public final class MySqlDdlReader
 {
 
     private static final String SQL_SUFFIX = ".sql";
-    private static final Pattern VERSION_COMMENT = Pattern.compile("/\\*!\\d{5} (.*?) ?\\*/");
+    /** A version comment, or quoted text, which can hold what looks like one. */
+    private static final Pattern VERSION_COMMENT = Pattern.compile("/\\*!\\d{5} (.*?) ?\\*/|'(?:[^'\\\\]++|\\\\.|'')*+'|`(?:[^`]++|``)*+`", Pattern.DOTALL);
 
     private MySqlDdlReader()
     {
@@ -262,7 +263,7 @@ public final class MySqlDdlReader
                 line = line.substring(0, line.length() - 1);
             }
             try {
-                parseElement(table, VERSION_COMMENT.matcher(line).replaceAll("$1"));
+                parseElement(table, unwrapVersionComments(line));
             } catch (IllegalArgumentException | IllegalStateException e) {
                 throw new MySqlDdlException(table.file + ":" + (firstLineIndex + i + 1) + ": " + e.getMessage(), e);
             }
@@ -270,6 +271,11 @@ public final class MySqlDdlReader
         if (!closed) {
             throw new MySqlDdlException(table.location() + ": the CREATE TABLE has no closing line starting with )");
         }
+    }
+
+    private static String unwrapVersionComments(String line)
+    {
+        return VERSION_COMMENT.matcher(line).replaceAll(match -> Matcher.quoteReplacement(match.group(1) != null ? match.group(1) : match.group()));
     }
 
     private static void parseElement(ParsedTable table, String line)

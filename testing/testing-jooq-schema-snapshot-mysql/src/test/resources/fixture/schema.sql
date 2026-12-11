@@ -50,7 +50,7 @@ CREATE TABLE `app`.`flyway_schema_history` (
 
 CREATE TABLE `app`.`events` (
   `seq` bigint unsigned NOT NULL AUTO_INCREMENT INVISIBLE,
-  `name` varchar(50) NOT NULL,
+  `name` varchar(50) NOT NULL DEFAULT '/*!80000 x */' COMMENT 'it''s /*!80023 INVISIBLE */ or \\'' not',
   `name_length` int GENERATED ALWAYS AS (char_length(`name`)) STORED INVISIBLE,
   `name_lower` varchar(50) GENERATED ALWAYS AS (lower(`name`)) VIRTUAL INVISIBLE,
   PRIMARY KEY (`seq`)
