@@ -15,6 +15,7 @@ import org.jooq.codegen.JavaGenerator;
 import org.jooq.codegen.XMLGenerator;
 import org.jooq.meta.jaxb.Configuration;
 import org.jooq.meta.jaxb.Database;
+import org.jooq.meta.jaxb.Generate;
 import org.jooq.meta.jaxb.Generator;
 import org.jooq.meta.jaxb.Logging;
 import org.jooq.meta.jaxb.OnError;
@@ -35,6 +36,8 @@ import org.jspecify.annotations.Nullable;
  *       naming strategy, only the schemas and the objects the dump holds.</li>
  * </ul>
  *
+ * <p>{@link #withoutViewSources()} gives the configurations of a dump that holds only the signatures of views: neither Java holds a view's SQL then.
+ *
  * <p>With the routine mode {@link DumpMode#NONE}, none of them has routines, whatever the consumer's file says. The live ones get the dump's dialect
  * options as properties of the {@code Database}.
  */
@@ -46,14 +49,28 @@ final class CodegenConfigurations
     private final Path basedir;
     private final DumpMode routines;
     private final Map<String, String> dialectOptions;
+    private final boolean viewSources;
 
     CodegenConfigurations(SnapshotDialect dialect, @Nullable Path consumerConfiguration, Path basedir, DumpMode routines, Map<String, String> dialectOptions)
+    {
+        this(dialect, consumerConfiguration, basedir, routines, dialectOptions, true);
+    }
+
+    private CodegenConfigurations(SnapshotDialect dialect, @Nullable Path consumerConfiguration, Path basedir, DumpMode routines, Map<String, String> dialectOptions,
+        boolean viewSources)
     {
         this.dialect = dialect;
         this.consumerConfiguration = consumerConfiguration;
         this.basedir = basedir;
         this.routines = routines;
         this.dialectOptions = Map.copyOf(dialectOptions);
+        this.viewSources = viewSources;
+    }
+
+    /** The same configurations, with the SQL of views left out of the generated Java. */
+    CodegenConfigurations withoutViewSources()
+    {
+        return new CodegenConfigurations(dialect, consumerConfiguration, basedir, routines, dialectOptions, false);
     }
 
     /** The consumer's configuration for generating from the snapshot. */
@@ -158,6 +175,14 @@ final class CodegenConfigurations
             database.setSchemata(schemas.stream().map(schema -> new SchemaMappingType().withInputSchema(schema)).toList());
         }
         applyRoutineMode(database);
+        if (!viewSources) {
+            Generate generate = generator.getGenerate();
+            if (generate == null) {
+                generate = new Generate();
+                generator.setGenerate(generate);
+            }
+            generate.setSourcesOnViews(false);
+        }
         Target generatorTarget = generator.getTarget();
         if (generatorTarget == null) {
             generatorTarget = new Target();

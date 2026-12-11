@@ -121,6 +121,8 @@ final class ConsumerBuild
             "src/main/java/com/example/drift/ExportedModelTestcontainers.java",
             "src/main/java/com/example/drift/ExportedModelDriftTestcontainers.java",
             "src/main/java/com/example/drift/ModelDriftTestcontainers.java",
+            "src/main/java/com/example/drift/ViewDialects.java",
+            "src/main/java/com/example/drift/ViewDialectsTestcontainers.java",
             "src/main/java/com/example/drift/JavaDriftTestcontainers.java",
             "src/main/resources/META-INF/services/org.framefork.jooq.schema.snapshot.SnapshotDialect",
             "src/main/resources/META-INF/services/org.framefork.jooq.schema.snapshot.testcontainers.DialectTestcontainers")) {

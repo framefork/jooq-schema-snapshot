@@ -137,6 +137,25 @@ class CodegenConfigurationsTest
     }
 
     @Test
+    void theSourcesOfViewsCanBeLeftOutOfTheGeneratedJavaWhateverTheConsumerSets() throws Exception
+    {
+        Path file = consumerFile("""
+            <configuration xmlns="http://www.jooq.org/xsd/jooq-codegen-3.21.0.xsd">
+              <generator>
+                <generate><sourcesOnViews>true</sourcesOnViews></generate>
+              </generator>
+            </configuration>
+            """);
+
+        for (CodegenConfigurations with : List.of(configurations(null), configurations(file))) {
+            CodegenConfigurations without = with.withoutViewSources();
+            assertThat(without.snapshotJava(dir.resolve("schema.sql"), List.of("app"), "com.example.jooq", dir.resolve("out")).getGenerator().getGenerate().isSourcesOnViews()).isFalse();
+            assertThat(without.liveJava(List.of("app"), null, "com.example.jooq", dir.resolve("live")).getGenerator().getGenerate().isSourcesOnViews()).isFalse();
+        }
+        assertThat(configurations(file).liveJava(List.of("app"), null, "com.example.jooq", dir.resolve("live")).getGenerator().getGenerate().isSourcesOnViews()).isTrue();
+    }
+
+    @Test
     void theDialectOptionsReachBothLiveDatabasesAndNotTheSnapshotDatabase() throws Exception
     {
         Path file = consumerFile("""

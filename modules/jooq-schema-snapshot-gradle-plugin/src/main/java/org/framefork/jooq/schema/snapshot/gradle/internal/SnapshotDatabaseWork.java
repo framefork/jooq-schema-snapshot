@@ -96,6 +96,7 @@ final class SnapshotDatabaseWork
         Dump dump;
         InformationSchema liveModel = null;
         List<String> javaSchemas = List.of();
+        boolean withoutViewSources = false;
         try {
             try (DatabaseSource source = open()) {
                 migrate(source);
@@ -103,8 +104,15 @@ final class SnapshotDatabaseWork
                 Files.writeString(expected, dump.content(), StandardCharsets.UTF_8);
                 if (readerDriftCheck) {
                     long started = System.nanoTime();
+                    withoutViewSources = views == DumpMode.SIGNATURES && lacksViewSources(expected);
+                    if (withoutViewSources) {
+                        configurations = configurations.withoutViewSources();
+                    }
                     javaSchemas = parameters.getGeneratorSchemas().get().isEmpty() ? dump.schemas() : parameters.getGeneratorSchemas().get();
                     liveModel = liveModel(source, configurations, dump, temporary);
+                    if (withoutViewSources) {
+                        ViewSources.remove(liveModel);
+                    }
                     try (Connection connection = source.privilegedConnection()) {
                         GenerationTool tool = new GenerationTool();
                         tool.setConnection(connection);
@@ -119,7 +127,7 @@ final class SnapshotDatabaseWork
             Optional<SnapshotDiff> stale = SnapshotDiff.compare(dialect.reader(), committed.getFileName().toString(), committedContent, dump.content());
             stale.ifPresent(diff -> problems.add(DriftMessages.staleSnapshot(diff, migrationsConfigured(), parameters.getExportCommand().get(), relative(committed), relative(expected))));
             if (liveModel != null) {
-                String readerProblem = compareReader(expected, dump, liveModel, configurations, javaSchemas, readerCheck, temporary);
+                String readerProblem = compareReader(expected, dump, liveModel, configurations, javaSchemas, readerCheck, temporary, withoutViewSources);
                 if (readerProblem == null) {
                     // Both sides matter only when they differ, and the cached output should hold only the expected snapshot.
                     deleteRecursively(readerCheck);
@@ -269,6 +277,20 @@ final class SnapshotDatabaseWork
         }
     }
 
+    /**
+     * Whether the reader finds a view without its SQL in the fresh dump, as in a dump of view signatures. A dumper that writes full views whatever the
+     * mode has them compared in full.
+     */
+    private boolean lacksViewSources(Path expected) throws IOException
+    {
+        try {
+            return ViewSources.missing(dialect.reader().read(List.of(expected)).informationSchema());
+        } catch (SnapshotException e) {
+            // The comparison reads the dump again and reports why it cannot.
+            return false;
+        }
+    }
+
     /** The model of the fresh dump that the live model is compared with: the reader's own, or jOOQ's XMLGenerator's on the snapshot {@code Database}. */
     private InformationSchema snapshotModel(Path expected, Dump dump, CodegenConfigurations configurations, Path temporary) throws Exception
     {
@@ -294,11 +316,14 @@ final class SnapshotDatabaseWork
 
     /** The snapshot side on the fresh dump against jOOQ on the live database: the model part by part, then the generated Java file by file. */
     private @Nullable String compareReader(Path expected, Dump dump, InformationSchema liveModel, CodegenConfigurations configurations, List<String> javaSchemas, Path readerCheck,
-        Path temporary)
+        Path temporary, boolean withoutViewSources)
     {
         InformationSchema readerModel;
         try {
             readerModel = snapshotModel(expected, dump, configurations, temporary);
+            if (withoutViewSources) {
+                ViewSources.remove(readerModel);
+            }
         } catch (SnapshotException | IOException e) {
             return DriftMessages.readerDriftError("The " + dialect.id() + " snapshot reader cannot read the dumped schema: " + e.getMessage(), relative(readerCheck),
                 DriftMessages.writtenSides(readerCheck));

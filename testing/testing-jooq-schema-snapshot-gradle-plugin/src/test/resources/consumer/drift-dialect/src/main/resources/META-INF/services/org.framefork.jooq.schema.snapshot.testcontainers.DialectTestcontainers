@@ -2,3 +2,6 @@ com.example.drift.ModelDriftTestcontainers
 com.example.drift.JavaDriftTestcontainers
 com.example.drift.ExportedModelTestcontainers
 com.example.drift.ExportedModelDriftTestcontainers
+com.example.drift.ViewDialectsTestcontainers$Signatures
+com.example.drift.ViewDialectsTestcontainers$SignaturesDrift
+com.example.drift.ViewDialectsTestcontainers$FullDrift

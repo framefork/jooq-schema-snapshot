@@ -28,7 +28,8 @@ public enum DumpMode
      * </ul>
      *
      * <p>jOOQ does not read a routine's body, so routines generate the same Java as with {@link #FULL}. It puts a view's select into the generated
-     * class, so the reader has to leave a placeholder select out of its model.
+     * class, so the reader has to leave a placeholder select out of its model: no view element for the view, or one with no definition. The drift
+     * check then compares the views without their selects.
      */
     SIGNATURES("signatures"),
     /** The snapshot holds the signature and the code, normalized so that it depends only on the schema. */

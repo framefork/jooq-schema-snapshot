@@ -193,6 +193,40 @@ class TestcontainersSourceTest
         assertThat(build.read("build/jooq-schema-snapshot/reader-check/model/reader/app.orders.xml")).doesNotContain("one row per order");
     }
 
+    @Test
+    void viewsThatTheSnapshotHoldsWithoutTheirSqlAreComparedWithoutItUnlessTheModeIsFull()
+    {
+        ConsumerBuild build = driftConsumer("mysql-view-signatures");
+
+        BuildResult signatures = build.build("verifyJooqSnapshot");
+        assertThat(signatures.getOutput()).contains("the committed snapshot matches the schema the migrations produce, and the reader reads it as jOOQ reads the database");
+
+        build.write("build.gradle.kts", build.read("build.gradle.kts").replace("dump {", "dump {\n                        views = \"full\""));
+        BuildResult full = build.buildAndFail("verifyJooqSnapshot");
+        assertThat(full.getOutput()).contains("The reader rules have drifted.", "  model: app.customer_totals, app.paid_orders\n",
+            "  generated Java: com/example/jooq/tables/CustomerTotals.java, com/example/jooq/tables/PaidOrders.java\n");
+    }
+
+    @Test
+    void aChangedColumnOfAViewWithoutItsSqlFailsTheVerification()
+    {
+        BuildResult result = driftConsumer("mysql-view-signatures-drift").buildAndFail("verifyJooqSnapshot");
+
+        assertThat(result.getOutput()).contains("The reader rules have drifted.", "  model: app.customer_totals\n",
+            "  generated Java: com/example/jooq/tables/CustomerTotals.java");
+        assertThat(result.getOutput()).doesNotContain("PaidOrders.java, ", "app.paid_orders\n");
+    }
+
+    @Test
+    void viewsThatTheSnapshotHoldsWithTheirSqlAreComparedWithIt()
+    {
+        // The view mode is the default, signatures, which this dialect's dumper does not follow.
+        BuildResult result = driftConsumer("mysql-view-full-drift").buildAndFail("verifyJooqSnapshot");
+
+        assertThat(result.getOutput()).contains("The reader rules have drifted.", "  model: app.customer_totals, app.paid_orders\n",
+            "  generated Java: com/example/jooq/tables/CustomerTotals.java, com/example/jooq/tables/PaidOrders.java\n");
+    }
+
     /** A dialect from the consumer's own tooling: no default coordinates, so the build adds the dialect, the driver, Testcontainers and Flyway. */
     private ConsumerBuild driftConsumer(String dialect)
     {
