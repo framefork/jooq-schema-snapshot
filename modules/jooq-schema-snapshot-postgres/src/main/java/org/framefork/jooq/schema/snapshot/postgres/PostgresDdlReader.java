@@ -1,0 +1,521 @@
+package org.framefork.jooq.schema.snapshot.postgres;
+
+import java.io.IOException;
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Stream;
+import org.framefork.jooq.schema.snapshot.SnapshotReadResult;
+import org.framefork.jooq.schema.snapshot.SnapshotStatement;
+import org.framefork.jooq.schema.snapshot.postgres.PostgresStatementSplitter.Head;
+import org.framefork.jooq.schema.snapshot.postgres.PostgresStatementSplitter.Header;
+import org.framefork.jooq.schema.snapshot.postgres.PostgresStatementSplitter.Kind;
+import org.framefork.jooq.schema.snapshot.postgres.PostgresStatementSplitter.Statement;
+import org.jooq.SQLDialect;
+import org.jooq.conf.ParseUnknownFunctions;
+import org.jooq.impl.DSL;
+import org.jooq.impl.ParserException;
+import org.jooq.util.xml.jaxb.ForeignKeyRule;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * Reads the snapshot of a PostgreSQL schema into jOOQ's information_schema model, the one jOOQ's {@code XMLDatabase} generates code from. Code generated
+ * from it equals the code jOOQ's {@code PostgresDatabase} generates from the live database, without one.
+ *
+ * <p>It reads only what {@link PostgresSchemaDumper} writes, not PostgreSQL's DDL in general, so a {@code pg_dump} file is no input. Anything else fails
+ * with a {@link PostgresDdlException} naming the file and line, so a construct the reader does not know fails the build instead of generating something
+ * wrong.
+ *
+ * <p>The file is plain DDL. What jOOQ makes of it, such as which sequences it hides or which indexes it leaves out, is in
+ * {@link PostgresModelBuilder}.
+ */
+public final class PostgresDdlReader
+{
+
+    private static final String SQL_SUFFIX = ".sql";
+
+    private final ParsedSchema schema = new ParsedSchema();
+
+    private PostgresDdlReader()
+    {
+    }
+
+    /** Reads a file, or every {@code *.sql} file directly in a directory. */
+    public static SnapshotReadResult read(Path fileOrDirectory) throws IOException
+    {
+        return read(List.of(fileOrDirectory));
+    }
+
+    /**
+     * Reads the given files, and every {@code *.sql} file directly in the given directories, as one schema: a foreign key resolves only into a table
+     * among them, and an object defined twice fails.
+     */
+    public static SnapshotReadResult read(Collection<Path> filesOrDirectories) throws IOException
+    {
+        List<Path> files = new ArrayList<>();
+        for (Path path : filesOrDirectories) {
+            if (Files.isDirectory(path)) {
+                try (Stream<Path> list = Files.list(path)) {
+                    List<Path> inDirectory = list.filter(file -> Files.isRegularFile(file) && file.getFileName().toString().endsWith(SQL_SUFFIX)).toList();
+                    if (inDirectory.isEmpty()) {
+                        throw new PostgresDdlException("No " + SQL_SUFFIX + " files in " + path);
+                    }
+                    files.addAll(inDirectory);
+                }
+            } else {
+                files.add(path);
+            }
+        }
+        PostgresDdlReader reader = new PostgresDdlReader();
+        for (Path file : files.stream().sorted(Comparator.comparing(file -> file.getFileName().toString())).toList()) {
+            reader.parseFile(file.getFileName().toString(), Files.readString(file, StandardCharsets.UTF_8));
+        }
+        return new PostgresModelBuilder(reader.schema).build();
+    }
+
+    /**
+     * Splits a schema file into its statements, without parsing them beyond the object name, for comparing two files object by object. A statement about
+     * a schema has no schema and the schema's name as its name.
+     *
+     * @param fileName names the file in errors
+     */
+    public static List<SnapshotStatement> statements(String fileName, String content)
+    {
+        return PostgresStatementSplitter.split(fileName, content).stream().map(Statement::statement).toList();
+    }
+
+    private void parseFile(String fileName, String content)
+    {
+        for (Statement statement : PostgresStatementSplitter.split(fileName, content)) {
+            String location = fileName + ":" + statement.line();
+            for (Header header : statement.headers()) {
+                if (statement.head().kind() != Kind.CREATE_TABLE) {
+                    throw new PostgresDdlException(fileName + ":" + header.line() + ": the header " + header.name() + " does not belong above this statement");
+                }
+            }
+            try {
+                parse(fileName, location, statement);
+            } catch (PostgresTokens.SyntaxException e) {
+                throw PostgresStatementSplitter.error(fileName, statement.line(), statement.sql(), e);
+            }
+            if (!statement.headers().isEmpty()) {
+                parseTableHeaders(fileName, statement.headers(), Objects.requireNonNull(schema.tables.get(statement.head().name()), "the table just parsed"));
+            }
+        }
+    }
+
+    private void parse(String fileName, String location, Statement statement)
+    {
+        Head head = statement.head();
+        PostgresTokens tokens = head.rest();
+        switch (head.kind()) {
+            case CREATE_SCHEMA -> {
+                tokens.expectEnd();
+                schema.schemas.putIfAbsent(head.object(), "");
+            }
+            case CREATE_SEQUENCE -> {
+                ParsedSchema.Sequence earlier = schema.sequences.putIfAbsent(head.name(), parseSequence(location, tokens));
+                failIfDefinedTwice(head.name(), earlier == null ? null : earlier.location, location);
+            }
+            case CREATE_TABLE -> {
+                ParsedSchema.Table table = new ParsedSchema.Table(location, head.name());
+                parseTable(fileName, statement.line(), table, tokens);
+                ParsedSchema.Table earlier = schema.tables.putIfAbsent(head.name(), table);
+                failIfDefinedTwice(head.name(), earlier == null ? null : earlier.location, location);
+            }
+            case CREATE_INDEX, CREATE_UNIQUE_INDEX -> {
+                ParsedSchema.Table table = table(location, head);
+                ParsedSchema.Index index = parseIndex(head, table, tokens);
+                // PostgreSQL keeps an index in the schema of its table.
+                PostgresName name = new PostgresName(table.name.schema(), index.name());
+                failIfDefinedTwice(name, schema.indexLocations.putIfAbsent(name, location), location);
+                table.indexes.add(index);
+            }
+            // jOOQ reads a partition like any other table, so the statement says nothing the reader needs.
+            case ATTACH_PARTITION -> table(location, head);
+            case COMMENT_ON_SCHEMA -> {
+                if (schema.schemas.replace(head.object(), parseComment(tokens)) == null) {
+                    throw notDefined(location, "schema " + head.object());
+                }
+            }
+            case COMMENT_ON_SEQUENCE -> {
+                ParsedSchema.Sequence sequence = schema.sequences.get(head.name());
+                if (sequence == null) {
+                    throw notDefined(location, "sequence " + head.name());
+                }
+                sequence.comment = parseComment(tokens);
+            }
+            case COMMENT_ON_TABLE -> table(location, head).comment = parseComment(tokens);
+            case COMMENT_ON_COLUMN -> {
+                ParsedSchema.Table table = table(location, head);
+                String column = Objects.requireNonNull(head.part(), "the column of a COMMENT ON COLUMN");
+                if (!table.hasColumn(column)) {
+                    throw notDefined(location, "column " + column + " of " + table.name);
+                }
+                table.columnComments.put(column, parseComment(tokens));
+            }
+        }
+    }
+
+    private ParsedSchema.Table table(String location, Head head)
+    {
+        ParsedSchema.Table table = schema.tables.get(head.name());
+        if (table == null) {
+            throw notDefined(location, "table " + head.name());
+        }
+        return table;
+    }
+
+    private static PostgresDdlException notDefined(String location, String object)
+    {
+        return new PostgresDdlException(location + ": no statement above this one creates the " + object);
+    }
+
+    private static void failIfDefinedTwice(PostgresName name, @Nullable String earlier, String location)
+    {
+        if (earlier != null) {
+            throw new PostgresDdlException(name + " is defined twice: " + earlier + " and " + location);
+        }
+    }
+
+    private static void parseTableHeaders(String fileName, List<Header> headers, ParsedSchema.Table table)
+    {
+        for (Header header : headers) {
+            if (!header.name().equals(PostgresSchemaDumper.CONSTRAINT_HEADER) && !header.name().equals(PostgresSchemaDumper.REFERENCES_HEADER)) {
+                throw new PostgresDdlException(fileName + ":" + header.line() + ": the reader does not know the header " + header.name() + " above a table");
+            }
+        }
+        // The constraints first, since the other headers name them.
+        parseTableHeaders(fileName, headers, PostgresSchemaDumper.CONSTRAINT_HEADER, (line, tokens) -> parseConstraint(fileName, line, table, tokens));
+        parseTableHeaders(fileName, headers, PostgresSchemaDumper.REFERENCES_HEADER, (line, tokens) -> parseReferences(table, tokens));
+    }
+
+    private interface HeaderParser
+    {
+
+        void parse(int line, PostgresTokens tokens);
+    }
+
+    private static void parseTableHeaders(String fileName, List<Header> headers, String name, HeaderParser parser)
+    {
+        for (Header header : headers) {
+            if (header.name().equals(name)) {
+                try {
+                    parser.parse(header.line(), new PostgresTokens(header.payload()));
+                } catch (PostgresTokens.SyntaxException e) {
+                    throw new PostgresDdlException(fileName + ":" + header.line() + ": " + e.getMessage(), e);
+                }
+            }
+        }
+    }
+
+    private static void parseReferences(ParsedSchema.Table table, PostgresTokens tokens)
+    {
+        int start = tokens.offset();
+        String foreignKey = tokens.identifier();
+        String index = tokens.identifier();
+        tokens.expectEnd();
+        if (!table.hasForeignKey(foreignKey)) {
+            throw new PostgresTokens.SyntaxException("the table has no foreign key " + foreignKey, start);
+        }
+        if (table.referencedIndexes.putIfAbsent(foreignKey, index) != null) {
+            throw new PostgresTokens.SyntaxException("a header above this one names the index of the foreign key " + foreignKey + " already", start);
+        }
+    }
+
+    private static String parseComment(PostgresTokens tokens)
+    {
+        tokens.expect("IS");
+        String comment = tokens.string();
+        tokens.expectEnd();
+        return comment;
+    }
+
+    private static ParsedSchema.Sequence parseSequence(String location, PostgresTokens tokens)
+    {
+        tokens.expect("AS");
+        String type = tokens.identifier();
+        tokens.expect("START");
+        BigInteger start = tokens.integer();
+        tokens.expect("INCREMENT");
+        BigInteger increment = tokens.integer();
+        tokens.expect("MINVALUE");
+        BigInteger minimum = tokens.integer();
+        tokens.expect("MAXVALUE");
+        BigInteger maximum = tokens.integer();
+        boolean cycle = tokens.accept("CYCLE");
+        tokens.expectEnd();
+        return new ParsedSchema.Sequence(location, type, start, increment, minimum, maximum, cycle);
+    }
+
+    /** @param firstLine the line of the file that the statement starts on */
+    private static void parseTable(String fileName, int firstLine, ParsedSchema.Table table, PostgresTokens tokens)
+    {
+        for (PostgresTokens element : tokens.parenthesized().commaSeparated()) {
+            if (element.accept("CONSTRAINT")) {
+                parseConstraint(fileName, firstLine, table, element);
+            } else {
+                int start = element.offset();
+                ParsedSchema.Column column = parseColumn(element);
+                if (table.hasColumn(column.name())) {
+                    throw new PostgresTokens.SyntaxException("the table has the column " + column.name() + " twice", start);
+                }
+                table.columns.add(column);
+            }
+        }
+        // jOOQ reads nothing of these.
+        if (!tokens.done() && !tokens.at("PARTITION", "BY") && !tokens.at("INHERITS") && !tokens.at("SERVER")) {
+            throw tokens.fail("expected the end of the table, PARTITION BY, INHERITS or SERVER");
+        }
+    }
+
+    private static ParsedSchema.Column parseColumn(PostgresTokens tokens)
+    {
+        String name = tokens.identifier();
+        PostgresType type = PostgresType.parse(tokens.untilColumnAttribute());
+        boolean notNull = false;
+        ParsedSchema.Identity identity = null;
+        ParsedSchema.Generated generated = null;
+        String defaultValue = null;
+        while (!tokens.done()) {
+            if (tokens.accept("COLLATE")) {
+                tokens.qualifiedName();
+            } else if (tokens.accept("GENERATED", "ALWAYS", "AS", "IDENTITY")) {
+                identity = ParsedSchema.Identity.ALWAYS;
+            } else if (tokens.accept("GENERATED", "BY", "DEFAULT", "AS", "IDENTITY")) {
+                identity = ParsedSchema.Identity.BY_DEFAULT;
+            } else if (tokens.accept("GENERATED", "ALWAYS", "AS")) {
+                int start = tokens.offset();
+                tokens.parenthesized();
+                String parenthesized = tokens.textFrom(start);
+                String expression = parenthesized.substring(1, parenthesized.length() - 1);
+                if (!tokens.at("STORED") && !tokens.at("VIRTUAL")) {
+                    throw tokens.fail("expected STORED or VIRTUAL");
+                }
+                generated = new ParsedSchema.Generated(expression, tokens.token());
+            } else if (tokens.accept("NOT", "NULL")) {
+                notNull = true;
+            } else {
+                // Always last, so the expression does not have to be parsed to find its end.
+                tokens.expect("DEFAULT");
+                defaultValue = tokens.defaultExpression();
+            }
+        }
+        return new ParsedSchema.Column(name, type, notNull, identity, generated, defaultValue);
+    }
+
+    /**
+     * A constraint after the word {@code CONSTRAINT}.
+     *
+     * @param firstLine the line of the file that the tokens' text starts on
+     */
+    private static void parseConstraint(String fileName, int firstLine, ParsedSchema.Table table, PostgresTokens tokens)
+    {
+        int start = tokens.offset();
+        String location = fileName + ":" + (firstLine + tokens.line() - 1);
+        String name = tokens.identifier();
+        if (table.hasConstraint(name)) {
+            throw new PostgresTokens.SyntaxException("the table has two constraints with the name " + name, start);
+        }
+        if (tokens.accept("PRIMARY", "KEY")) {
+            table.keys.add(parseKey(name, true, table, tokens));
+        } else if (tokens.accept("UNIQUE")) {
+            tokens.accept("NULLS", "NOT", "DISTINCT");
+            table.keys.add(parseKey(name, false, table, tokens));
+        } else if (tokens.accept("FOREIGN", "KEY")) {
+            table.foreignKeys.add(parseForeignKey(location, name, table, tokens));
+        } else if (tokens.at("CHECK")) {
+            table.checks.add(parseCheck(name, tokens));
+        } else if (tokens.accept("EXCLUDE")) {
+            table.exclusions.add(name);
+        } else {
+            throw tokens.fail("expected PRIMARY KEY, UNIQUE, FOREIGN KEY, CHECK or EXCLUDE");
+        }
+    }
+
+    private static ParsedSchema.Key parseKey(String name, boolean primary, ParsedSchema.Table table, PostgresTokens tokens)
+    {
+        int start = tokens.offset();
+        if (primary && table.keys.stream().anyMatch(ParsedSchema.Key::primary)) {
+            throw new PostgresTokens.SyntaxException("the table has two primary keys", start);
+        }
+        List<String> columns = ownColumns(table, tokens);
+        failOnRepeat(columns, start);
+        if (tokens.accept("INCLUDE")) {
+            ownColumns(table, tokens);
+        }
+        expectConstraintEnd(tokens);
+        return new ParsedSchema.Key(name, primary, columns);
+    }
+
+    private static ParsedSchema.Check parseCheck(String name, PostgresTokens tokens)
+    {
+        int start = tokens.offset();
+        tokens.expect("CHECK");
+        tokens.parenthesized();
+        tokens.accept("NO", "INHERIT");
+        expectConstraintEnd(tokens);
+        return new ParsedSchema.Check(name, tokens.textFrom(start));
+    }
+
+    private static ParsedSchema.ForeignKey parseForeignKey(String location, String name, ParsedSchema.Table table, PostgresTokens tokens)
+    {
+        List<String> columns = ownColumns(table, tokens);
+        tokens.expect("REFERENCES");
+        PostgresName referencedTable = tokens.qualifiedName();
+        int start = tokens.offset();
+        List<String> referencedColumns = keyColumns(tokens);
+        failOnRepeat(referencedColumns, start);
+        if (columns.size() != referencedColumns.size()) {
+            throw new PostgresTokens.SyntaxException("the foreign key " + name + " has " + columns.size() + " columns and references " + referencedColumns.size(), start);
+        }
+        tokens.accept("MATCH", "FULL");
+        ForeignKeyRule onUpdate = tokens.accept("ON", "UPDATE") ? foreignKeyRule(tokens) : ForeignKeyRule.NO_ACTION;
+        ForeignKeyRule onDelete = tokens.accept("ON", "DELETE") ? foreignKeyRule(tokens) : ForeignKeyRule.NO_ACTION;
+        if (tokens.at("(")) {
+            // ON DELETE SET NULL (column)
+            ownColumns(table, tokens);
+        }
+        expectConstraintEnd(tokens);
+        return new ParsedSchema.ForeignKey(location, name, columns, referencedTable, referencedColumns, onDelete, onUpdate);
+    }
+
+    /** What PostgreSQL prints at the end of a constraint. jOOQ reads it only as a part of a check's text. */
+    private static void expectConstraintEnd(PostgresTokens tokens)
+    {
+        tokens.accept("DEFERRABLE");
+        tokens.accept("INITIALLY", "DEFERRED");
+        tokens.accept("NOT", "ENFORCED");
+        tokens.accept("NOT", "VALID");
+        tokens.expectEnd();
+    }
+
+    private static ForeignKeyRule foreignKeyRule(PostgresTokens tokens)
+    {
+        for (ForeignKeyRule rule : ForeignKeyRule.values()) {
+            if (tokens.accept(rule.name().split("_"))) {
+                return rule;
+            }
+        }
+        throw tokens.fail("expected what the foreign key does, such as CASCADE");
+    }
+
+    /** The columns of a key or foreign key, of which each is a column of the table. */
+    private static List<String> ownColumns(ParsedSchema.Table table, PostgresTokens tokens)
+    {
+        int start = tokens.offset();
+        List<String> columns = keyColumns(tokens);
+        for (String column : columns) {
+            if (!table.hasColumn(column)) {
+                throw new PostgresTokens.SyntaxException("the table has no column " + column, start);
+            }
+        }
+        return columns;
+    }
+
+    /** The columns of a key or foreign key, whose last one can be a period: {@code (id, valid WITHOUT OVERLAPS)} and {@code (id, PERIOD valid)}. */
+    private static List<String> keyColumns(PostgresTokens tokens)
+    {
+        List<String> columns = new ArrayList<>();
+        for (PostgresTokens column : tokens.parenthesized().commaSeparated()) {
+            String name = column.identifier();
+            // The word PERIOD is not reserved, so a column can have that name too.
+            if (name.equals("period") && column.atIdentifier() && !column.at("WITHOUT", "OVERLAPS")) {
+                name = column.identifier();
+            }
+            column.accept("WITHOUT", "OVERLAPS");
+            column.expectEnd();
+            columns.add(name);
+        }
+        return columns;
+    }
+
+    /** Fails on a column twice in a key. The referencing columns of a foreign key and the ones a key includes can repeat. */
+    private static void failOnRepeat(List<String> columns, int start)
+    {
+        Set<String> seen = new HashSet<>();
+        for (String column : columns) {
+            if (!seen.add(column)) {
+                throw new PostgresTokens.SyntaxException("the column " + column + " is there twice", start);
+            }
+        }
+    }
+
+    private static ParsedSchema.Index parseIndex(Head head, ParsedSchema.Table table, PostgresTokens tokens)
+    {
+        String name = Objects.requireNonNull(head.part(), "the name of a CREATE INDEX");
+        tokens.expect("USING");
+        tokens.identifier();
+        List<ParsedSchema.IndexPart> parts = tokens.parenthesized().commaSeparated().stream().map(part -> parseIndexPart(table, part)).toList();
+        boolean included = tokens.accept("INCLUDE");
+        if (included) {
+            ownColumns(table, tokens);
+        }
+        tokens.accept("NULLS", "NOT", "DISTINCT");
+        if (tokens.accept("WITH")) {
+            tokens.parenthesized();
+        }
+        if (!tokens.at("WHERE")) {
+            tokens.expectEnd();
+        }
+        return new ParsedSchema.Index(name, head.kind() == Kind.CREATE_UNIQUE_INDEX, parts, included);
+    }
+
+    /** {@code column}, {@code function(…)} or {@code (expression)}, then its collation, operator class and order. */
+    private static ParsedSchema.IndexPart parseIndexPart(ParsedSchema.Table table, PostgresTokens tokens)
+    {
+        String column;
+        if (tokens.at("(")) {
+            column = columnOfExpression(tokens.parenthesized().text());
+        } else {
+            int start = tokens.offset();
+            column = tokens.identifier();
+            boolean function = tokens.at("(");
+            while (tokens.accept(".")) {
+                tokens.identifier();
+                function = true;
+            }
+            if (function) {
+                tokens.parenthesized();
+                column = columnOfExpression(tokens.textFrom(start));
+            } else if (!table.hasColumn(column)) {
+                throw new PostgresTokens.SyntaxException("the table has no column " + column, start);
+            }
+        }
+        boolean descending = false;
+        while (!tokens.done()) {
+            descending |= tokens.accept("DESC");
+            if (!tokens.done()) {
+                tokens.token();
+            }
+        }
+        return new ParsedSchema.IndexPart(column, descending);
+    }
+
+    /**
+     * The column that jOOQ takes an indexed expression for, or null. {@code PostgresDatabase.tryParseColumnName} parses the expression to unquote a
+     * column's name, and so takes the name jOOQ's parser gives any expression, such as {@code a} for {@code a::text}, for a column's.
+     */
+    private static @Nullable String columnOfExpression(String expression)
+    {
+        try {
+            return DSL.using(SQLDialect.POSTGRES)
+                .configuration()
+                .deriveSettings(settings -> settings.withParseUnknownFunctions(ParseUnknownFunctions.IGNORE))
+                .dsl()
+                .parser()
+                .parseField(expression)
+                .getName();
+        } catch (ParserException e) {
+            return null;
+        }
+    }
+}
