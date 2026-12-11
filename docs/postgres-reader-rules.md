@@ -18,14 +18,18 @@ The drift suite in `testing/testing-jooq-schema-snapshot-postgres` keeps the rul
 - A comment with a carriage return is an escaped literal (`E'…\r…'`). The reader drops a carriage return before a line feed elsewhere, since a checkout with `core.autocrlf` adds them.
 - Left out, because jOOQ does not read it: the options of identity columns and their sequences, storage parameters, the options of views and their `WITH CHECK OPTION`, triggers, rules, policies, and the comments of indexes and constraints.
 - The snapshot does not promise to load into an empty server.
+- Any role that can connect can make the dump, since `pg_catalog` hides nothing from it. jOOQ reads `information_schema`, which shows a role only what it has privileges on, and some parts, such as defaults, only the owner. So the drift check needs a connection of the owner of everything, or of a superuser.
 
 Comment lines above a statement say what no DDL can:
 
 - `-- @constraint <name> FOREIGN KEY …`: PostgreSQL turns a foreign key to a partitioned table into one more per partition. jOOQ generates them all.
 - `-- @references <foreign key> <index>`: the index a foreign key uses, when several unique indexes cover its columns. The choice depends on the order in which they were created.
-- `-- @not-generated`: the domain is in the file only because a column or another domain is of it. It is of a schema that is not dumped, or an exclude pattern leaves it out. jOOQ generates nothing for it, but gives the column the domain's base type.
+- `-- @not-generated`: jOOQ generates nothing for the statement's object, which is of a schema that is not dumped, or left out by an exclude pattern or a dump mode. It is in the file because the reader needs its definition: a domain that a column or another domain is of, or the table, view or composite type that a function returns rows of. A table then has only its columns, and a view a placeholder. Above a range type, it says that jOOQ reads only the functions of its multirange type.
 - `-- @column <name> <type>`: a column of the view below, one line per column in their order. A view without columns has `-- @no-columns` instead. The reader fails on a view with neither, so `viewColumnHeader = "never"` makes a file that it does not read, unless there are no views.
-- `-- @array-type <type> <name>`: the name of the array type of `<type>`, when it is not `_<type>`. PostgreSQL picks another one when that name is taken or too long, and jOOQ shows it. It is above every object with a column of such arrays.
+- `-- @overload <n>`: jOOQ's number of a routine that shares its name with others. Functions, procedures and aggregates are numbered together, in the order of their OIDs as text, so by the age of the functions, and differently on another server. Trigger functions count here.
+- `-- @table`: of several functions of one name that return rows, jOOQ generates this one as a table.
+- `-- @returns <type>`: what the aggregate below returns, which `CREATE AGGREGATE` does not say.
+- `-- @array-type <type> <name>`: the name of the array type of `<type>`, when it is not `_<type>`. PostgreSQL picks another one when that name is taken or too long, and jOOQ shows it. It is above every object with a column or parameter of such arrays.
 
 The reader reads only this format. What it does not know fails with a `PostgresDdlException` that names the file and line. So does what no database can hold but a merge of two branches can produce, such as a column twice or a key over a column that is not there.
 
@@ -93,14 +97,34 @@ jOOQ leaves out an index
 - A column of a materialized view has other rules (`PostgresMaterializedViewDefinition`): the base type of a domain in place of the domain, one dimension for any array, no precision for a time, and no fields for an interval. Over another domain, the column has that domain.
 - With `views = "none"`, a sequence that a view's default hides is not in the file, like the one of a table that the patterns leave out.
 
+## Routines
+
+- The signature is put together from `pg_proc`. `pg_get_functiondef` leaves out the schemas of types that are on the `search_path`.
+- With `routines = "signatures"`, the body is a placeholder that raises an exception. PL/pgSQL refuses some signatures: parameters of the types `"any"`, `internal` or `cstring`, and a parameter with the name of a result column. These get the internal function `any_in` as their body, which fails on any call. Loading it takes a superuser.
+- With `routines = "full"`, what `pg_get_functiondef` prints from `LANGUAGE` on follows the signature. The reader does not read a body. One in dollar quotes ends at the same quotes. PostgreSQL prints a `BEGIN ATOMIC` or `RETURN` body without quotes, so the dumper puts the comment `/*$body$*/` before and after it, or `/*$body1$*/` and so on, when the body has that one. It loads with them.
+- An aggregate is the same in both modes: its `SFUNC`, `STYPE`, `FINALFUNC` and `INITCOND`. Its other options and the `ORDER BY` of an ordered-set aggregate are left out.
+- A type has no arguments, and an array one dimension. A time has the precision 6.
+- A routine with `OUT` or `INOUT` parameters has no result.
+- jOOQ leaves trigger functions out, unless `includeTriggerRoutines` is set. This setting and `tableValuedFunctionsAsRoutines` change the numbers of overloads, so `PostgresSnapshotDatabase` applies them.
+- A function that returns rows is a routine and a table. Its columns are its `OUT`, `INOUT` and `TABLE` parameters. Without `OUT` and `TABLE` ones, they are the columns of the table, view or composite type, or one column with the function's name, also for a materialized view. Arrays have one dimension, unless the function's schema has a table or composite type of that name.
+- Of the functions and the table of one name, jOOQ generates the first one as a table: functions first, by the text of their parameters in the order of the database's collation. The others are only routines. `PostgresLiveDatabase` leaves them out of the live side's tables too.
+- A function that returns rows and whose name is over 57 bytes is no table. jOOQ looks for `<name>_<OID>`, which PostgreSQL shortens to 63 bytes.
+- PostgreSQL creates two functions with a range type and three with its multirange type, all in the schema of the range type. jOOQ generates them, and nothing for the type itself, so the file has `CREATE TYPE … AS RANGE` in their place. `MULTIRANGE_TYPE_NAME` is left out when a pattern leaves out the functions of that name.
+- With `routines = "none"`, the range types are left out too.
+- Of several comments of one name, such as those of overloaded functions, jOOQ takes the last one, in no order. Both sides of the drift check take the one whose text sorts last by its bytes. jOOQ's own class can generate another one.
+
 ## Known gaps
 
 - A view with a column whose name has a line break: the dump fails, and names the view. Exclude it, or set `views = "none"`.
 - A CRLF line end inside a default or a check always drifts: the reader reads it as a line feed, like the line ends of a checkout.
 - Checks of one table whose names differ only in case can be generated in another order than from the live database. jOOQ's query does not sort the checks of a table, and its own sorting ignores case.
-- Functions, procedures and range types are not dumped.
+- With `routines = "none"`, or a pattern that leaves the function out: jOOQ generates the comment of a function for a table or sequence of the same name without a comment, also without the function.
+- A function that returns rows and whose name is 53 to 57 bytes long: whether jOOQ reads it as a table depends on the length of its OID.
+- The functions of a range type are numbered as if they were created in OID order without a digit more in between.
+- The comment of a multirange type.
+- A role without privileges on some objects, such as one without `EXECUTE` on a function: jOOQ does not read these from the live database, and the dump holds them.
+- With `views = "none"`, a function that has the name of a view: the drift check excludes the view from the live side by its name, and the function with it. The dump holds the function. When the function returns rows, every other function with a parameter, a column or a result of the view's type differs too, because jOOQ takes the function's table for the view.
 - The comment of an index or constraint that has the name of a domain or composite type: jOOQ takes it for the comment of that.
 - An index with the name of a `NOT NULL` constraint: jOOQ leaves it out, and the reader, whose file does not hold these names, generates it. On PostgreSQL 18 the constraint can be of a column or a domain, on 17 of a domain only.
 - A domain over `oidvector` or `int2vector`, and columns of `oidvector[]` and `int2vector[]`.
-- A sequence and an enum of one name that both have a comment: jOOQ generates either comment for the sequence.
 - An index with the name of a constraint of a table that the dump's patterns leave out: jOOQ leaves it out, the reader generates it.

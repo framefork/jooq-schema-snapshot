@@ -9,7 +9,9 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
+import org.framefork.jooq.schema.snapshot.DumpMode;
 import org.framefork.jooq.schema.snapshot.DumpOptions;
 import org.framefork.jooq.schema.snapshot.SnapshotObject;
 import org.jspecify.annotations.Nullable;
@@ -27,14 +29,44 @@ final class PostgresTypeDumper
      */
     static final String ARRAY_TYPE_HEADER = "@array-type";
 
-    /** Enums and composite types, without the row types of tables. */
-    private static final String TYPES = """
+    private static final String SELECT_TYPES = """
         SELECT t.oid, n.nspname, t.typname, quote_ident(n.nspname) || '.' || quote_ident(t.typname) AS quoted, obj_description(t.oid, 'pg_type') AS comment,
             t.typtype, t.typrelid
         FROM pg_type t
         JOIN pg_namespace n ON n.oid = t.typnamespace
         LEFT JOIN pg_class c ON c.oid = t.typrelid
-        WHERE n.nspname = ANY (?) AND (t.typtype = 'e' OR (t.typtype = 'c' AND c.relkind = 'c'))
+        """;
+
+    /** Enums and composite types, without the row types of tables. */
+    private static final String TYPES = SELECT_TYPES + "WHERE n.nspname = ANY (?) AND (t.typtype = 'e' OR (t.typtype = 'c' AND c.relkind = 'c'))";
+
+    /** Composite types by the OIDs of their relations. */
+    private static final String COMPOSITES = SELECT_TYPES.replace("SELECT t.oid,", "SELECT c.oid,") + "WHERE c.oid = ANY (?) AND c.relkind = 'c'";
+
+    /** The range types, whose multirange types can be in another schema. */
+    private static final String RANGES = """
+        SELECT n.nspname, t.typname, quote_ident(n.nspname) || '.' || quote_ident(t.typname) AS quoted, obj_description(t.oid, 'pg_type') AS comment, r.rngsubtype,
+            m.typname AS multirange_name, quote_ident(mn.nspname) || '.' || quote_ident(m.typname) AS quoted_multirange,
+            CASE WHEN a.typname <> '_' || t.typname THEN quote_ident(a.typname) END AS array_type
+        FROM pg_range r
+        JOIN pg_type t ON t.oid = r.rngtypid
+        JOIN pg_namespace n ON n.oid = t.typnamespace
+        JOIN pg_type m ON m.oid = r.rngmultitypid
+        JOIN pg_namespace mn ON mn.oid = m.typnamespace
+        JOIN pg_type a ON a.oid = t.typarray
+        WHERE n.nspname = ANY (?)
+        """;
+
+    /** A type without arguments, with the schema of any type outside pg_catalog. */
+    private static final String TYPE_NAMES = """
+        SELECT t.oid, t.typname, t.typtype = 'p' AS pseudo, format_type(t.oid, NULL) AS formatted_type,
+            CASE WHEN en.nspname <> 'pg_catalog' THEN quote_ident(en.nspname) || '.' || quote_ident(e.typname) END AS qualified_type,
+            CASE WHEN e.oid <> t.oid THEN 1 ELSE 0 END AS dimensions,
+            CASE WHEN e.oid <> t.oid AND t.typname <> '_' || e.typname THEN quote_ident(t.typname) END AS array_type
+        FROM pg_type t
+        JOIN pg_type e ON e.oid = CASE WHEN EXISTS (SELECT FROM pg_type x WHERE x.oid = t.typelem AND x.typarray = t.oid) THEN t.typelem ELSE t.oid END
+        JOIN pg_namespace en ON en.oid = e.typnamespace
+        WHERE t.oid = ANY (?)
         """;
 
     private static final String LABELS = """
@@ -74,17 +106,91 @@ final class PostgresTypeDumper
     {
     }
 
-    /** An enum or a composite type. */
-    record Type(long oid, String schema, String name, String quoted, @Nullable String comment, boolean composite, long relation)
+    /**
+     * An enum or a composite type.
+     *
+     * @param generated whether jOOQ generates it, or only reads its attributes for a function that returns rows of it
+     */
+    record Type(long oid, String schema, String name, String quoted, @Nullable String comment, boolean composite, long relation, boolean generated)
     {
+    }
+
+    /**
+     * The type of a parameter or the result of a routine.
+     *
+     * @param name its name in {@code pg_type}
+     * @param sql its name in SQL
+     * @param pseudo whether it is a pseudo-type, such as {@code void}
+     */
+    record TypeName(String name, String sql, boolean pseudo, @Nullable String arrayTypeHeader)
+    {
+    }
+
+    /** The types by their OIDs. */
+    static Map<Long, TypeName> typeNames(PostgresCatalog catalog, Collection<Long> oids) throws SQLException
+    {
+        Map<Long, TypeName> result = new HashMap<>();
+        catalog.byOid(TYPE_NAMES, oids, row -> new TypeName(row.getString("typname"), type(row.getString("formatted_type"), row.getString("qualified_type"), row.getInt("dimensions")),
+            row.getBoolean("pseudo"), arrayTypeHeader(row.getString("qualified_type"), row.getString("array_type")))).forEach((oid, names) -> result.put(oid, names.getFirst()));
+        return result;
     }
 
     /** The enums and composite types the options select. */
     static List<Type> types(PostgresCatalog catalog, List<String> schemas, DumpOptions options) throws SQLException
     {
-        return catalog.inSchemas(TYPES, schemas, row -> new Type(row.getLong("oid"), row.getString("nspname"), row.getString("typname"), row.getString("quoted"), row.getString("comment"),
-                row.getString("typtype").equals("c"), row.getLong("typrelid")))
-            .stream().filter(type -> options.selects(type.schema(), type.name())).toList();
+        return catalog.inSchemas(TYPES, schemas, row -> type(row, row.getString("comment"), true)).stream().filter(type -> options.selects(type.schema(), type.name())).toList();
+    }
+
+    /** The composite types among these relations, of which the reader needs only the attributes. */
+    static List<Type> typesNotGenerated(PostgresCatalog catalog, Collection<Long> relations) throws SQLException
+    {
+        return catalog.byOid(COMPOSITES, relations, row -> type(row, null, false)).values().stream().flatMap(List::stream).toList();
+    }
+
+    private static Type type(ResultSet row, @Nullable String comment, boolean generated) throws SQLException
+    {
+        return new Type(row.getLong(1), row.getString("nspname"), row.getString("typname"), row.getString("quoted"), comment, row.getString("typtype").equals("c"),
+            row.getLong("typrelid"), generated);
+    }
+
+    private record Range(String schema, String name, String quoted, @Nullable String comment, long subtype, String multirangeName, String quotedMultirange,
+        @Nullable String arrayType)
+    {
+    }
+
+    /**
+     * The range types, of which jOOQ reads only the functions that PostgreSQL creates with them, so none in a dump without routines. A range type of which
+     * jOOQ reads only the functions of the multirange type is not generated, and one the other way round does not say its multirange type.
+     */
+    static List<SnapshotObject> ranges(PostgresCatalog catalog, List<String> schemas, DumpOptions options) throws SQLException
+    {
+        if (options.routines() == DumpMode.NONE) {
+            return List.of();
+        }
+        List<Range> ranges = catalog.inSchemas(RANGES, schemas, row -> new Range(row.getString("nspname"), row.getString("typname"), row.getString("quoted"), row.getString("comment"),
+            row.getLong("rngsubtype"), row.getString("multirange_name"), row.getString("quoted_multirange"), row.getString("array_type")));
+        Map<Long, TypeName> subtypes = typeNames(catalog, ranges.stream().map(Range::subtype).toList());
+        List<SnapshotObject> result = new ArrayList<>();
+        for (Range range : ranges) {
+            boolean generated = options.selects(range.schema(), range.name());
+            // PostgreSQL creates the functions of the multirange type in the schema of the range type.
+            boolean multirangeGenerated = options.selects(range.schema(), range.multirangeName());
+            if (!generated && !multirangeGenerated) {
+                continue;
+            }
+            TypeName subtype = Objects.requireNonNull(subtypes.get(range.subtype()), "the subtype of a range type");
+            List<String> headers = new ArrayList<>();
+            for (String header : new @Nullable String[] {subtype.arrayTypeHeader(), arrayTypeHeader(range.quoted(), range.arrayType()), generated ? null : "-- " + NOT_GENERATED_HEADER}) {
+                if (header != null) {
+                    headers.add(header);
+                }
+            }
+            String statement = "CREATE TYPE " + range.quoted() + " AS RANGE (SUBTYPE = " + subtype.sql()
+                + (multirangeGenerated ? ", MULTIRANGE_TYPE_NAME = " + range.quotedMultirange() : "") + ")"
+                + (generated ? PostgresSchemaDumper.comment("TYPE", range.quoted(), range.comment()) : "");
+            result.add(new SnapshotObject(range.schema(), range.name(), SnapshotObject.Kind.TYPE, headers, statement));
+        }
+        return result;
     }
 
     /** @param columns the columns of the composite types, by the OIDs of their relations */
@@ -99,10 +205,14 @@ final class PostgresTypeDumper
                 : "ENUM (" + String.join(", ", labels.getOrDefault(type.oid(), List.of())) + ")";
             StringBuilder statement = new StringBuilder("CREATE TYPE ").append(type.quoted()).append(" AS ").append(definition)
                 .append(PostgresSchemaDumper.comment("TYPE", type.quoted(), type.comment()));
-            if (type.composite()) {
+            if (type.composite() && type.generated()) {
                 statement.append(PostgresSchemaDumper.columnComments(type.quoted(), attributes));
             }
-            result.add(new SnapshotObject(type.schema(), type.name(), SnapshotObject.Kind.TYPE, PostgresSchemaDumper.arrayTypeHeaders(attributes), statement.toString()));
+            List<String> headers = new ArrayList<>(PostgresSchemaDumper.arrayTypeHeaders(attributes));
+            if (!type.generated()) {
+                headers.add("-- " + NOT_GENERATED_HEADER);
+            }
+            result.add(new SnapshotObject(type.schema(), type.name(), SnapshotObject.Kind.TYPE, headers, statement.toString()));
         }
         return result;
     }

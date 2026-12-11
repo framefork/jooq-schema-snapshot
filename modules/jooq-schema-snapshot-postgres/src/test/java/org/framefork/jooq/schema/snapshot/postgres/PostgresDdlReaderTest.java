@@ -10,6 +10,7 @@ import java.nio.file.Path;
 import java.util.List;
 import org.framefork.jooq.schema.snapshot.SnapshotReadResult;
 import org.framefork.jooq.schema.snapshot.SnapshotStatement;
+import org.jooq.meta.InOutDefinition;
 import org.jooq.util.xml.jaxb.CheckConstraint;
 import org.jooq.util.xml.jaxb.Column;
 import org.jooq.util.xml.jaxb.ForeignKeyRule;
@@ -577,6 +578,14 @@ class PostgresDdlReaderTest
     }
 
     @Test
+    void theOutputOfPgDumpFails()
+    {
+        assertError("--\n-- PostgreSQL database dump\n--\n\n\\restrict abc\n\nSET statement_timeout = 0;\n", "schema.sql:1: this is the output of pg_dump, which the reader does not read. Write the snapshot with");
+        assertError("--\r\n-- PostgreSQL database cluster dump\r\n--\r\n", "schema.sql:1: this is the output of pg_dump");
+        assertError("SET statement_timeout = 0;\n", "schema.sql:1: expected a statement of a snapshot, which starts with CREATE");
+    }
+
+    @Test
     void aStatementWithoutItsEndFails()
     {
         assertError("CREATE TABLE app.t (\n  a integer\n) PARTITION BY LIST (a)\n\nCREATE TABLE app.u ();\n", "schema.sql:5: this line starts inside the statement of line 1");
@@ -611,7 +620,10 @@ class PostgresDdlReaderTest
         assertError("CREATE TYPE app.t AS ENUM ('a' 'b');\n", "schema.sql:1: expected nothing more, got 'b'");
         assertError("CREATE TYPE app.t AS ENUM (a);\n", "schema.sql:1: expected a string, got a");
         assertError("CREATE TYPE app.t AS ENUM ('a') x;\n", "schema.sql:1: expected nothing more, got x");
-        assertError("CREATE TYPE app.t AS RANGE (SUBTYPE = integer);\n", "schema.sql:1: expected ENUM or the attributes in parentheses, got RANGE");
+        assertError("CREATE TYPE app.t AS TABLE (a integer);\n", "schema.sql:1: expected ENUM, RANGE or the attributes in parentheses, got TABLE");
+        assertError("CREATE TYPE app.t AS RANGE (COLLATION = x);\n", "schema.sql:1: expected SUBTYPE =, got COLLATION");
+        assertError("CREATE TYPE app.t AS RANGE (SUBTYPE = integer, MULTIRANGE_TYPE_NAME = app.t);\n", "app.t is defined twice: schema.sql:1 and schema.sql:1");
+        assertError("CREATE TYPE app.t AS RANGE (SUBTYPE = integer, CANONICAL = x);\n", "schema.sql:1: expected MULTIRANGE_TYPE_NAME =, got CANONICAL");
         assertError("CREATE TYPE app.t AS (\n  a integer,\n  a text\n);\n", "schema.sql:3: the type has the attribute a twice");
         assertError("CREATE TYPE app.t AS (\n  a integer NOT NULL\n);\n", "schema.sql:2: expected nothing more, got NOT");
         assertError("CREATE TYPE app.t AS ();\n\nCREATE TABLE app.t ();\n", "app.t is defined twice: schema.sql:1 and schema.sql:3");
@@ -627,7 +639,179 @@ class PostgresDdlReaderTest
         assertError("-- @not-generated\n-- @not-generated\nCREATE DOMAIN app.t AS integer;\n", "schema.sql:2: the header is there twice");
         assertError("-- @array-type app.x a\n-- @array-type app.x b\nCREATE TYPE app.t AS ();\n", "schema.sql:2: the arrays of app.x have another type in a header above this one");
         assertError("-- @array-type x\nCREATE TYPE app.t AS ();\n", "schema.sql:1: expected the name with its schema, x and a dot, got the end");
-        assertError("-- @not-generated\nCREATE TYPE app.t AS ();\n", "schema.sql:1: the header @not-generated does not belong above this statement");
+        assertError("-- @not-generated\nCREATE TYPE app.t AS ENUM ();\n", "schema.sql:1: the header @not-generated does not belong above this statement");
+    }
+
+    @Test
+    void routinesAreNamedByTheTypesOfTheirArguments()
+    {
+        String sql = """
+            -- @overload 1
+            CREATE FUNCTION app."F (x"(a integer DEFAULT (1 + 2), INOUT "b,c" text, VARIADIC timestamp with time zone[], OUT x app.state) RETURNS record LANGUAGE sql AS $$x$$;
+            COMMENT ON FUNCTION app."F (x"(integer, text, timestamp with time zone[]) IS 'x';
+
+            CREATE FUNCTION app.double(double precision, double double precision, app.language) RETURNS TABLE(x integer)
+             LANGUAGE sql
+            AS $function$x$function$;
+
+            -- @returns integer
+            CREATE AGGREGATE app.row_count(*) (SFUNC = pg_catalog.int8inc, STYPE = bigint);
+            """;
+
+        assertThat(PostgresDdlReader.statements("schema.sql", sql)).extracting(SnapshotStatement::qualifiedName).containsExactly(
+            "app.F (x(integer, text, timestamp with time zone[])", "app.F (x(integer, text, timestamp with time zone[])", "app.double(double precision, double precision, app.language)", "app.row_count(*)");
+    }
+
+    @Test
+    void routinesAreRead() throws IOException
+    {
+        PostgresSnapshotModel model = (PostgresSnapshotModel) read("""
+            -- @overload 2
+            CREATE FUNCTION app.f(double double precision, timestamp with time zone, b app.state[] DEFAULT 'x, y'::app.state[]) RETURNS app.language LANGUAGE plpgsql AS $$x$$;
+
+            -- @overload 1
+            CREATE PROCEDURE app.f(a integer, OUT a integer)
+             LANGUAGE sql
+            AS $procedure$x$procedure$;
+            """);
+
+        assertThat(model.databaseRoutines()).extracting(PostgresSnapshotModel.Routine::overload, PostgresSnapshotModel.Routine::procedure).containsExactly(tuple(1, true), tuple(2, false));
+        assertThat(model.databaseRoutines().getFirst().parameters()).extracting(PostgresSnapshotModel.Parameter::name, PostgresSnapshotModel.Parameter::mode, PostgresSnapshotModel.Parameter::overload)
+            .containsExactly(tuple("a", InOutDefinition.IN, "1"), tuple("a", InOutDefinition.OUT, "2"));
+        assertThat(model.databaseRoutines().get(1).returnType()).isEqualTo(new PostgresSnapshotModel.RoutineType("USER-DEFINED", 0, "app", "language"));
+        assertThat(model.databaseRoutines().get(1).parameters()).extracting(PostgresSnapshotModel.Parameter::name, PostgresSnapshotModel.Parameter::type, PostgresSnapshotModel.Parameter::defaultValue)
+            .containsExactly(
+                tuple("double", new PostgresSnapshotModel.RoutineType("double precision", 0, "pg_catalog", "float8"), null),
+                tuple(null, new PostgresSnapshotModel.RoutineType("timestamp with time zone", 6, "pg_catalog", "timestamptz"), null),
+                tuple("b", new PostgresSnapshotModel.RoutineType("state ARRAY", 0, "app", "state"), "'x, y'::app.state[]"));
+    }
+
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '`', value = {
+        // parameter | mode | name | type | default
+        "text | IN | | text |",
+        "text DEFAULT 'x' | IN | | text | 'x'",
+        "a text DEFAULT 'x' | IN | a | text | 'x'",
+        "\"char\" DEFAULT 'x' | IN | | \"char\" | 'x'",
+        "\"any\" | IN | | \"any\" |",
+        "double precision DEFAULT 1 | IN | | double precision | 1",
+        "double double precision DEFAULT 1 | IN | double | double precision | 1",
+        "timestamp with time zone DEFAULT now() | IN | | timestamp with time zone | now()",
+        "app.state DEFAULT 'x'::app.state | IN | | app.state | 'x'::app.state",
+        "a app.\"default\" DEFAULT 'x' | IN | a | app.\"default\" | 'x'",
+        "app.language[] DEFAULT ARRAY['DEFAULT'] | IN | | app.language[] | ARRAY['DEFAULT']",
+        "\"default\" text DEFAULT 'x' | IN | default | text | 'x'",
+        "\"default\" app.x | IN | default | app.x |",
+        "OUT text | OUT | | text |",
+        "OUT \"out\" text | OUT | out | text |",
+        "\"out\" text DEFAULT 'x' | IN | out | text | 'x'",
+        "INOUT integer DEFAULT 3 | INOUT | | integer | 3",
+        "INOUT a integer DEFAULT 3 | INOUT | a | integer | 3",
+        "VARIADIC integer[] DEFAULT '{}'::integer[] | IN | | integer[] | '{}'::integer[]",
+        "VARIADIC a integer[] DEFAULT '{}'::integer[] | IN | a | integer[] | '{}'::integer[]",
+        "VARIADIC \"any\" | IN | | \"any\" |",
+        "\"variadic\" integer[] | IN | variadic | integer[] |",
+    })
+    void aParameterHasAModeANameATypeAndADefault(String parameter, PostgresParameter.Mode mode, String name, String type, String defaultValue)
+    {
+        assertThat(PostgresParameter.parseAll(new PostgresTokens(parameter))).singleElement()
+            .extracting(PostgresParameter::mode, PostgresParameter::name, PostgresParameter::typeText, PostgresParameter::defaultValue).containsExactly(mode, name, type, defaultValue);
+    }
+
+    @Test
+    void theBodyOfARoutineIsNotRead() throws IOException
+    {
+        PostgresSnapshotModel model = (PostgresSnapshotModel) read("""
+            CREATE FUNCTION app.a() RETURNS integer
+             LANGUAGE plpgsql
+             SET search_path TO 'public', 'pg_temp'
+            AS $functionx$
+            CREATE TABLE x; it's "open $function$ $$ /*$body$*/
+            <<<<<<< HEAD
+            -- @overload 7
+            $functionx$;
+
+            CREATE FUNCTION app.b() RETURNS integer
+             LANGUAGE sql
+            /*$body1$*/
+            BEGIN ATOMIC
+             SELECT 'a;
+            CREATE TABLE x;
+            >>>>>>> /*$body$*/';
+            END
+            /*$body1$*/;
+
+            CREATE FUNCTION app.c() RETURNS integer
+             LANGUAGE c
+            AS '$libdir/x', $function$y$function$;
+            """);
+
+        assertThat(model.databaseRoutines()).extracting(routine -> routine.name().name()).containsExactly("a", "b", "c");
+    }
+
+    @Test
+    void aRoutineTheReaderCannotReadFails()
+    {
+        String end = " LANGUAGE sql AS $$x$$;\n";
+        assertError("CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $f$x;\n", "schema.sql:1: the $f$ here is not closed");
+        assertError("CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql\n/*$body$*/ RETURN 1;\n", "schema.sql:2: the /*$body$*/ here is not closed");
+        // The body's end is missing, so the next function's start ends it.
+        assertError("CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $$x;\n\nCREATE FUNCTION app.g() RETURNS integer LANGUAGE sql AS $$y$$;\n", "schema.sql:3: expected nothing more, got y$$");
+        assertError("CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $$x$$\n\nCREATE FUNCTION app.g() RETURNS integer" + end, "schema.sql:3: this line starts inside the statement of line 1");
+        assertError("CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql;\n", "schema.sql:1: expected the body of the routine in dollar quotes, got the end");
+        assertError("CREATE FUNCTION app.f() RETURNS integer LANGUAGE sql AS $$x$$ STABLE;\n", "schema.sql:1: expected nothing more, got STABLE");
+        assertError("CREATE FUNCTION app.f()" + end, "schema.sql:1: expected RETURNS, got LANGUAGE");
+        assertError("CREATE FUNCTION app.f() RETURNS integer AS $$x$$;\n", "schema.sql:1: expected a name, got $$x$$");
+        assertError("CREATE FUNCTION app.f() RETURNS SETOF" + end, "schema.sql:1: expected a type");
+        assertError("CREATE FUNCTION app.f() RETURNS TABLE(integer)" + end, "schema.sql:1: expected the name and the type of a column");
+        assertError("CREATE FUNCTION app.f(\n  a integer,\n  a text) RETURNS integer" + end, "schema.sql:3: the parameter a is there twice");
+        assertError("CREATE FUNCTION app.f(INOUT a integer, a text) RETURNS integer" + end, "schema.sql:1: the parameter a is there twice");
+        assertError("CREATE FUNCTION app.f(OUT a integer) RETURNS TABLE(a text)" + end, "schema.sql:1: the parameter a is there twice");
+        assertError("CREATE FUNCTION app.f(a b c) RETURNS integer" + end, "schema.sql:1: the reader does not know the type b c");
+        assertError("CREATE FUNCTION app.f(a integer NOT NULL) RETURNS integer" + end, "schema.sql:1: the reader does not know the type integer not");
+        assertError("CREATE FUNCTION app.f(a integer) RETURNS integer" + end + "CREATE FUNCTION app.f(b integer) RETURNS text" + end, "app.f(integer) is defined twice: schema.sql:1 and schema.sql:2");
+        assertError("CREATE FUNCTION app.f(a integer) RETURNS integer" + end + "CREATE FUNCTION app.f() RETURNS text" + end, "schema.sql:2: there are other routines with the name app.f, so it needs a -- @overload header");
+        assertError("-- @overload 1\nCREATE FUNCTION app.f(a integer) RETURNS integer" + end + "-- @overload 1\nCREATE FUNCTION app.f() RETURNS text" + end,
+            "schema.sql:2: another routine with the name app.f has the header -- @overload 1 too");
+        assertError("-- @overload 1\nCREATE FUNCTION app.f(a integer) RETURNS SETOF integer" + end + "-- @overload 2\nCREATE FUNCTION app.f() RETURNS SETOF text" + end,
+            "schema.sql:4: of the functions with the name app.f that return rows, exactly one needs a -- @table header, not 0");
+        assertError("-- @overload 1\n-- @table\nCREATE FUNCTION app.f(a integer) RETURNS SETOF integer" + end + "-- @overload 2\n-- @table\nCREATE FUNCTION app.f() RETURNS SETOF text" + end,
+            "schema.sql:3: of the functions with the name app.f that return rows, exactly one needs a -- @table header, not 2");
+        assertError("-- @table 1\nCREATE FUNCTION app.f() RETURNS SETOF integer" + end, "schema.sql:1: expected nothing more, got 1");
+        assertError("CREATE TYPE app.f AS RANGE (SUBTYPE = integer);\nCREATE FUNCTION app.f(a date) RETURNS integer" + end, "schema.sql:2: there are other routines with the name app.f");
+        assertError("-- @overload x\nCREATE FUNCTION app.f() RETURNS integer" + end, "schema.sql:1: expected a number, got x");
+        assertError("-- @overload 1\n-- @overload 2\nCREATE FUNCTION app.f() RETURNS integer" + end, "schema.sql:2: the header is there twice");
+        assertError("-- @table\nCREATE FUNCTION app.f() RETURNS integer" + end, "schema.sql:1: the header @table does not belong above a function that does not return rows");
+        assertError("-- @returns integer\nCREATE FUNCTION app.f() RETURNS integer" + end, "schema.sql:1: the header @returns does not belong above this statement");
+        assertError("-- @overload 1\nCREATE TABLE app.f ();\n", "schema.sql:1: the header @overload does not belong above this statement");
+        assertError("CREATE AGGREGATE app.f(integer) (SFUNC = x, STYPE = y);\n", "schema.sql:1: what the aggregate app.f returns is unknown");
+        assertError("CREATE AGGREGATE app.f(integer);\n", "schema.sql:1: expected (, got the end");
+        assertError("COMMENT ON FUNCTION app.f(integer) IS 'x';\n", "schema.sql:1: no statement above this one creates the function app.f(integer)");
+        assertError("CREATE PROCEDURE app.f()" + end + "COMMENT ON FUNCTION app.f() IS 'x';\n", "schema.sql:2: no statement above this one creates the function app.f()");
+    }
+
+    @Test
+    void aFunctionReturnsTheColumnsOfATypeThatIsNotGenerated() throws IOException
+    {
+        PostgresSnapshotModel model = (PostgresSnapshotModel) read("""
+            -- @not-generated
+            CREATE TABLE other.place (
+              id integer NOT NULL DEFAULT nextval('other.place_id_seq'::regclass),
+              name character varying(5)
+            );
+
+            CREATE TABLE app.t (
+              a integer,
+              CONSTRAINT f FOREIGN KEY (a) REFERENCES other.place(id)
+            );
+
+            CREATE FUNCTION app.places() RETURNS SETOF other.place LANGUAGE sql AS $$x$$;
+            """);
+
+        assertThat(model.getTables()).extracting(Table::getTableName).containsExactly("t");
+        assertThat(model.getSchemata()).extracting(Schema::getSchemaName).containsExactly("app");
+        assertThat(model.tableFunctions()).singleElement().satisfies(function -> assertThat(function.columns())
+            .extracting(Column::getColumnName, Column::isIsNullable, Column::isIsIdentity, Column::getCharacterMaximumLength).containsExactly(tuple("id", false, true, 0), tuple("name", true, null, 5)));
     }
 
     @Test

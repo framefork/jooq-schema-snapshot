@@ -19,6 +19,9 @@ final class PostgresStatementSplitter
     /** The start of a line that starts a statement or a comment, or that a merge leaves in a file. */
     private static final Pattern STATEMENT_LINE = Pattern.compile("CREATE |ALTER |COMMENT ON |--|<<<<<<<|=======|>>>>>>>|\\|\\|\\|\\|\\|\\|\\|");
 
+    /** How the output of pg_dump and pg_dumpall starts. */
+    private static final String PG_DUMP = "--\n-- PostgreSQL database";
+
     private PostgresStatementSplitter()
     {
     }
@@ -27,9 +30,9 @@ final class PostgresStatementSplitter
     enum Kind
     {
         CREATE_SCHEMA, CREATE_TYPE, CREATE_DOMAIN, CREATE_SEQUENCE, CREATE_TABLE, CREATE_VIEW, CREATE_MATERIALIZED_VIEW, CREATE_INDEX, CREATE_UNIQUE_INDEX,
-        ATTACH_PARTITION, SET_VIEW_DEFAULT,
+        CREATE_FUNCTION, CREATE_PROCEDURE, CREATE_AGGREGATE, ATTACH_PARTITION, SET_VIEW_DEFAULT,
         COMMENT_ON_SCHEMA, COMMENT_ON_TYPE, COMMENT_ON_DOMAIN, COMMENT_ON_SEQUENCE, COMMENT_ON_TABLE, COMMENT_ON_VIEW,
-        COMMENT_ON_MATERIALIZED_VIEW, COMMENT_ON_COLUMN,
+        COMMENT_ON_MATERIALIZED_VIEW, COMMENT_ON_COLUMN, COMMENT_ON_FUNCTION, COMMENT_ON_PROCEDURE, COMMENT_ON_AGGREGATE,
     }
 
     /**
@@ -50,7 +53,8 @@ final class PostgresStatementSplitter
      *
      * @param schema the object's schema, or null when the object is a schema
      * @param object the object's name
-     * @param part the name of the index or column of the object that the statement is about, or null when it is about the object itself
+     * @param part the name of the index or column of the object that the statement is about, or null when it is about the object itself; for a routine, the
+     *     types of its arguments, see {@link PostgresParameter#signature}
      * @param rest the statement after this
      */
     record Head(Kind kind, @Nullable String schema, String object, @Nullable String part, PostgresTokens rest)
@@ -59,6 +63,21 @@ final class PostgresStatementSplitter
         private static Head of(Kind kind, PostgresName object, PostgresTokens rest)
         {
             return new Head(kind, object.schema(), object.name(), null, rest);
+        }
+
+        /** The name by which {@link SnapshotStatement} knows the object, with the argument types of a routine. */
+        String statementName()
+        {
+            return switch (kind) {
+                case CREATE_FUNCTION, CREATE_PROCEDURE, CREATE_AGGREGATE, COMMENT_ON_FUNCTION, COMMENT_ON_PROCEDURE, COMMENT_ON_AGGREGATE -> object + part;
+                default -> object;
+            };
+        }
+
+        /** The routine's name, with its schema and the argument types. */
+        PostgresName routine()
+        {
+            return new PostgresName(name().schema(), statementName());
         }
 
         /** The object's name with its schema. Not for a schema. */
@@ -84,6 +103,10 @@ final class PostgresStatementSplitter
     {
         // A checkout with core.autocrlf can turn the file's line ends into CRLF.
         String text = content.replace("\r\n", "\n");
+        if (text.startsWith(PG_DUMP)) {
+            throw new PostgresDdlException(fileName + ":1: this is the output of pg_dump, which the reader does not read. Write the snapshot with the Gradle task exportJooqSnapshot,"
+                + " or with PostgresSchemaDumper");
+        }
         List<Statement> result = new ArrayList<>();
         List<Header> headers = new ArrayList<>();
         LineCounter lines = new LineCounter(text);
@@ -113,7 +136,7 @@ final class PostgresStatementSplitter
             } catch (PostgresTokens.SyntaxException e) {
                 throw error(fileName, line, sql, e);
             }
-            SnapshotStatement statement = new SnapshotStatement(head.schema(), head.object(), text.substring(textStart, end + 1), textLine);
+            SnapshotStatement statement = new SnapshotStatement(head.schema(), head.statementName(), text.substring(textStart, end + 1), textLine);
             result.add(new Statement(statement, head, List.copyOf(headers), sql, line));
             headers.clear();
             textStart = -1;
@@ -169,7 +192,7 @@ final class PostgresStatementSplitter
     }
 
     /**
-     * The {@code ;} that ends the statement, the first one outside quotes.
+     * The {@code ;} that ends the statement, the first one outside quotes and outside the body of a routine.
      *
      * <p>It fails on a line inside the statement that starts as the dumper starts another one. PostgreSQL prints no such line outside quotes, so the
      * statement's {@code ;} is missing, or a merge left its markers.
@@ -185,14 +208,11 @@ final class PostgresStatementSplitter
             if (ch == '\n' && STATEMENT_LINE.matcher(text).region(at + 1, text.length()).lookingAt()) {
                 throw new PostgresDdlException(fileName + ":" + (lineOf(text, at) + 1) + ": this line starts inside the statement of line " + lineOf(text, start) + ", which has no ; at its end");
             }
-            if (ch == '\'' || ch == '"') {
-                try {
-                    at = PostgresTokens.endOfQuoted(text, at);
-                } catch (PostgresTokens.SyntaxException e) {
-                    throw error(fileName, 1, text, e);
-                }
-            } else {
-                at++;
+            try {
+                int endOfBody = PostgresTokens.endOfBody(text, at);
+                at = endOfBody >= 0 ? endOfBody : ch == '\'' || ch == '"' ? PostgresTokens.endOfQuoted(text, at) : at + 1;
+            } catch (PostgresTokens.SyntaxException e) {
+                throw error(fileName, 1, text, e);
             }
         }
         throw new PostgresDdlException(fileName + ":" + lineOf(text, start) + ": the statement that starts here has no ; at its end");
@@ -267,7 +287,23 @@ final class PostgresStatementSplitter
             PostgresName table = tokens.qualifiedName();
             return new Head(kind, table.schema(), table.name(), index, tokens);
         }
+        if (tokens.accept("FUNCTION")) {
+            return routine(Kind.CREATE_FUNCTION, tokens);
+        }
+        if (tokens.accept("PROCEDURE")) {
+            return routine(Kind.CREATE_PROCEDURE, tokens);
+        }
+        if (tokens.accept("AGGREGATE")) {
+            return routine(Kind.CREATE_AGGREGATE, tokens);
+        }
         throw tokens.fail("expected what a snapshot creates, such as a TABLE");
+    }
+
+    /** The rest starts with the parameters. */
+    private static Head routine(Kind kind, PostgresTokens tokens)
+    {
+        PostgresName name = tokens.qualifiedName();
+        return new Head(kind, name.schema(), name.name(), PostgresParameter.signature(tokens.lookAhead().parenthesized()), tokens);
     }
 
     private static Head comment(PostgresTokens tokens)
@@ -297,6 +333,15 @@ final class PostgresStatementSplitter
             PostgresName table = tokens.qualifiedName();
             tokens.expect(".");
             return new Head(Kind.COMMENT_ON_COLUMN, table.schema(), table.name(), tokens.identifier(), tokens);
+        }
+        if (tokens.accept("FUNCTION")) {
+            return routine(Kind.COMMENT_ON_FUNCTION, tokens);
+        }
+        if (tokens.accept("PROCEDURE")) {
+            return routine(Kind.COMMENT_ON_PROCEDURE, tokens);
+        }
+        if (tokens.accept("AGGREGATE")) {
+            return routine(Kind.COMMENT_ON_AGGREGATE, tokens);
         }
         throw tokens.fail("expected what a snapshot comments, such as a TABLE");
     }

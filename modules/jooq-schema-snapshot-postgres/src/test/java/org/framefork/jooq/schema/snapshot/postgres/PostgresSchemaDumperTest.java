@@ -49,6 +49,16 @@ class PostgresSchemaDumperTest
     }
 
     @Test
+    void theCodeOfARoutineIsWhatFollowsItsSignature()
+    {
+        assertThat(PostgresRoutineDumper.code("CREATE OR REPLACE FUNCTION f(a text DEFAULT 'x)\n RETURNS int\n LANGUAGE y')\n RETURNS text\n LANGUAGE sql\nAS $function$x$function$\n",
+            "a text DEFAULT 'x)\n RETURNS int\n LANGUAGE y'", "text", null)).isEqualTo(" LANGUAGE sql\nAS $function$x$function$");
+        assertThat(PostgresRoutineDumper.code("CREATE OR REPLACE PROCEDURE f()\n LANGUAGE sql\nBEGIN ATOMIC\n SELECT '/*$body$*/';\nEND\n", "", null, "BEGIN ATOMIC\n SELECT '/*$body$*/';\nEND"))
+            .isEqualTo(" LANGUAGE sql\n/*$body1$*/\nBEGIN ATOMIC\n SELECT '/*$body$*/';\nEND\n/*$body1$*/");
+        assertThatThrownBy(() -> PostgresRoutineDumper.code("CREATE OR REPLACE PROCEDURE f()\n LANGUAGE sql\n", "a int", null, null)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void aLiteralReadsBackAsItsValue()
     {
         for (String value : new String[] {"", "it's", "C:\\path", "two\nlines", "two\r\nlines, C:\\r and it's"}) {

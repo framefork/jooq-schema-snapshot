@@ -90,7 +90,7 @@ public final class PostgresSnapshotDialect implements SnapshotDialect
     /**
      * Numbers the columns of each table, and the attributes of each composite type, from 1. jOOQ takes a column's position from {@code pg_attribute},
      * where a dropped column keeps its number, and the snapshot does not say which columns were dropped. The position does not get into the generated
-     * Java.
+     * Java. Functions that return rows can share a name with each other and with a table, so a position that is not higher starts another one's columns.
      */
     @Override
     public void completeLiveModel(InformationSchema liveModel, Connection connection)
@@ -100,8 +100,15 @@ public final class PostgresSnapshotDialect implements SnapshotDialect
             attribute.setOrdinalPosition(positions.merge(new PostgresName(attribute.getUdtSchema(), attribute.getUdtName()), 1, Integer::sum));
         }
         positions.clear();
+        Map<PostgresName, Integer> livePositions = new HashMap<>();
         for (Column column : liveModel.getColumns()) {
-            column.setOrdinalPosition(positions.merge(new PostgresName(column.getTableSchema(), column.getTableName()), 1, Integer::sum));
+            PostgresName table = new PostgresName(column.getTableSchema(), column.getTableName());
+            int livePosition = column.getOrdinalPosition();
+            if (livePosition <= livePositions.getOrDefault(table, 0)) {
+                positions.remove(table);
+            }
+            livePositions.put(table, livePosition);
+            column.setOrdinalPosition(positions.merge(table, 1, Integer::sum));
         }
     }
 

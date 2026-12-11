@@ -23,14 +23,30 @@ final class ParsedSchema
     final SortedMap<PostgresName, EnumType> enums = new TreeMap<>();
     final SortedMap<PostgresName, CompositeType> composites = new TreeMap<>();
     final SortedMap<PostgresName, Domain> domains = new TreeMap<>();
-    /** The domains that jOOQ generates nothing for. */
+    final SortedMap<PostgresName, RangeType> ranges = new TreeMap<>();
+    /** By their names with the types of their arguments. */
+    final SortedMap<PostgresName, Routine> routines = new TreeMap<>();
+    /** The types, domains, tables and views that jOOQ generates nothing for. */
     final Set<PostgresName> notGenerated = new HashSet<>();
     /** The names of array types, by the types of their elements, where it is not {@code _<type>}. */
     final Map<PostgresName, String> arrayTypes = new HashMap<>();
-    /** Where the types, domains and tables are defined, which share their names: a table is a type too. */
+    /** Where the types, range types included, domains and tables are defined, which share their names: a table is a type too. */
     final Map<PostgresName, String> typeLocations = new HashMap<>();
     /** Where the indexes are defined, by their names. */
     final Map<PostgresName, String> indexLocations = new HashMap<>();
+
+    /** The domain that a type is, or null. */
+    @Nullable Domain domain(PostgresType type)
+    {
+        return type.isArray() || type.isBuiltIn() ? null : domains.get(new PostgresName(type.schema(), type.name()));
+    }
+
+    /** The type with the name jOOQ has for the elements of an array: the name of the array's type without its first character. */
+    PostgresType withNameOfArray(PostgresType type)
+    {
+        String arrayType = type.isArray() && !type.isBuiltIn() ? arrayTypes.get(new PostgresName(type.schema(), type.name())) : null;
+        return arrayType == null ? type : type.withName(arrayType.substring(1));
+    }
 
     static final class Sequence
     {
@@ -80,6 +96,53 @@ final class ParsedSchema
         boolean hasAttribute(String attribute)
         {
             return attributes.stream().anyMatch(a -> a.name().equals(attribute));
+        }
+    }
+
+    /** A range type, of which jOOQ reads only the functions PostgreSQL creates with it. */
+    static final class RangeType
+    {
+        final PostgresType subtype;
+        /** The name of the multirange type, or null when jOOQ generates none of its functions. */
+        @Nullable final PostgresName multirange;
+        @Nullable String comment;
+
+        RangeType(PostgresType subtype, @Nullable PostgresName multirange)
+        {
+            this.subtype = subtype;
+            this.multirange = multirange;
+        }
+    }
+
+    enum RoutineKind
+    {
+        FUNCTION, PROCEDURE, AGGREGATE
+    }
+
+    /** A function, procedure or aggregate. */
+    static final class Routine
+    {
+        final String location;
+        final RoutineKind kind;
+        final PostgresName name;
+        final List<PostgresParameter> parameters;
+        /** The type it returns, or null for a procedure, and for an aggregate until its header line is read. */
+        @Nullable PostgresType returnType;
+        final boolean returnsSet;
+        /** Its number among the routines of its name, or null when it is the only one. */
+        @Nullable Integer overload;
+        /** Whether a header line says that jOOQ generates this one, of the functions of its name that return rows, as a table. */
+        boolean table;
+        @Nullable String comment;
+
+        Routine(String location, RoutineKind kind, PostgresName name, List<PostgresParameter> parameters, @Nullable PostgresType returnType, boolean returnsSet)
+        {
+            this.location = location;
+            this.kind = kind;
+            this.name = name;
+            this.parameters = parameters;
+            this.returnType = returnType;
+            this.returnsSet = returnsSet;
         }
     }
 

@@ -63,28 +63,31 @@ final class PostgresModelBuilder
         addComposites();
         addDomains();
         for (ParsedSchema.Table table : parsed.tables.values()) {
-            addTable(table);
+            if (isGenerated(table.name)) {
+                addTable(table);
+            }
         }
         addIndexes();
         addSequences();
+        new PostgresRoutineModelBuilder(parsed, model).addRoutines();
+        addRangeComments();
         return new SnapshotReadResult(model, warnings);
     }
 
     private void addSchemas()
     {
         SortedMap<String, String> comments = new TreeMap<>(parsed.schemas);
-        parsed.tables.keySet().forEach(table -> comments.putIfAbsent(table.schema(), ""));
+        // A schema of nothing but objects that are not generated is none of the generated ones.
+        List.of(parsed.tables.keySet(), parsed.enums.keySet(), parsed.composites.keySet(), parsed.domains.keySet(), parsed.ranges.keySet())
+            .forEach(names -> names.stream().filter(this::isGenerated).forEach(name -> comments.putIfAbsent(name.schema(), "")));
+        parsed.routines.keySet().forEach(routine -> comments.putIfAbsent(routine.schema(), ""));
         parsed.sequences.keySet().forEach(sequence -> comments.putIfAbsent(sequence.schema(), ""));
-        parsed.enums.keySet().forEach(type -> comments.putIfAbsent(type.schema(), ""));
-        parsed.composites.keySet().forEach(type -> comments.putIfAbsent(type.schema(), ""));
-        // A schema of nothing but domains that are not generated is none of the generated ones.
-        parsed.domains.keySet().stream().filter(this::isGenerated).forEach(domain -> comments.putIfAbsent(domain.schema(), ""));
         comments.forEach((name, comment) -> model.getSchemata().add(new Schema().withCatalogName("").withSchemaName(name).withComment(comment)));
     }
 
-    private boolean isGenerated(PostgresName domain)
+    private boolean isGenerated(PostgresName name)
     {
-        return !parsed.notGenerated.contains(domain);
+        return !parsed.notGenerated.contains(name);
     }
 
     private void addComment(PostgresName name, @Nullable String comment)
@@ -107,6 +110,9 @@ final class PostgresModelBuilder
     private void addComposites()
     {
         parsed.composites.forEach((name, type) -> {
+            if (!isGenerated(name)) {
+                return;
+            }
             addComment(name, type.comment);
             model.getUserDefinedTypes().add(new UserDefinedType().withUserDefinedTypeSchema(name.schema()).withUserDefinedTypeName(name.name()).withComment(type.comment));
             List<PostgresSnapshotModel.CompositeAttribute> attributes = new ArrayList<>();
@@ -121,8 +127,8 @@ final class PostgresModelBuilder
     /** As {@code PostgresUDTDefinition} reads an attribute, which is not how {@code PostgresTableDefinition} reads a column of the same type. */
     private PostgresSnapshotModel.CompositeAttribute attribute(PostgresName composite, ParsedSchema.Attribute attribute, int position, @Nullable String comment)
     {
-        PostgresType type = withNameOfArray(attribute.type());
-        ParsedSchema.Domain domain = domain(type);
+        PostgresType type = parsed.withNameOfArray(attribute.type());
+        ParsedSchema.Domain domain = parsed.domain(type);
         PostgresType base = domain == null ? type : domain.base;
         Attribute result = new Attribute().withUdtSchema(composite.schema()).withUdtName(composite.name()).withAttributeName(attribute.name()).withOrdinalPosition(position)
             .withAttributeUdtSchema(type.schema()).withAttributeUdtName(type.name()).withComment(comment)
@@ -134,6 +140,12 @@ final class PostgresModelBuilder
             result.withDataType(type.intervalFields() != null && !type.isArray() ? type.plainDataType() : type.dataType());
         }
         return new PostgresSnapshotModel.CompositeAttribute(result, domain == null || !domain.notNull);
+    }
+
+    /** PostgreSQL's functions of a range type have its name, so jOOQ generates its comment for them. */
+    private void addRangeComments()
+    {
+        parsed.ranges.forEach((name, range) -> addComment(name, range.comment));
     }
 
     private void addDomains()
@@ -157,7 +169,7 @@ final class PostgresModelBuilder
         chain.add(domain);
         int repeats = 1;
         PostgresType last = domain.base;
-        for (ParsedSchema.Domain next = domain(last); next != null; next = domain(last)) {
+        for (ParsedSchema.Domain next = parsed.domain(last); next != null; next = parsed.domain(last)) {
             if (!chain.add(next)) {
                 throw new PostgresDdlException(domain.location + ": the domain " + name + " is based on itself");
             }
@@ -170,21 +182,8 @@ final class PostgresModelBuilder
         }
         Collections.sort(checks);
         PostgresType base = domain.base;
-        return new PostgresSnapshotModel.DomainType(name, last.isArray() ? "_" + withNameOfArray(last).name() : last.name(),
+        return new PostgresSnapshotModel.DomainType(name, last.isArray() ? "_" + parsed.withNameOfArray(last).name() : last.name(),
             base.isArray() ? 0 : base.length(), base.isArray() ? 0 : base.precision(), base.isArray() ? 0 : base.scale(), !domain.notNull, domain.defaultValue, checks);
-    }
-
-    /** The domain that a type is, or null. */
-    private ParsedSchema.@Nullable Domain domain(PostgresType type)
-    {
-        return type.isArray() || type.isBuiltIn() ? null : parsed.domains.get(new PostgresName(type.schema(), type.name()));
-    }
-
-    /** The type with the name jOOQ has for the elements of an array: the name of the array's type without its first character. */
-    private PostgresType withNameOfArray(PostgresType type)
-    {
-        String arrayType = type.isArray() && !type.isBuiltIn() ? parsed.arrayTypes.get(new PostgresName(type.schema(), type.name())) : null;
-        return arrayType == null ? type : type.withName(arrayType.substring(1));
     }
 
     private void addTable(ParsedSchema.Table table)
@@ -221,14 +220,14 @@ final class PostgresModelBuilder
 
     private Column column(ParsedSchema.Table table, ParsedSchema.Column column, int position)
     {
-        PostgresType type = withNameOfArray(column.type());
-        ParsedSchema.Domain domain = domain(type);
+        PostgresType type = parsed.withNameOfArray(column.type());
+        ParsedSchema.Domain domain = parsed.domain(type);
         Column result = new Column().withTableSchema(table.name.schema()).withTableName(table.name.name()).withColumnName(column.name())
             .withDataType(type.dataType()).withCharacterMaximumLength(type.length()).withNumericPrecision(type.precision()).withNumericScale(type.scale())
             .withUdtSchema(type.schema()).withUdtName(type.name())
             .withOrdinalPosition(position).withIsNullable(!column.notNull() && (domain == null || !domain.notNull)).withComment(table.columnComments.get(column.name()));
         if (table.kind == ParsedSchema.RelationKind.MATERIALIZED_VIEW) {
-            asInMaterializedView(result, domain == null ? type : withNameOfArray(domain.base), domain != null);
+            asInMaterializedView(result, domain == null ? type : parsed.withNameOfArray(domain.base), domain != null);
         } else if (domain != null && domain.base.isArray()) {
             // jOOQ removes the first character of the domain's name, which it takes for an array type's.
             result.withDataType(type.name().substring(1) + " ARRAY");
@@ -283,7 +282,7 @@ final class PostgresModelBuilder
 
     private void addForeignKey(ParsedSchema.Table table, ParsedSchema.ForeignKey foreignKey)
     {
-        ParsedSchema.Table referenced = parsed.tables.get(foreignKey.referencedTable());
+        ParsedSchema.Table referenced = isGenerated(foreignKey.referencedTable()) ? parsed.tables.get(foreignKey.referencedTable()) : null;
         if (referenced != null) {
             failUnlessReferenceable(referenced, foreignKey, table.referencedIndexes.get(foreignKey.name()));
         }

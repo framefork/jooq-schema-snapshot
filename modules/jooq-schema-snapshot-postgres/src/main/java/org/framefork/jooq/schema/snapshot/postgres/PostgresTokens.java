@@ -5,20 +5,22 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * A cursor over the tokens of one statement of PostgreSQL DDL, or over a part of them, such as what stands between two parentheses. Every cursor of a
  * statement shares its source text, so a {@link SyntaxException} says where in the statement it happened.
  *
  * <p>It knows the tokens that PostgreSQL's own deparser prints: words, {@code "quoted identifiers"}, {@code 'strings'}, whose quotes are doubled
- * inside, and every other character on its own.
+ * inside, and every other character on its own. The body of a routine is one token, whatever is in it, see {@link #endOfBody}.
  */
 final class PostgresTokens
 {
 
     private enum Type
     {
-        WORD, QUOTED_IDENTIFIER, STRING, SYMBOL
+        WORD, QUOTED_IDENTIFIER, STRING, BODY, SYMBOL
     }
 
     /** A token, and where it stands in the statement. */
@@ -60,6 +62,8 @@ final class PostgresTokens
 
     /** The words an attribute of a column starts with. All but GENERATED are reserved, so PostgreSQL quotes a name that is one of them. */
     private static final String[] COLUMN_ATTRIBUTES = {"CHECK", "COLLATE", "CONSTRAINT", "DEFAULT", "GENERATED", "NOT", "PRIMARY", "REFERENCES", "UNIQUE"};
+
+    private static final Pattern BODY_QUOTE = Pattern.compile("\\$(?:[\\p{L}_][\\p{L}\\p{N}_]*)?\\$|/\\*\\$body\\d*\\$\\*/");
 
     private final String sql;
     private final List<Token> tokens;
@@ -130,6 +134,31 @@ final class PostgresTokens
         return !done() && tokens.get(next).type() == Type.QUOTED_IDENTIFIER;
     }
 
+    /** Whether the next two tokens are identifiers, quoted or not. */
+    boolean atTwoIdentifiers()
+    {
+        return atIdentifier() && next + 1 < tokens.size() && tokens.get(next + 1).isIdentifier();
+    }
+
+    /** A cursor over the rest of the tokens; this one stays where it is. */
+    PostgresTokens lookAhead()
+    {
+        return new PostgresTokens(sql, tokens.subList(next, tokens.size()));
+    }
+
+    /** Moves past the body of a routine that comes after whatever else is here. It fails unless there is one, at the end. */
+    void expectBodyAtEnd()
+    {
+        while (!done() && tokens.get(next).type() != Type.BODY) {
+            next++;
+        }
+        if (done()) {
+            throw fail("expected the body of the routine in dollar quotes");
+        }
+        next++;
+        expectEnd();
+    }
+
     /** The next token as an identifier, without its quotes. */
     String identifier()
     {
@@ -196,14 +225,17 @@ final class PostgresTokens
         throw fail("expected a closing parenthesis");
     }
 
-    /** A cursor over the tokens up to one of these words outside parentheses, or up to the end; this one stops before the word. */
+    /**
+     * A cursor over the tokens up to one of these words outside parentheses, or up to the end; this one stops before the word. A word next to a dot is a
+     * part of a name.
+     */
     PostgresTokens until(String... words)
     {
         int start = next;
         int depth = 0;
         for (; !done(); next++) {
             Token token = tokens.get(next);
-            if (depth == 0 && List.of(words).stream().anyMatch(token::is)) {
+            if (depth == 0 && List.of(words).stream().anyMatch(token::is) && !isNextToDot(next)) {
                 break;
             }
             if (token.is("(") || token.is("[")) {
@@ -213,6 +245,11 @@ final class PostgresTokens
             }
         }
         return new PostgresTokens(sql, tokens.subList(start, next));
+    }
+
+    private boolean isNextToDot(int index)
+    {
+        return (index > 0 && tokens.get(index - 1).is(".")) || (index + 1 < tokens.size() && tokens.get(index + 1).is("."));
     }
 
     /** Cursors over the parts between the commas outside parentheses and brackets; none when there is nothing left. This one moves to its end. */
@@ -319,7 +356,11 @@ final class PostgresTokens
             }
             Type type;
             int end;
-            if (ch == '\'' || ch == '"') {
+            int endOfBody = endOfBody(sql, start);
+            if (endOfBody >= 0) {
+                type = Type.BODY;
+                end = endOfBody;
+            } else if (ch == '\'' || ch == '"') {
                 type = ch == '"' ? Type.QUOTED_IDENTIFIER : Type.STRING;
                 end = endOfQuoted(sql, start);
             } else if (isWordCharacter(ch)) {
@@ -354,6 +395,32 @@ final class PostgresTokens
             throw new SyntaxException("the " + quote + " here is not closed", start);
         }
         return close + 1;
+    }
+
+    /**
+     * Where the body of a routine that starts at {@code start} ends, or -1 when none starts there. A body is what stands between two equal dollar quotes,
+     * such as {@code $function$}, or between two equal comments with one in it, such as <code>/*$body$*&#47;</code>, which the dumper puts around a body that
+     * PostgreSQL does not print as a string. It does not matter what is between them.
+     *
+     * <p>Nothing else in a snapshot has a dollar outside quotes: PostgreSQL quotes a name with one.
+     *
+     * @throws SyntaxException when it does not end
+     */
+    static int endOfBody(String sql, int start)
+    {
+        char ch = sql.charAt(start);
+        if ((ch != '$' && ch != '/') || (start > 0 && isWordCharacter(sql.charAt(start - 1)))) {
+            return -1;
+        }
+        Matcher quote = BODY_QUOTE.matcher(sql).region(start, sql.length());
+        if (!quote.lookingAt()) {
+            return -1;
+        }
+        int close = sql.indexOf(quote.group(), quote.end());
+        if (close < 0) {
+            throw new SyntaxException("the " + quote.group() + " here is not closed", start);
+        }
+        return close + quote.group().length();
     }
 
     /** Where the first comment outside quotes starts in text whose quotes are all closed, or -1. */

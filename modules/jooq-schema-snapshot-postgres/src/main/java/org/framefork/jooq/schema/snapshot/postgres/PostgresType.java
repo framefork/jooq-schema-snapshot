@@ -41,6 +41,8 @@ record PostgresType(String schema, String name, String sqlName, List<Integer> ar
         Map.entry("timestamp without time zone", "timestamp"),
         Map.entry("timestamp with time zone", "timestamptz"));
 
+    private static final List<String[]> NAMES_OF_SEVERAL_WORDS = NAMES_BY_SQL_NAME.keySet().stream().filter(name -> name.contains(" ")).map(name -> name.split(" ", -1)).toList();
+
     private static final Set<String> INTERVAL_FIELDS = Set.of("year", "month", "day", "hour", "minute", "second", "to");
     private static final Set<String> TIMES = Set.of("time", "timetz", "timestamp", "timestamptz");
     private static final Set<String> CHARACTERS = Set.of("bpchar", "varchar");
@@ -50,6 +52,12 @@ record PostgresType(String schema, String name, String sqlName, List<Integer> ar
     PostgresType
     {
         arguments = List.copyOf(arguments);
+    }
+
+    /** Whether the tokens start with the name of a built-in type that is several words. */
+    static boolean atSeveralWords(PostgresTokens tokens)
+    {
+        return NAMES_OF_SEVERAL_WORDS.stream().anyMatch(tokens::at);
     }
 
     /** The type that the tokens spell, all of them. */
@@ -132,6 +140,12 @@ record PostgresType(String schema, String name, String sqlName, List<Integer> ar
         return dimensions > 0;
     }
 
+    /** Whether it is one of the two built-in types that {@code information_schema} takes for arrays. */
+    boolean isVector()
+    {
+        return isBuiltIn() && VECTORS.contains(sqlName);
+    }
+
     /** The type's name as jOOQ reads it. */
     String dataType()
     {
@@ -157,6 +171,27 @@ record PostgresType(String schema, String name, String sqlName, List<Integer> ar
             return "USER-DEFINED";
         }
         return isArray() && !VECTORS.contains(sqlName) ? sqlName + "[]" : sqlName;
+    }
+
+    /**
+     * The type's name as jOOQ reads it of a parameter or the result of a routine, from {@code information_schema.parameters} and {@code routines}. These know
+     * no dimensions of an array.
+     */
+    String routineDataType()
+    {
+        return isArray() || !isGeometry() ? resultDataType(1) : name;
+    }
+
+    /** The type's name as jOOQ's {@code PostgresTableValuedFunction} reads it of a column of the rows a function returns. */
+    String resultDataType(int arrayDimensions)
+    {
+        return isArray() ? name + " ARRAY".repeat(arrayDimensions) : plainDataType();
+    }
+
+    /** The precision as jOOQ reads it of a parameter or the result of a routine: the default one of a time, 0 for any other type. */
+    int routinePrecision()
+    {
+        return isBuiltIn() && !isArray() && TIMES.contains(name) ? 6 : 0;
     }
 
     /** The same type with another name for its elements. */

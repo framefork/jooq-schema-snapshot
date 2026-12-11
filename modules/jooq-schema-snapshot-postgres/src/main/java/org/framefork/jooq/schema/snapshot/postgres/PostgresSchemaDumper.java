@@ -22,9 +22,9 @@ import org.framefork.jooq.schema.snapshot.ViewColumnHeader;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Dumps a live PostgreSQL schema into the snapshot {@link PostgresDdlReader} reads: the schemas' comments, the enums, composite types and domains,
- * the sequences, the tables with their constraints, indexes and comments, and the views and materialized views, as DDL laid out by
- * {@link SnapshotFile}. The output is deterministic: the same schema gives the same bytes.
+ * Dumps a live PostgreSQL schema into the snapshot {@link PostgresDdlReader} reads: the schemas' comments, the enums, composite types, range types and
+ * domains, the sequences, the tables with their constraints, indexes and comments, the functions, procedures and aggregates, and the views and
+ * materialized views, as DDL laid out by {@link SnapshotFile}. The output is deterministic: the same schema gives the same bytes.
  *
  * <p>Names of objects and of types outside {@code pg_catalog} come with their schema. Expressions, such as defaults and checks, are the text PostgreSQL
  * prints for them. That text names the objects of the connection's {@code search_path} without their schema, and so does the code jOOQ generates from
@@ -37,7 +37,12 @@ import org.jspecify.annotations.Nullable;
  * placeholder stands for its select, see {@link PostgresViewPlaceholder}; with {@link DumpMode#FULL}, the select is the one PostgreSQL prints. The header
  * mode {@link ViewColumnHeader.Mode#WHEN_NEEDED} is the same as {@link ViewColumnHeader.Mode#ALWAYS}, since the reader never knows the types without.
  *
- * <p>It dumps no functions, procedures or range types.
+ * <p>With the routine mode {@link DumpMode#SIGNATURES}, a placeholder stands for the body of a function or procedure, which fails when it is called. With
+ * {@link DumpMode#FULL}, the body is the one PostgreSQL prints. An aggregate is the same in both, with the names of the functions it is made of. With
+ * {@link DumpMode#NONE}, the range types are left out too, since jOOQ reads nothing but the functions that PostgreSQL creates with them.
+ *
+ * <p>The dump also has the domains, composite types, tables and views whose definition the reader needs to know what a column or a function returns,
+ * although they are left out or of another schema. A header line marks them.
  *
  * <p>It uses {@code java.sql} only; the caller brings the JDBC driver.
  */
@@ -75,16 +80,19 @@ public final class PostgresSchemaDumper implements SchemaDumper
             AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'i')
         """;
 
-    /** Ordinary, partitioned and foreign tables, views and materialized views. */
-    private static final String TABLES = """
+    private static final String SELECT_TABLES = """
         SELECT c.oid, n.nspname, c.relname, quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS quoted, obj_description(c.oid, 'pg_class') AS comment,
             c.relkind, c.relpersistence, c.relispartition, pg_get_expr(c.relpartbound, c.oid) AS partition_bound,
             CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) END AS partition_key,
             (SELECT quote_ident(fs.srvname) FROM pg_foreign_table ft JOIN pg_foreign_server fs ON fs.oid = ft.ftserver WHERE ft.ftrelid = c.oid) AS server
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = ANY (?) AND c.relkind IN ('r', 'p', 'f', 'v', 'm')
         """;
+
+    /** Ordinary, partitioned and foreign tables, views and materialized views. */
+    private static final String TABLES = SELECT_TABLES + "WHERE n.nspname = ANY (?) AND c.relkind IN ('r', 'p', 'f', 'v', 'm')";
+
+    private static final String TABLES_BY_OID = SELECT_TABLES + "WHERE c.oid = ANY (?) AND c.relkind IN ('r', 'p', 'f', 'v')";
 
     private static final String SELECTS = """
         SELECT oid, pg_get_viewdef(oid) AS definition
@@ -173,7 +181,14 @@ public final class PostgresSchemaDumper implements SchemaDumper
             SELECT t.typnamespace, t.typname
             FROM pg_type t
             LEFT JOIN pg_class c ON c.oid = t.typrelid
-            WHERE t.typtype IN ('e', 'd') OR (t.typtype = 'c' AND c.relkind = 'c')
+            WHERE t.typtype IN ('e', 'd', 'r') OR (t.typtype = 'c' AND c.relkind = 'c')
+            UNION
+            SELECT p.pronamespace, p.proname
+            FROM pg_proc p
+            WHERE NOT EXISTS (
+                SELECT FROM pg_depend d
+                WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.refclassid = 'pg_type'::regclass AND d.deptype = 'i'
+            )
         ) o
         JOIN pg_namespace n ON n.oid = o.namespace
         WHERE n.nspname = ANY (?)
@@ -192,18 +207,31 @@ public final class PostgresSchemaDumper implements SchemaDumper
         options.requireKnownDialectOptions(PostgresSnapshotDialect.ID, DIALECT_OPTIONS);
         List<String> schemas = options.schemas().isEmpty() ? defaultSchemas(connection) : options.schemas();
         PostgresCatalog catalog = new PostgresCatalog(connection);
-        List<Table> tables = tables(catalog, schemas, options);
-        List<PostgresTypeDumper.Type> types = PostgresTypeDumper.types(catalog, schemas, options);
+        List<Table> tables = new ArrayList<>(tables(catalog, schemas, options));
+        List<PostgresTypeDumper.Type> types = new ArrayList<>(PostgresTypeDumper.types(catalog, schemas, options));
+        List<PostgresRoutineDumper.Routine> routines = PostgresRoutineDumper.routines(catalog, schemas, options);
+        // The reader needs the columns of the rows that a function returns, also of what is not dumped otherwise.
+        Set<Long> rowRelations = routines.stream().map(PostgresRoutineDumper.Routine::rowRelation).collect(Collectors.toSet());
+        Stream.concat(tables.stream().map(Table::oid), types.stream().map(PostgresTypeDumper.Type::relation)).forEach(rowRelations::remove);
+        tables.addAll(catalog.byOid(TABLES_BY_OID, rowRelations, row -> table(row).withColumnsOnly()).values().stream().flatMap(List::stream).toList());
+        types.addAll(PostgresTypeDumper.typesNotGenerated(catalog, rowRelations));
         List<Long> relations = Stream.concat(tables.stream().map(Table::oid), types.stream().map(PostgresTypeDumper.Type::relation)).toList();
         Map<Long, List<Column>> columns = catalog.byOid(COLUMNS, relations, PostgresSchemaDumper::column);
+        for (Table table : tables) {
+            if (!table.generated()) {
+                columns.computeIfPresent(table.oid(), (oid, list) -> list.stream().map(Column::withoutComment).toList());
+            }
+        }
         Set<Long> columnTypes = columns.values().stream().flatMap(List::stream).map(Column::type).collect(Collectors.toSet());
 
         List<SnapshotObject> objects = new ArrayList<>();
         objects.addAll(schemas(catalog, schemas));
         objects.addAll(PostgresTypeDumper.objects(catalog, types, columns));
         objects.addAll(PostgresTypeDumper.domains(catalog, schemas, options, columnTypes));
+        objects.addAll(PostgresTypeDumper.ranges(catalog, schemas, options));
         objects.addAll(sequences(catalog, schemas, options));
         objects.addAll(tableObjects(catalog, tables.stream().filter(table -> !table.isView()).toList(), columns));
+        objects.addAll(PostgresRoutineDumper.objects(catalog, routines, options));
         objects.addAll(viewObjects(catalog, options, tables.stream().filter(Table::isView).toList(), columns));
         return SnapshotFile.join(objects);
     }
@@ -220,8 +248,9 @@ public final class PostgresSchemaDumper implements SchemaDumper
     }
 
     /**
-     * The qualified names ({@code schema.name}) of the tables, views, sequences, enums, composite types and domains of the schemas, the objects
-     * {@link #dump} dumps when no include or exclude pattern applies, without reading their definitions.
+     * The qualified names ({@code schema.name}) of the tables, views, sequences, enums, composite types, range types, domains and routines of the schemas, the
+     * objects {@link #dump} dumps when no include or exclude pattern and no dump mode leaves one out, without reading their definitions. Overloaded routines
+     * have one name.
      */
     public static SortedSet<String> objectNames(Connection connection, List<String> schemas) throws SQLException
     {
@@ -273,10 +302,20 @@ public final class PostgresSchemaDumper implements SchemaDumper
         return hidden;
     }
 
-    /** A table or view of {@link #TABLES}. */
+    /**
+     * A table or view.
+     *
+     * @param generated whether jOOQ generates it, or only reads its columns for a function that returns rows of it
+     */
     private record Table(long oid, String schema, String name, String quoted, @Nullable String comment, String kind, boolean unlogged, boolean partition,
-        @Nullable String partitionBound, @Nullable String partitionKey, @Nullable String server)
+        @Nullable String partitionBound, @Nullable String partitionKey, @Nullable String server, boolean generated)
     {
+
+        /** The same one, not generated, as an ordinary table or a view. */
+        Table withColumnsOnly()
+        {
+            return new Table(oid, schema, name, quoted, null, isView() ? kind : "r", false, false, null, null, null, false);
+        }
 
         boolean foreign()
         {
@@ -299,6 +338,11 @@ public final class PostgresSchemaDumper implements SchemaDumper
      */
     record Column(String quoted, long type, String typeName, @Nullable String arrayTypeHeader, @Nullable String expression, String item, @Nullable String comment)
     {
+
+        Column withoutComment()
+        {
+            return new Column(quoted, type, typeName, arrayTypeHeader, expression, item, null);
+        }
     }
 
     /**
@@ -313,10 +357,13 @@ public final class PostgresSchemaDumper implements SchemaDumper
 
     private static List<Table> tables(PostgresCatalog catalog, List<String> schemas, DumpOptions options) throws SQLException
     {
-        return catalog.inSchemas(TABLES, schemas, row -> new Table(row.getLong("oid"), row.getString("nspname"), row.getString("relname"), row.getString("quoted"),
-                row.getString("comment"), row.getString("relkind"), row.getString("relpersistence").equals("u"), row.getBoolean("relispartition"),
-                row.getString("partition_bound"), row.getString("partition_key"), row.getString("server")))
-            .stream().filter(table -> selects(options, table.schema(), table.name(), table.kind())).toList();
+        return catalog.inSchemas(TABLES, schemas, PostgresSchemaDumper::table).stream().filter(table -> selects(options, table.schema(), table.name(), table.kind())).toList();
+    }
+
+    private static Table table(ResultSet row) throws SQLException
+    {
+        return new Table(row.getLong("oid"), row.getString("nspname"), row.getString("relname"), row.getString("quoted"), row.getString("comment"), row.getString("relkind"),
+            row.getString("relpersistence").equals("u"), row.getBoolean("relispartition"), row.getString("partition_bound"), row.getString("partition_key"), row.getString("server"), true);
     }
 
     /** Whether the dump holds the table or view. */
@@ -332,7 +379,7 @@ public final class PostgresSchemaDumper implements SchemaDumper
 
     private static List<SnapshotObject> tableObjects(PostgresCatalog catalog, List<Table> tables, Map<Long, List<Column>> columns) throws SQLException
     {
-        List<Long> oids = tables.stream().map(Table::oid).toList();
+        List<Long> oids = tables.stream().filter(Table::generated).map(Table::oid).toList();
         Map<Long, List<Constraint>> constraints = catalog.byOid(CONSTRAINTS, oids, PostgresSchemaDumper::constraint);
         Map<Long, List<String>> indexes = catalog.byOid(INDEXES, oids, row -> row.getString("definition"));
         Map<Long, List<String>> parents = catalog.byOid(PARENTS, oids, row -> row.getString("quoted"));
@@ -342,6 +389,9 @@ public final class PostgresSchemaDumper implements SchemaDumper
             List<Constraint> ofTable = constraints.getOrDefault(table.oid(), List.of());
             List<String> headers = new ArrayList<>(arrayTypeHeaders(columns.getOrDefault(table.oid(), List.of())));
             ofTable.forEach(constraint -> headers.addAll(constraint.headers()));
+            if (!table.generated()) {
+                headers.add("-- " + PostgresTypeDumper.NOT_GENERATED_HEADER);
+            }
             String statement = tableStatement(table, columns.getOrDefault(table.oid(), List.of()), ofTable, indexes.getOrDefault(table.oid(), List.of()),
                 parents.getOrDefault(table.oid(), List.of()));
             result.add(new SnapshotObject(table.schema(), table.name(), SnapshotObject.Kind.TABLE, headers, statement));
@@ -351,7 +401,7 @@ public final class PostgresSchemaDumper implements SchemaDumper
 
     private static List<SnapshotObject> viewObjects(PostgresCatalog catalog, DumpOptions options, List<Table> views, Map<Long, List<Column>> columns) throws SQLException
     {
-        List<Long> oids = views.stream().map(Table::oid).toList();
+        List<Long> oids = views.stream().filter(Table::generated).map(Table::oid).toList();
         Map<Long, List<String>> indexes = catalog.byOid(INDEXES, oids, row -> row.getString("definition"));
         Map<Long, List<String>> selects = options.views() == DumpMode.FULL ? catalog.byOid(SELECTS, oids, row -> row.getString("definition")) : Map.of();
 
@@ -367,7 +417,10 @@ public final class PostgresSchemaDumper implements SchemaDumper
                     headers.add("-- " + NO_COLUMNS_HEADER);
                 }
             }
-            String select = options.views() == DumpMode.FULL
+            if (!view.generated()) {
+                headers.add("-- " + PostgresTypeDumper.NOT_GENERATED_HEADER);
+            }
+            String select = options.views() == DumpMode.FULL && view.generated()
                 ? Objects.requireNonNull(selects.get(view.oid()), "the select of a view").getFirst()
                 : PostgresViewPlaceholder.select(ofView.stream().map(column -> new PostgresViewPlaceholder.Column(column.quoted(), column.typeName())).toList());
             result.add(new SnapshotObject(view.schema(), view.name(), view.kind().equals("v") ? SnapshotObject.Kind.VIEW : SnapshotObject.Kind.MATERIALIZED_VIEW, headers,

@@ -1,17 +1,29 @@
 package org.framefork.jooq.schema.snapshot.postgres;
 
+import static org.jooq.meta.postgres.information_schema.Tables.ROUTINES;
+
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.SortedMap;
+import java.util.TreeMap;
+import java.util.stream.Collectors;
 import org.framefork.jooq.schema.snapshot.SnapshotReader;
 import org.framefork.jooq.schema.snapshot.SnapshotXMLDatabase;
+import org.jooq.Field;
+import org.jooq.Record;
 import org.jooq.SQLDialect;
 import org.jooq.TableOptions.TableType;
 import org.jooq.impl.DSL;
 import org.jooq.impl.QOM.GenerationMode;
 import org.jooq.impl.QOM.GenerationOption;
+import org.jooq.impl.SQLDataType;
 import org.jooq.meta.AbstractTableDefinition;
 import org.jooq.meta.AbstractUDTDefinition;
 import org.jooq.meta.AttributeDefinition;
@@ -22,14 +34,17 @@ import org.jooq.meta.DefaultColumnDefinition;
 import org.jooq.meta.DefaultDataTypeDefinition;
 import org.jooq.meta.DefaultDomainDefinition;
 import org.jooq.meta.DefaultEnumDefinition;
+import org.jooq.meta.DefaultParameterDefinition;
 import org.jooq.meta.DefaultRelations;
 import org.jooq.meta.Definition;
 import org.jooq.meta.DomainDefinition;
 import org.jooq.meta.EnumDefinition;
+import org.jooq.meta.ParameterDefinition;
 import org.jooq.meta.RoutineDefinition;
 import org.jooq.meta.SchemaDefinition;
 import org.jooq.meta.TableDefinition;
 import org.jooq.meta.UDTDefinition;
+import org.jooq.meta.postgres.PostgresRoutineDefinition;
 import org.jooq.util.xml.jaxb.Attribute;
 import org.jooq.util.xml.jaxb.Column;
 import org.jooq.util.xml.jaxb.IdentityGeneration;
@@ -54,6 +69,11 @@ import org.jspecify.annotations.Nullable;
 public class PostgresSnapshotDatabase extends SnapshotXMLDatabase
 {
 
+    /** The columns that {@code PostgresRoutineDefinition} reads by their aliases. */
+    private static final Field<String> ROUTINE_DATA_TYPE = DSL.field(DSL.name("data_type"), SQLDataType.VARCHAR);
+    private static final Field<String> ROUTINE_OVERLOAD = DSL.field(DSL.name("overload"), SQLDataType.VARCHAR);
+    private static final Field<Boolean> ROUTINE_IS_AGGREGATE = DSL.field(DSL.name("is_agg"), SQLDataType.BOOLEAN);
+
     @Override
     protected SnapshotReader reader()
     {
@@ -71,10 +91,14 @@ public class PostgresSnapshotDatabase extends SnapshotXMLDatabase
         return (PostgresSnapshotModel) informationSchema();
     }
 
-    /** {@code XMLDatabase}'s tables look the type of a column up in the schema of the table, {@code PostgresDatabase}'s in the one of the type. */
+    /**
+     * The tables and views that the super class has, with other definitions: {@code XMLDatabase}'s look the type of a column up in the schema of the table,
+     * {@code PostgresDatabase}'s in the one of the type.
+     */
     @Override
     protected List<TableDefinition> getTables0()
     {
+        Set<PostgresName> wanted = super.getTables0().stream().map(table -> new PostgresName(table.getSchema().getInputName(), table.getInputName())).collect(Collectors.toSet());
         Map<PostgresName, List<Column>> columns = new HashMap<>();
         for (Column column : model().getColumns()) {
             columns.computeIfAbsent(new PostgresName(column.getTableSchema(), column.getTableName()), table -> new ArrayList<>()).add(column);
@@ -87,11 +111,61 @@ public class PostgresSnapshotDatabase extends SnapshotXMLDatabase
         for (Table table : model().getTables()) {
             PostgresName name = new PostgresName(table.getTableSchema(), table.getTableName());
             SchemaDefinition schema = getSchema(table.getTableSchema());
-            if (schema != null) {
+            if (schema != null && wanted.contains(name)) {
                 result.add(new SnapshotTable(schema, table, sources.get(name), columns.getOrDefault(name, List.of())));
             }
         }
+        if (tableValuedFunctionsAsTables()) {
+            List<TableDefinition> functions = new ArrayList<>();
+            for (PostgresSnapshotModel.TableFunction function : model().tableFunctions()) {
+                SchemaDefinition schema = getSchema(function.routine().name().schema());
+                if (schema != null) {
+                    functions.add(new SnapshotTableFunction(schema, function));
+                }
+            }
+            // jOOQ generates the first one of a name: a function rather than a table.
+            result.addAll(0, functions);
+            result.sort(Comparator.comparing(table -> new PostgresName(table.getSchema().getName(), table.getName())));
+        }
         return result;
+    }
+
+    /**
+     * Leaves out the routines that jOOQ's configuration leaves out, and takes their numbers from the ones after them, since jOOQ numbers the others only.
+     * Other numbers can be missing, the ones of routines that the snapshot does not hold.
+     */
+    @Override
+    protected List<RoutineDefinition> getRoutines0()
+    {
+        SortedMap<PostgresName, List<PostgresSnapshotModel.Routine>> byName = new TreeMap<>();
+        model().databaseRoutines().forEach(routine -> byName.computeIfAbsent(routine.name(), name -> new ArrayList<>()).add(routine));
+        List<RoutineDefinition> result = new ArrayList<>();
+        byName.forEach((name, routines) -> {
+            List<PostgresSnapshotModel.Routine> read = routines.stream().filter(this::isRead).toList();
+            List<PostgresSnapshotModel.Routine> others = routines.stream().filter(routine -> !isRead(routine)).toList();
+            if (getSchema(name.schema()) == null) {
+                return;
+            }
+            for (PostgresSnapshotModel.Routine routine : read) {
+                result.add(new SnapshotRoutine(routine, others.isEmpty() ? routine.overload() : overload(routine, others, read.size() == 1)));
+            }
+        });
+        return result;
+    }
+
+    private boolean isRead(PostgresSnapshotModel.Routine routine)
+    {
+        return (tableValuedFunctionsAsRoutines() || !routine.returnsSet()) && (getIncludeTriggerRoutines() || !routine.trigger());
+    }
+
+    /** The number of a routine without the others. */
+    private static @Nullable Integer overload(PostgresSnapshotModel.Routine routine, List<PostgresSnapshotModel.Routine> others, boolean alone)
+    {
+        if (routine.overload() == null) {
+            return null;
+        }
+        int number = routine.overload() - (int) others.stream().filter(other -> other.overload() != null && other.overload() < routine.overload()).count();
+        return alone && number == 1 ? null : number;
     }
 
     /** {@code XMLDatabase} has the attributes of composite types in the same wrong schema as the columns of tables, and all of them nullable. */
@@ -140,12 +214,15 @@ public class PostgresSnapshotDatabase extends SnapshotXMLDatabase
         return result;
     }
 
-    /** Copies {@code AbstractDatabase.getComments0()}, which finds the object of a comment by its name. Only the rows come from the model. */
+    /**
+     * Copies {@code AbstractDatabase.getComments0()}, which finds the object of a comment by its name. Only the rows come from the model. The last one of a
+     * name wins, so they are in the order in which {@link PostgresLiveDatabase} has them, the one of their bytes.
+     */
     @Override
     protected Map<Definition, String> getComments0()
     {
         Map<Definition, String> result = new LinkedHashMap<>();
-        for (PostgresSnapshotModel.Comment comment : model().comments()) {
+        for (PostgresSnapshotModel.Comment comment : model().comments().stream().sorted(Comparator.comparing(comment -> comment.text().getBytes(StandardCharsets.UTF_8), Arrays::compareUnsigned)).toList()) {
             SchemaDefinition schema = getSchema(comment.schema());
             Definition definition = schema == null ? null : commented(schema, comment.name());
             if (definition != null) {
@@ -172,7 +249,7 @@ public class PostgresSnapshotDatabase extends SnapshotXMLDatabase
 
     /** The definition of a type by what {@code information_schema} reports of it. */
     private DefaultDataTypeDefinition type(@Nullable SchemaDefinition schema, String dataType, int length, int precision, int scale, boolean nullable, @Nullable String defaultValue,
-        String typeSchema, String typeName)
+        @Nullable String typeSchema, String typeName)
     {
         return new DefaultDataTypeDefinition(this, schema, dataType, length, precision, scale, nullable, defaultValue, DSL.name(typeSchema, typeName));
     }
@@ -196,19 +273,101 @@ public class PostgresSnapshotDatabase extends SnapshotXMLDatabase
         @Override
         protected List<ColumnDefinition> getElements0()
         {
-            List<ColumnDefinition> result = new ArrayList<>();
-            for (Column column : columns) {
-                boolean generated = Boolean.TRUE.equals(column.isIsGenerated());
-                DataTypeDefinition type = type(PostgresSnapshotDatabase.this.getSchema(column.getUdtSchema()), column.getDataType(), column.getCharacterMaximumLength(),
-                    column.getNumericPrecision(), column.getNumericScale(), column.isIsNullable(), column.getColumnDefault(), column.getUdtSchema(), column.getUdtName())
-                        .generatedAlwaysAs(column.getGenerationExpression())
-                        .generationOption(generated ? GenerationOption.valueOf(column.getGenerationOption()) : null);
-                IdentityGeneration identity = column.getIdentityGeneration();
-                result.add(new DefaultColumnDefinition(this, column.getColumnName(), column.getOrdinalPosition(), type,
-                    identity == null ? null : identity == IdentityGeneration.ALWAYS ? GenerationMode.ALWAYS : GenerationMode.BY_DEFAULT, column.getComment()));
-            }
-            return result;
+            return columns(this, columns);
         }
+    }
+
+    private List<ColumnDefinition> columns(TableDefinition table, List<Column> columns)
+    {
+        List<ColumnDefinition> result = new ArrayList<>();
+        for (Column column : columns) {
+            boolean generated = Boolean.TRUE.equals(column.isIsGenerated());
+            DataTypeDefinition type = type(getSchema(column.getUdtSchema()), column.getDataType(), column.getCharacterMaximumLength(),
+                column.getNumericPrecision(), column.getNumericScale(), column.isIsNullable(), column.getColumnDefault(), column.getUdtSchema(), column.getUdtName())
+                    .generatedAlwaysAs(column.getGenerationExpression())
+                    .generationOption(generated ? GenerationOption.valueOf(column.getGenerationOption()) : null);
+            IdentityGeneration identity = column.getIdentityGeneration();
+            result.add(new DefaultColumnDefinition(table, column.getColumnName(), column.getOrdinalPosition(), type,
+                identity == null ? null : identity == IdentityGeneration.ALWAYS ? GenerationMode.ALWAYS : GenerationMode.BY_DEFAULT, column.getComment()));
+        }
+        return result;
+    }
+
+    /** Copies {@code PostgresTableValuedFunction}, which reads its columns and parameters from a live database. */
+    private final class SnapshotTableFunction extends AbstractTableDefinition
+    {
+
+        private final PostgresSnapshotModel.TableFunction function;
+
+        SnapshotTableFunction(SchemaDefinition schema, PostgresSnapshotModel.TableFunction function)
+        {
+            super(schema, function.routine().name().name(), function.comment(), TableType.FUNCTION, null, PostgresSnapshotDatabase.this.getSchema(function.returnType().schema()),
+                function.returnType().name());
+            this.function = function;
+        }
+
+        @Override
+        protected List<ColumnDefinition> getElements0()
+        {
+            return columns(PostgresSnapshotDatabase.this.getTable(getSchema(), getName()), function.columns());
+        }
+
+        @Override
+        protected List<ParameterDefinition> getParameters0()
+        {
+            return new SnapshotRoutine(function.routine(), null).getInParameters();
+        }
+    }
+
+    /**
+     * Copies {@code PostgresRoutineDefinition}, which reads its parameters from a live database. It extends that one because jOOQ's {@code JavaGenerator} asks
+     * it whether a routine is a procedure, which no function call in SQL can be generated for.
+     */
+    private final class SnapshotRoutine extends PostgresRoutineDefinition
+    {
+
+        private final PostgresSnapshotModel.Routine routine;
+
+        SnapshotRoutine(PostgresSnapshotModel.Routine routine, @Nullable Integer overload)
+        {
+            super(PostgresSnapshotDatabase.this, routineRecord(routine, overload));
+            this.routine = routine;
+        }
+
+        @Override
+        protected void init0()
+        {
+            for (PostgresSnapshotModel.Parameter parameter : routine.parameters()) {
+                PostgresSnapshotModel.RoutineType type = parameter.type();
+                DataTypeDefinition dataType = type(PostgresSnapshotDatabase.this.getSchema(type.schema()), type.dataType(), 0, type.precision(), 0, true, parameter.defaultValue(), type.schema(), type.name());
+                addParameter(parameter.mode(), new DefaultParameterDefinition(this, parameter.name(), parameter.position(), dataType, parameter.defaultValue() != null,
+                    parameter.name() == null, "", parameter.overload()));
+            }
+        }
+    }
+
+    /** The row of jOOQ's query for the routines that {@code PostgresRoutineDefinition} reads. */
+    private static Record routineRecord(PostgresSnapshotModel.Routine routine, @Nullable Integer overload)
+    {
+        Record record = DSL.using(SQLDialect.POSTGRES).newRecord(ROUTINES.ROUTINE_SCHEMA, ROUTINES.ROUTINE_NAME, ROUTINES.SPECIFIC_NAME, ROUTINES.ROUTINE_TYPE, ROUTINE_DATA_TYPE,
+            ROUTINES.CHARACTER_MAXIMUM_LENGTH, ROUTINES.NUMERIC_PRECISION, ROUTINES.NUMERIC_SCALE, ROUTINES.TYPE_UDT_SCHEMA, ROUTINES.TYPE_UDT_NAME, ROUTINE_OVERLOAD, ROUTINE_IS_AGGREGATE);
+        record.set(ROUTINES.ROUTINE_SCHEMA, routine.name().schema());
+        record.set(ROUTINES.ROUTINE_NAME, routine.name().name());
+        record.set(ROUTINES.ROUTINE_TYPE, routine.procedure() ? "PROCEDURE" : "FUNCTION");
+        record.set(ROUTINE_IS_AGGREGATE, routine.aggregate());
+        if (overload != null) {
+            record.set(ROUTINE_OVERLOAD, overload.toString());
+        }
+        PostgresSnapshotModel.RoutineType type = routine.returnType();
+        if (type != null) {
+            record.set(ROUTINE_DATA_TYPE, type.dataType());
+            record.set(ROUTINES.CHARACTER_MAXIMUM_LENGTH, 0);
+            record.set(ROUTINES.NUMERIC_PRECISION, type.precision());
+            record.set(ROUTINES.NUMERIC_SCALE, 0);
+            record.set(ROUTINES.TYPE_UDT_SCHEMA, type.schema());
+            record.set(ROUTINES.TYPE_UDT_NAME, type.name());
+        }
+        return record;
     }
 
     /** Copies {@code PostgresUDTDefinition}, which reads its attributes from a live database. */

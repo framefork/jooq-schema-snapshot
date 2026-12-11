@@ -1,6 +1,7 @@
 package org.framefork.jooq.schema.snapshot.postgres;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -77,6 +78,41 @@ class PostgresSnapshotDatabaseTest
         try (Stream<Path> files = Files.walk(out)) {
             assertThat(files.map(file -> out.relativize(file).toString())).noneMatch(file -> file.contains("elsewhere") || file.endsWith("Domains.java"));
         }
+    }
+
+    @Test
+    void theViewsAreLeftOutWhenTheConfigurationSaysSo() throws Exception
+    {
+        String snapshot = """
+            CREATE TABLE shop.orders (
+              id integer
+            );
+
+            -- @column id integer
+            CREATE VIEW shop.paid AS
+            /* body not dumped */
+            SELECT
+              NULL::integer AS id
+            WHERE false;
+
+            -- @column id integer
+            CREATE MATERIALIZED VIEW shop.stored AS
+            /* body not dumped */
+            SELECT
+              NULL::integer AS id
+            WHERE false;
+            """;
+
+        assertThat(generate(snapshot, new Database()).resolve("gen/tables")).isDirectoryContaining("glob:**/Paid.java").isDirectoryContaining("glob:**/Stored.java");
+        assertThat(generate(snapshot, new Database().withProperties(new Property().withKey("includeViews").withValue("false"))).resolve("gen/tables"))
+            .isDirectoryContaining("glob:**/Orders.java").isDirectoryNotContaining("glob:**/Paid.java").isDirectoryNotContaining("glob:**/Stored.java");
+    }
+
+    @Test
+    void aSchemaThatTheSnapshotDoesNotHoldFails()
+    {
+        assertThatThrownBy(() -> generate(SNAPSHOT, new Database().withInputSchema("Shop")))
+            .hasStackTraceContaining("The schema snapshot holds none of the schemas to generate, [Shop]. It holds [other, shop]");
     }
 
     private String generated(String file) throws Exception

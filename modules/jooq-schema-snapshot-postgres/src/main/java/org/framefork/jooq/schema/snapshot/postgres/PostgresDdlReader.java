@@ -10,6 +10,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Stream;
@@ -119,7 +120,7 @@ public final class PostgresDdlReader
             }
             case CREATE_TYPE -> {
                 defineType(head.name(), location);
-                parseType(head.name(), tokens);
+                parseType(location, head.name(), tokens);
             }
             case CREATE_DOMAIN -> {
                 defineType(head.name(), location);
@@ -140,6 +141,10 @@ public final class PostgresDdlReader
                 ParsedSchema.Table view = parseView(fileName, location, kind, statement);
                 defineType(head.name(), location);
                 schema.tables.put(head.name(), view);
+            }
+            case CREATE_FUNCTION, CREATE_PROCEDURE, CREATE_AGGREGATE -> {
+                ParsedSchema.Routine earlier = schema.routines.putIfAbsent(head.routine(), PostgresRoutineReader.parse(fileName, location, statement));
+                failIfDefinedTwice(head.routine(), earlier == null ? null : earlier.location, location);
             }
             case CREATE_INDEX, CREATE_UNIQUE_INDEX -> {
                 ParsedSchema.Table table = table(location, head, RelationKind.TABLE, RelationKind.MATERIALIZED_VIEW);
@@ -172,7 +177,10 @@ public final class PostgresDdlReader
             case COMMENT_ON_TYPE -> {
                 ParsedSchema.EnumType enumType = schema.enums.get(head.name());
                 ParsedSchema.CompositeType composite = schema.composites.get(head.name());
-                if (enumType != null) {
+                ParsedSchema.RangeType range = schema.ranges.get(head.name());
+                if (range != null) {
+                    range.comment = parseComment(location, range.comment, tokens);
+                } else if (enumType != null) {
                     enumType.comment = parseComment(location, enumType.comment, tokens);
                 } else if (composite != null) {
                     composite.comment = parseComment(location, composite.comment, tokens);
@@ -198,6 +206,16 @@ public final class PostgresDdlReader
                 ParsedSchema.Table table = table(location, head, head.kind() == Kind.COMMENT_ON_TABLE ? RelationKind.TABLE
                     : head.kind() == Kind.COMMENT_ON_VIEW ? RelationKind.VIEW : RelationKind.MATERIALIZED_VIEW);
                 table.comment = parseComment(location, table.comment, tokens);
+            }
+            case COMMENT_ON_FUNCTION, COMMENT_ON_PROCEDURE, COMMENT_ON_AGGREGATE -> {
+                ParsedSchema.RoutineKind kind = head.kind() == Kind.COMMENT_ON_FUNCTION ? ParsedSchema.RoutineKind.FUNCTION
+                    : head.kind() == Kind.COMMENT_ON_PROCEDURE ? ParsedSchema.RoutineKind.PROCEDURE : ParsedSchema.RoutineKind.AGGREGATE;
+                ParsedSchema.Routine routine = schema.routines.get(head.routine());
+                if (routine == null || routine.kind != kind) {
+                    throw notDefined(location, kind.name().toLowerCase(Locale.ROOT) + " " + head.routine());
+                }
+                tokens.parenthesized();
+                routine.comment = parseComment(location, routine.comment, tokens);
             }
             case COMMENT_ON_COLUMN -> {
                 String column = Objects.requireNonNull(head.part(), "the column of a COMMENT ON COLUMN");
@@ -250,11 +268,16 @@ public final class PostgresDdlReader
     {
         boolean table = head.kind() == Kind.CREATE_TABLE;
         boolean view = head.kind() == Kind.CREATE_VIEW || head.kind() == Kind.CREATE_MATERIALIZED_VIEW;
+        boolean routine = head.kind() == Kind.CREATE_FUNCTION || head.kind() == Kind.CREATE_PROCEDURE || head.kind() == Kind.CREATE_AGGREGATE;
+        boolean type = head.kind() == Kind.CREATE_TYPE || head.kind() == Kind.CREATE_DOMAIN;
         boolean belongs = switch (header.name()) {
             case PostgresSchemaDumper.COLUMN_HEADER, PostgresSchemaDumper.NO_COLUMNS_HEADER -> view;
             case PostgresSchemaDumper.CONSTRAINT_HEADER, PostgresSchemaDumper.REFERENCES_HEADER -> table;
-            case PostgresTypeDumper.ARRAY_TYPE_HEADER -> table || view || head.kind() == Kind.CREATE_TYPE || head.kind() == Kind.CREATE_DOMAIN;
-            case PostgresTypeDumper.NOT_GENERATED_HEADER -> head.kind() == Kind.CREATE_DOMAIN;
+            case PostgresTypeDumper.ARRAY_TYPE_HEADER -> table || view || type || routine;
+            case PostgresTypeDumper.NOT_GENERATED_HEADER -> table || view || (type && !schema.enums.containsKey(head.name()));
+            case PostgresRoutineDumper.OVERLOAD_HEADER -> routine;
+            case PostgresRoutineDumper.TABLE_HEADER -> head.kind() == Kind.CREATE_FUNCTION;
+            case PostgresRoutineDumper.RETURNS_HEADER -> head.kind() == Kind.CREATE_AGGREGATE;
             default -> throw new PostgresDdlException(fileName + ":" + header.line() + ": the reader does not know the header " + header.name());
         };
         if (!belongs) {
@@ -268,6 +291,9 @@ public final class PostgresDdlReader
                 case PostgresTypeDumper.ARRAY_TYPE_HEADER -> parseArrayType(tokens);
                 case PostgresSchemaDumper.COLUMN_HEADER, PostgresSchemaDumper.NO_COLUMNS_HEADER -> {
                     // Read with the view.
+                }
+                case PostgresRoutineDumper.OVERLOAD_HEADER, PostgresRoutineDumper.TABLE_HEADER, PostgresRoutineDumper.RETURNS_HEADER -> {
+                    // Read with the routine.
                 }
                 default -> {
                     tokens.expectEnd();
@@ -297,17 +323,33 @@ public final class PostgresDdlReader
         }
     }
 
-    private void parseType(PostgresName name, PostgresTokens tokens)
+    private void parseType(String location, PostgresName name, PostgresTokens tokens)
     {
         tokens.expect("AS");
         if (tokens.accept("ENUM")) {
             schema.enums.put(name, new ParsedSchema.EnumType(parseLabels(tokens.parenthesized())));
         } else if (tokens.at("(")) {
             schema.composites.put(name, new ParsedSchema.CompositeType(parseAttributes(tokens.parenthesized())));
+        } else if (tokens.accept("RANGE")) {
+            parseRange(location, name, tokens.parenthesized());
         } else {
-            throw tokens.fail("expected ENUM or the attributes in parentheses");
+            throw tokens.fail("expected ENUM, RANGE or the attributes in parentheses");
         }
         tokens.expectEnd();
+    }
+
+    private void parseRange(String location, PostgresName name, PostgresTokens tokens)
+    {
+        tokens.expect("SUBTYPE", "=");
+        PostgresType subtype = PostgresType.parse(tokens.until(","));
+        PostgresName multirange = null;
+        if (tokens.accept(",")) {
+            tokens.expect("MULTIRANGE_TYPE_NAME", "=");
+            multirange = tokens.qualifiedName();
+            defineType(multirange, location);
+        }
+        tokens.expectEnd();
+        schema.ranges.put(name, new ParsedSchema.RangeType(subtype, multirange));
     }
 
     private static List<String> parseLabels(PostgresTokens tokens)

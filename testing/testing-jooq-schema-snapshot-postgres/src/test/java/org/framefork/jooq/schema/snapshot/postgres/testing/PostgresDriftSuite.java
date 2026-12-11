@@ -13,9 +13,9 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.sql.Statement;
 import java.util.ArrayList;
-import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,6 +23,7 @@ import java.util.Objects;
 import java.util.SortedSet;
 import java.util.TreeSet;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -51,6 +52,7 @@ import org.jooq.meta.jaxb.OnError;
 import org.jooq.meta.jaxb.Property;
 import org.jooq.meta.jaxb.SchemaMappingType;
 import org.jooq.meta.jaxb.Target;
+import org.jooq.meta.postgres.PostgresDatabase;
 import org.jooq.util.jaxb.tools.MiniJAXB;
 import org.jooq.util.xml.jaxb.InformationSchema;
 import org.junit.jupiter.api.AfterAll;
@@ -85,7 +87,7 @@ abstract class PostgresDriftSuite
 
     private final SnapshotDialect dialect = SnapshotDialects.find("postgres");
     private final DialectTestcontainers testcontainers = DialectTestcontainersLookup.find("postgres");
-    private final Map<String, Map<DumpMode, Generated>> live = new HashMap<>();
+    private final Map<String, Map<Modes, Generated>> live = new HashMap<>();
 
     private JdbcDatabaseContainer<?> container;
 
@@ -98,7 +100,7 @@ abstract class PostgresDriftSuite
     /** The names of the fixture files. */
     List<String> fixtures()
     {
-        return List.of("columns", "constraints", "indexes", "names", "partitions", "search-path", "sequences", "types", "views");
+        return List.of("columns", "constraints", "indexes", "names", "partitions", "routine-comments", "routines", "search-path", "search-path-routines", "sequences", "types", "views");
     }
 
     /**
@@ -111,6 +113,33 @@ abstract class PostgresDriftSuite
     {
     }
 
+    /** How much of the code a dump holds. */
+    private record Modes(DumpMode views, DumpMode routines)
+    {
+
+        static final Modes SIGNATURES = new Modes(DumpMode.SIGNATURES, DumpMode.SIGNATURES);
+        static final Modes FULL = new Modes(DumpMode.FULL, DumpMode.FULL);
+        static final Modes NO_VIEWS = new Modes(DumpMode.NONE, DumpMode.SIGNATURES);
+        static final Modes NO_ROUTINES = new Modes(DumpMode.SIGNATURES, DumpMode.NONE);
+
+        /** Each mode of views and each of routines. */
+        static List<Modes> all()
+        {
+            return List.of(SIGNATURES, FULL, NO_VIEWS, NO_ROUTINES);
+        }
+
+        /** Whether jOOQ puts the selects of views into the generated code. */
+        boolean viewSources()
+        {
+            return views != DumpMode.SIGNATURES;
+        }
+
+        boolean hasRoutines()
+        {
+            return routines != DumpMode.NONE;
+        }
+    }
+
     @BeforeAll
     void startTheDatabaseWithTheFixtures(@TempDir Path liveDir) throws Exception
     {
@@ -119,11 +148,11 @@ abstract class PostgresDriftSuite
         container.withLabel("purpose", "jooq-schema-snapshot-drift-suite");
         container.start();
         for (String fixture : fixtures()) {
-            load(fixture, fixture);
-            for (DumpMode views : DumpMode.values()) {
-                String excludes = views == DumpMode.NONE ? viewNames(fixture) : null;
-                live.computeIfAbsent(fixture, f -> new EnumMap<>(DumpMode.class))
-                    .put(views, generateFromLiveDatabase(fixture, views, schemas(fixture), excludes, liveDir.resolve(fixture).resolve(views.id())));
+            load(fixture, sql(fixture));
+            for (Modes modes : Modes.all()) {
+                String excludes = modes.views() == DumpMode.NONE ? viewNames(fixture) : null;
+                live.computeIfAbsent(fixture, f -> new HashMap<>())
+                    .put(modes, generateFromLiveDatabase(fixture, modes, schemas(fixture), excludes, liveDir.resolve(fixture).resolve(modes.views().id() + "-" + modes.routines().id())));
             }
         }
     }
@@ -150,7 +179,7 @@ abstract class PostgresDriftSuite
     @MethodSource("fixtures")
     void everyCaseOfTheFixtureShowsInTheJavaGeneratedFromTheLiveDatabase(String fixture) throws Exception
     {
-        Path java = live(fixture, DumpMode.FULL).java().resolve("com/example/jooq");
+        Path java = live(fixture, Modes.FULL).java().resolve("com/example/jooq");
         Matcher expectation = EXPECTATION.matcher(sql(fixture));
         List<String> failed = new ArrayList<>();
         int expectations = 0;
@@ -166,31 +195,32 @@ abstract class PostgresDriftSuite
         assertThat(failed).isEmpty();
     }
 
-    Stream<Arguments> fixturesAndViewModes()
+    /** Without routines, a dump does not hold the comment of a function, which jOOQ generates for a table or sequence of the same name without one. */
+    Stream<Arguments> fixturesAndModes()
     {
-        return fixtures().stream().flatMap(fixture -> Stream.of(DumpMode.values()).map(views -> arguments(fixture, views)));
+        return fixtures().stream().flatMap(fixture -> Modes.all().stream().filter(modes -> modes.hasRoutines() || !fixture.equals("routine-comments")).map(modes -> arguments(fixture, modes)));
     }
 
     @ParameterizedTest
-    @MethodSource("fixturesAndViewModes")
-    void jooqReadsTheDumpAsItReadsTheLiveDatabase(String fixture, DumpMode views) throws Exception
+    @MethodSource("fixturesAndModes")
+    void jooqReadsTheDumpAsItReadsTheLiveDatabase(String fixture, Modes modes) throws Exception
     {
-        assertThat(differences(fixture, views, dump(fixture, views))).isEmpty();
+        assertThat(differences(fixture, modes, dump(fixture, modes))).isEmpty();
     }
 
     @ParameterizedTest
     @MethodSource("fixtures")
     void aSecondDumpIsTheSame(String fixture) throws Exception
     {
-        String signatures = dump(fixture, DumpMode.SIGNATURES);
-        String full = dump(fixture, DumpMode.FULL);
+        String signatures = dump(fixture, Modes.SIGNATURES);
+        String full = dump(fixture, Modes.FULL);
 
-        assertThat(dump(fixture, DumpMode.SIGNATURES)).isEqualTo(signatures);
-        assertThat(dump(fixture, DumpMode.FULL)).isEqualTo(full);
+        assertThat(dump(fixture, Modes.SIGNATURES)).isEqualTo(signatures);
+        assertThat(dump(fixture, Modes.FULL)).isEqualTo(full);
         // The OIDs of the objects are other ones here.
-        load(fixture, fixture + "-again");
-        assertThat(dump(fixture + "-again", options(fixture, DumpMode.SIGNATURES).build())).isEqualTo(signatures);
-        assertThat(dump(fixture + "-again", options(fixture, DumpMode.FULL).build())).isEqualTo(full);
+        load(fixture + "-again", sql(fixture));
+        assertThat(dump(fixture + "-again", options(fixture, Modes.SIGNATURES).build())).isEqualTo(signatures);
+        assertThat(dump(fixture + "-again", options(fixture, Modes.FULL).build())).isEqualTo(full);
     }
 
     /** Edits of the dumps, each of which changes what jOOQ generates. The reader that ignored one would hide a difference. */
@@ -237,6 +267,20 @@ abstract class PostgresDriftSuite
             arguments("types", "elsewhere.number AS numeric(5,1) NOT NULL", "elsewhere.number AS numeric(5,1)"),
             arguments("types", "-- @not-generated\nCREATE DOMAIN elsewhere.number AS numeric(5,1)", "-- @not-generated\nCREATE DOMAIN elsewhere.number AS numeric(5,2)"),
             arguments("types", "-- @array-type app.odd _odd_1\n", ""),
+            arguments("routines", "CREATE FUNCTION app.scalar(a integer, b text)", "CREATE FUNCTION app.scalar(a bigint, b text)"),
+            arguments("routines", "CREATE FUNCTION app.scalar(a integer, b text) RETURNS numeric", "CREATE FUNCTION app.scalar(a integer, b text) RETURNS text"),
+            arguments("routines", "app.out_between(a integer, OUT b integer, c integer)", "app.out_between(a integer, b integer, OUT c integer)"),
+            arguments("routines", "a integer DEFAULT 5,", "a integer DEFAULT 6,"),
+            arguments("routines", "RETURNS SETOF bigint", "RETURNS bigint"),
+            arguments("routines", "RETURNS SETOF app.customer_view ", "RETURNS SETOF app.customer "),
+            arguments("routines", "  number elsewhere.number,\n  matrix integer[][]", "  number elsewhere.number,\n  matrix integer"),
+            arguments("routines", "-- @overload 2\nCREATE FUNCTION app.over(a text)", "-- @overload 8\nCREATE FUNCTION app.over(a text)"),
+            arguments("routines", "-- @overload 1\nCREATE FUNCTION app.mixed() RETURNS trigger", "-- @overload 8\nCREATE FUNCTION app.mixed() RETURNS trigger"),
+            arguments("routines", "-- @returns numeric\nCREATE AGGREGATE app.average(", "-- @returns text\nCREATE AGGREGATE app.average("),
+            arguments("routines", "SUBTYPE = double precision", "SUBTYPE = integer"),
+            arguments("routines", "MULTIRANGE_TYPE_NAME = app_reporting.reported_multi", "MULTIRANGE_TYPE_NAME = app_reporting.reported_multi_2"),
+            arguments("routines", "CREATE PROCEDURE app.run()", "CREATE FUNCTION app.run() RETURNS void"),
+            arguments("routine-comments", "'of the other function'", "'of no function'"),
             arguments("views", "SET DEFAULT 'paid'::app.state", "SET DEFAULT 'new'::app.state"),
             arguments("views", "'a column of a materialized view'", "'a column'"),
             arguments("views", "CREATE INDEX stored_name ON app.stored USING btree (name DESC, id)", "CREATE INDEX stored_name ON app.stored USING btree (name, id)"),
@@ -247,10 +291,10 @@ abstract class PostgresDriftSuite
     @MethodSource("edits")
     void anEditedDumpDiffersFromTheLiveDatabase(String fixture, String text, String replacement) throws Exception
     {
-        String dump = dump(fixture, DumpMode.SIGNATURES);
+        String dump = dump(fixture, Modes.SIGNATURES);
         assertThat(dump).contains(text);
 
-        assertThat(differences(fixture, DumpMode.SIGNATURES, dump.replace(text, replacement))).isNotEmpty();
+        assertThat(differences(fixture, Modes.SIGNATURES, dump.replace(text, replacement))).isNotEmpty();
     }
 
     /** Edits of the dumps with full views. The reader would refuse the second one in a dump with a placeholder, which has the column too. */
@@ -265,16 +309,16 @@ abstract class PostgresDriftSuite
     @MethodSource("editsOfFullViews")
     void anEditedDumpOfFullViewsDiffersFromTheLiveDatabase(String fixture, String text, String replacement) throws Exception
     {
-        String dump = dump(fixture, DumpMode.FULL);
+        String dump = dump(fixture, Modes.FULL);
         assertThat(dump).contains(text);
 
-        assertThat(differences(fixture, DumpMode.FULL, dump.replace(text, replacement))).isNotEmpty();
+        assertThat(differences(fixture, Modes.FULL, dump.replace(text, replacement))).isNotEmpty();
     }
 
     @Test
     void noPlaceholderReachesTheGeneratedCode() throws Exception
     {
-        Generated generated = generateFromSnapshot(dump("views", DumpMode.SIGNATURES), schemas("views"), true);
+        Generated generated = generateFromSnapshot(dump("views", Modes.SIGNATURES), schemas("views"), new Modes(DumpMode.FULL, DumpMode.SIGNATURES), UnaryOperator.identity());
 
         try (Stream<Path> files = Files.walk(generated.java())) {
             for (Path file : files.filter(Files::isRegularFile).toList()) {
@@ -288,7 +332,7 @@ abstract class PostgresDriftSuite
     void aPlaceholderLoadsAndHasNoRows() throws Exception
     {
         try (Connection connection = connection("columns"); Statement statement = connection.createStatement()) {
-            List<SnapshotStatement> views = dialect.reader().statements("schema.sql", dump("columns", DumpMode.SIGNATURES)).stream()
+            List<SnapshotStatement> views = dialect.reader().statements("schema.sql", dump("columns", Modes.SIGNATURES)).stream()
                 .filter(view -> dialectViews(connection, "columns").contains(view.qualifiedName())).toList();
             assertThat(views).hasSizeGreaterThan(10);
             connection.setAutoCommit(false);
@@ -306,7 +350,7 @@ abstract class PostgresDriftSuite
     @Test
     void aDumpWithoutColumnHeadersHoldsNoColumnTypes() throws Exception
     {
-        DumpOptions options = DumpOptions.builder().schemas(schemas("views")).routines(DumpMode.NONE).viewColumnHeader(ViewColumnHeader.Mode.NEVER).build();
+        DumpOptions options = DumpOptions.builder().schemas(schemas("views")).viewColumnHeader(ViewColumnHeader.Mode.NEVER).build();
         Path snapshot = dir.resolve("never.sql");
         Files.writeString(snapshot, dump("views", options));
 
@@ -334,9 +378,9 @@ abstract class PostgresDriftSuite
         try (Connection connection = connection("types"); Statement statement = connection.createStatement()) {
             statement.execute("ALTER DATABASE types SET enable_hashjoin = off");
             try {
-                Generated again = generateFromLiveDatabase("types", DumpMode.SIGNATURES, schemas("types"), null, Files.createTempDirectory(dir, "live"));
+                Generated again = generateFromLiveDatabase("types", Modes.SIGNATURES, schemas("types"), null, Files.createTempDirectory(dir, "live"));
 
-                assertThat(SourceTreeDiff.compare(again.java(), live("types", DumpMode.SIGNATURES).java())).isEmpty();
+                assertThat(SourceTreeDiff.compare(again.java(), live("types", Modes.SIGNATURES).java())).isEmpty();
             } finally {
                 statement.execute("ALTER DATABASE types RESET enable_hashjoin");
             }
@@ -348,16 +392,16 @@ abstract class PostgresDriftSuite
     {
         // A foreign key there references a table of the other schema, and there is a table of the same name.
         List<String> schemas = List.of("app_reporting");
-        Generated fromLive = generateFromLiveDatabase("constraints", DumpMode.SIGNATURES, schemas, null, Files.createTempDirectory(dir, "live"));
+        Generated fromLive = generateFromLiveDatabase("constraints", Modes.SIGNATURES, schemas, null, Files.createTempDirectory(dir, "live"));
 
-        assertThat(differences(fromLive, DumpMode.SIGNATURES, schemas, dump("constraints", DumpMode.SIGNATURES))).isEmpty();
+        assertThat(differences(fromLive, Modes.SIGNATURES, schemas, dump("constraints", Modes.SIGNATURES))).isEmpty();
     }
 
     private String assertExcluded(String fixture, String excludes) throws Exception
     {
-        String dump = dump(fixture, options(fixture, DumpMode.SIGNATURES).excludes(excludes).build());
-        Generated fromLive = generateFromLiveDatabase(fixture, DumpMode.SIGNATURES, schemas(fixture), excludes, Files.createTempDirectory(dir, "live"));
-        assertThat(differences(fromLive, DumpMode.SIGNATURES, schemas(fixture), dump)).isEmpty();
+        String dump = dump(fixture, options(fixture, Modes.SIGNATURES).excludes(excludes).build());
+        Generated fromLive = generateFromLiveDatabase(fixture, Modes.SIGNATURES, schemas(fixture), excludes, Files.createTempDirectory(dir, "live"));
+        assertThat(differences(fromLive, Modes.SIGNATURES, schemas(fixture), dump)).isEmpty();
         return dump;
     }
 
@@ -367,8 +411,10 @@ abstract class PostgresDriftSuite
         for (String fixture : fixtures()) {
             List<String> schemas = schemas(fixture);
             try (Connection connection = connection(fixture)) {
-                List<String> dumped = dialect.reader().statements("schema.sql", dump(fixture, DumpMode.FULL)).stream()
-                    .filter(statement -> statement.schema() != null && schemas.contains(statement.schema())).map(SnapshotStatement::qualifiedName).toList();
+                List<String> dumped = dialect.reader().statements("schema.sql", dump(fixture, Modes.FULL)).stream()
+                    .filter(statement -> statement.schema() != null && schemas.contains(statement.schema())).map(SnapshotStatement::qualifiedName)
+                    // The names of routines have the types of their arguments.
+                    .map(name -> name.replaceFirst("\\([^()]*\\)$", "")).toList();
 
                 assertThat(dialect.objectNames(connection, schemas)).containsExactlyElementsOf(new TreeSet<>(dumped));
             }
@@ -379,8 +425,8 @@ abstract class PostgresDriftSuite
     void theViewNamesAreTheObjectsThatADumpWithoutViewsDoesNotHold() throws Exception
     {
         TreeSet<String> views = new TreeSet<>();
-        dialect.reader().statements("schema.sql", dump("columns", DumpMode.FULL)).forEach(statement -> views.add(statement.qualifiedName()));
-        dialect.reader().statements("schema.sql", dump("columns", DumpMode.NONE)).forEach(statement -> views.remove(statement.qualifiedName()));
+        dialect.reader().statements("schema.sql", dump("columns", Modes.FULL)).forEach(statement -> views.add(statement.qualifiedName()));
+        dialect.reader().statements("schema.sql", dump("columns", Modes.NO_VIEWS)).forEach(statement -> views.remove(statement.qualifiedName()));
 
         try (Connection connection = connection("columns")) {
             assertThat(dialect.viewNames(connection, schemas("columns"))).hasSizeGreaterThan(10).containsExactlyElementsOf(views);
@@ -409,16 +455,167 @@ abstract class PostgresDriftSuite
         }
     }
 
-    /** The differences between what jOOQ generates from the dump and from the fixture's live database. */
-    private List<String> differences(String fixture, DumpMode views, String dump) throws Exception
+    /** Every configuration has jOOQ read no routines when a dump holds none, so no comparison would see one that does. */
+    @Test
+    void aDumpWithoutRoutinesHoldsNone() throws Exception
     {
-        return differences(live(fixture, views), views, schemas(fixture), dump);
+        for (String fixture : fixtures()) {
+            assertThat(dump(fixture, Modes.NO_ROUTINES)).doesNotContain("FUNCTION", "PROCEDURE", "AGGREGATE", "AS RANGE", "@overload", "@not-generated\nCREATE TABLE");
+        }
+        assertThat(dump("routines", Modes.SIGNATURES)).contains("CREATE FUNCTION", "CREATE PROCEDURE", "CREATE AGGREGATE", "AS RANGE", "@overload", "@not-generated\nCREATE TABLE");
     }
 
-    private List<String> differences(Generated fromLive, DumpMode views, List<String> schemas, String dump) throws Exception
+    @Test
+    void aPatternLeavesOutEveryOverloadOfARoutine() throws Exception
     {
-        Generated fromSnapshot = generateFromSnapshot(dump, schemas, views != DumpMode.SIGNATURES);
-        if (views == DumpMode.SIGNATURES) {
+        String dump = assertExcluded("routines", "app\\.(over|over_rows|customers|span|reported|customer_view|state)");
+
+        assertThat(dump).contains("CREATE FUNCTION app_reporting.over(", "-- @not-generated\nCREATE VIEW app.customer_view", "-- @not-generated\nCREATE TYPE app.reported AS RANGE")
+            .doesNotContain("app.over(", "app.over_rows(", "app.customers(", "CREATE FUNCTION app.span(");
+        assertExcluded("routines", "app\\.(spans|address|customer)|app_reporting\\.ids_multirange");
+        assertExcluded("routines", "app_reporting\\.(ids|over)|app\\.(mixed|reported_multi)");
+    }
+
+    /** Nothing this class changes about jOOQ's own one shows in the generated code, but for what jOOQ reads in no order. */
+    @Test
+    void theLiveDatabaseClassGeneratesWhatJooqsOwnDoes() throws Exception
+    {
+        Generated fromJooq = generateFromLiveDatabase("routines", Modes.SIGNATURES, schemas("routines"), Files.createTempDirectory(dir, "live"),
+            database -> database.withName(PostgresDatabase.class.getName()));
+
+        assertThat(SourceTreeDiff.compare(fromJooq.java(), live("routines", Modes.SIGNATURES).java())).isEmpty();
+    }
+
+    @Test
+    void aRoleWithoutPrivilegesDumpsEverything() throws Exception
+    {
+        try (Connection connection = connection("routines"); Statement statement = connection.createStatement()) {
+            connection.setAutoCommit(false);
+            statement.execute("CREATE ROLE nobody");
+            statement.execute("SET LOCAL ROLE nobody");
+            assertThat(dialect.dumper().dump(connection, options("routines", Modes.FULL).build())).isEqualTo(dump("routines", Modes.FULL));
+            connection.rollback();
+        }
+    }
+
+    /** Settings of jOOQ that leave routines out or take more of them in, which numbers the others of the name differently. */
+    static Stream<Arguments> settings()
+    {
+        return Stream.of(
+            arguments("trigger functions", (UnaryOperator<Database>) database -> database.withIncludeTriggerRoutines(true)),
+            arguments("functions that return rows as tables only", (UnaryOperator<Database>) database -> database.withTableValuedFunctionsAsRoutines(false)),
+            arguments("functions that return rows as routines only", (UnaryOperator<Database>) database -> database.withTableValuedFunctionsAsTables(false)));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("settings")
+    void jooqsSettingsForRoutinesChangeBothSidesAlike(String name, UnaryOperator<Database> settings) throws Exception
+    {
+        Generated fromLive = generateFromLiveDatabase("routines", Modes.FULL, schemas("routines"), Files.createTempDirectory(dir, "live"), settings);
+        Generated fromSnapshot = generateFromSnapshot(dump("routines", Modes.FULL), schemas("routines"), Modes.FULL, settings);
+
+        assertThat(differences(fromLive, fromSnapshot, Modes.FULL)).isEmpty();
+        assertThat(SourceTreeDiff.compare(fromLive.java(), live("routines", Modes.FULL).java())).isNotEmpty();
+    }
+
+    /** jOOQ sorts the OIDs of routines as text, where 100000 comes before 99999. */
+    @Test
+    void overloadsAreNumberedAsJooqNumbersThem() throws Exception
+    {
+        load("overloads", "CREATE SCHEMA app; CREATE SCHEMA app_reporting; CREATE FUNCTION app.over(a int) RETURNS int LANGUAGE sql AS 'SELECT 1'");
+        try (Connection connection = connection("overloads"); Statement statement = connection.createStatement()) {
+            statement.execute("DO $$ BEGIN WHILE pg_nextoid('pg_proc', 'oid', 'pg_proc_oid_index')::int8 < 100000 LOOP END LOOP; END $$");
+            statement.execute("CREATE FUNCTION app.over(b text) RETURNS text LANGUAGE sql AS 'SELECT 1::text'");
+        }
+        String dump = dump("overloads", DumpOptions.builder().schemas(SCHEMAS).build());
+        Generated fromLive = generateFromLiveDatabase("overloads", Modes.SIGNATURES, SCHEMAS, (String) null, Files.createTempDirectory(dir, "live"));
+
+        assertThat(Files.readString(fromLive.java().resolve("com/example/jooq/app/routines/Over1.java"))).contains("\"b\"");
+        assertThat(dump).contains("-- @overload 2\nCREATE FUNCTION app.over(a integer)");
+        assertThat(differences(fromLive, Modes.SIGNATURES, SCHEMAS, dump)).isEmpty();
+    }
+
+    @Test
+    void aRoutineWithoutItsBodyLoadsAndFailsWhenItIsCalled() throws Exception
+    {
+        try (Connection connection = connection("routines"); Statement statement = connection.createStatement()) {
+            connection.setAutoCommit(false);
+            // The placeholder of a window function is none.
+            statement.execute("DROP FUNCTION app.win()");
+            replaceRoutines(statement, dump("routines", Modes.SIGNATURES));
+            for (String call : List.of("SELECT app.scalar(1, 'x')", "SELECT app.nothing()", "SELECT * FROM app.rows(1)", "SELECT app.any_text(1)", "SELECT * FROM app.shared_name(1)", "CALL app.run()",
+                "SELECT app.shared_name(NULL)", "SELECT app.win()")) {
+                Savepoint savepoint = connection.setSavepoint();
+                assertThatThrownBy(() -> statement.execute(call)).as(call).isInstanceOf(SQLException.class).hasMessageMatching("(?s).*(body not dumped|cannot accept a value of type any|is not a window function).*");
+                connection.rollback(savepoint);
+            }
+            connection.rollback();
+        }
+    }
+
+    /** A statement that loads, and leaves every routine as it was, is all of the routine's statement. */
+    @Test
+    void aDumpWithTheBodiesOfRoutinesHoldsAllOfThem() throws Exception
+    {
+        try (Connection connection = scriptConnection("routines"); Statement statement = connection.createStatement()) {
+            connection.setAutoCommit(false);
+            String dump = dump("routines", Modes.FULL);
+            List<String> before = definitions(statement);
+            statement.execute("SET LOCAL check_function_bodies = off");
+            assertThat(replaceRoutines(statement, dump)).isEqualTo(before.size()).isGreaterThan(80);
+
+            assertThat(definitions(statement)).isEqualTo(before);
+            assertThat(dump).contains("/*$body2$*/\nBEGIN ATOMIC");
+            connection.rollback();
+        }
+    }
+
+    private static List<String> definitions(Statement statement) throws SQLException
+    {
+        List<String> definitions = new ArrayList<>();
+        try (ResultSet rows = statement.executeQuery("""
+            SELECT pg_get_functiondef(p.oid)
+            FROM pg_proc p
+            JOIN pg_language l ON l.oid = p.prolang
+            WHERE p.pronamespace IN ('app'::regnamespace, 'app_reporting'::regnamespace) AND p.prokind <> 'a'
+                AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.objid = p.oid AND d.refclassid = 'pg_type'::regclass AND d.deptype = 'i')
+            ORDER BY p.oid
+            """)) {
+            while (rows.next()) {
+                definitions.add(rows.getString(1).replace("\r\n", "\n"));
+            }
+        }
+        return definitions;
+    }
+
+    /** Creates the functions and procedures of the dump again, and returns how many there are. */
+    private int replaceRoutines(Statement statement, String dump) throws SQLException
+    {
+        int replaced = 0;
+        for (SnapshotStatement routine : dialect.reader().statements("schema.sql", dump)) {
+            Matcher create = Pattern.compile("^CREATE (?=FUNCTION |PROCEDURE )", Pattern.MULTILINE).matcher(routine.text());
+            if (create.find() && routine.text().substring(0, create.start()).lines().allMatch(line -> line.startsWith("-- "))) {
+                statement.execute(create.replaceFirst("CREATE OR REPLACE "));
+                replaced++;
+            }
+        }
+        return replaced;
+    }
+
+    /** The differences between what jOOQ generates from the dump and from the fixture's live database. */
+    private List<String> differences(String fixture, Modes modes, String dump) throws Exception
+    {
+        return differences(live(fixture, modes), modes, schemas(fixture), dump);
+    }
+
+    private List<String> differences(Generated fromLive, Modes modes, List<String> schemas, String dump) throws Exception
+    {
+        return differences(fromLive, generateFromSnapshot(dump, schemas, modes, UnaryOperator.identity()), modes);
+    }
+
+    private static List<String> differences(Generated fromLive, Generated fromSnapshot, Modes modes) throws Exception
+    {
+        if (!modes.viewSources()) {
             // As verifyJooqSnapshot compares views whose selects the dump does not hold.
             fromSnapshot.model().getViews().clear();
             fromLive.model().getViews().clear();
@@ -428,18 +625,24 @@ abstract class PostgresDriftSuite
         return differences;
     }
 
-    private Generated generateFromSnapshot(String dump, List<String> schemas, boolean viewSources) throws Exception
+    /** @param settings sets what jOOQ's configuration has besides what the suite sets */
+    private Generated generateFromSnapshot(String dump, List<String> schemas, Modes modes, UnaryOperator<Database> settings) throws Exception
     {
         Path snapshot = Files.createTempDirectory(dir, "snapshot").resolve("schema.sql");
         Files.writeString(snapshot, dump);
-        return generate(() -> new Database().withName(dialect.snapshotDatabaseClass()).withProperties(new Property().withKey("scripts").withValue(snapshot.toString())),
-            null, schemas, viewSources, snapshot.resolveSibling("out"));
+        return generate(() -> settings.apply(new Database().withName(dialect.snapshotDatabaseClass()).withProperties(new Property().withKey("scripts").withValue(snapshot.toString()))),
+            null, schemas, modes, snapshot.resolveSibling("out"));
     }
 
-    private Generated generateFromLiveDatabase(String name, DumpMode views, List<String> schemas, String excludes, Path target) throws Exception
+    private Generated generateFromLiveDatabase(String name, Modes modes, List<String> schemas, String excludes, Path target) throws Exception
+    {
+        return generateFromLiveDatabase(name, modes, schemas, target, database -> database.withExcludes(excludes));
+    }
+
+    private Generated generateFromLiveDatabase(String name, Modes modes, List<String> schemas, Path target, UnaryOperator<Database> settings) throws Exception
     {
         Jdbc jdbc = new Jdbc().withDriver(dialect.jdbcDriverClass()).withUrl(url(name)).withUser(container.getUsername()).withPassword(container.getPassword());
-        Generated generated = generate(() -> new Database().withName(dialect.liveDatabaseClass()).withExcludes(excludes), jdbc, schemas, views != DumpMode.SIGNATURES, target);
+        Generated generated = generate(() -> settings.apply(new Database().withName(dialect.liveDatabaseClass())), jdbc, schemas, modes, target);
         try (Connection connection = connection(name)) {
             dialect.completeLiveModel(generated.model(), connection);
         }
@@ -447,18 +650,18 @@ abstract class PostgresDriftSuite
     }
 
     /**
-     * Runs jOOQ's JavaGenerator and XMLGenerator as a dump without routines has them run.
+     * Runs jOOQ's JavaGenerator and XMLGenerator as a dump in the modes has them run.
      *
      * @param database gives a new configuration each time, since jOOQ changes the one it runs with
      */
-    private static Generated generate(Supplier<Database> database, Jdbc jdbc, List<String> schemas, boolean viewSources, Path target) throws Exception
+    private static Generated generate(Supplier<Database> database, Jdbc jdbc, List<String> schemas, Modes modes, Path target) throws Exception
     {
         Path java = target.resolve("java");
-        GenerationTool.generate(configuration(database.get(), jdbc, schemas, new Generator()
-            .withGenerate(new Generate().withGeneratedAnnotation(false).withPojos(true).withDaos(true).withSourcesOnViews(viewSources))
+        GenerationTool.generate(configuration(database.get(), jdbc, schemas, modes, new Generator()
+            .withGenerate(new Generate().withGeneratedAnnotation(false).withPojos(true).withDaos(true).withSourcesOnViews(modes.viewSources()))
             .withTarget(new Target().withPackageName("com.example.jooq").withDirectory(java.toString()))));
         Path xml = target.resolve("xml");
-        GenerationTool.generate(configuration(database.get(), jdbc, schemas, new Generator()
+        GenerationTool.generate(configuration(database.get(), jdbc, schemas, modes, new Generator()
             .withName(XMLGenerator.class.getName())
             .withTarget(new Target().withPackageName("snapshot").withDirectory(xml.toString()))));
         try (Stream<Path> files = Files.walk(xml)) {
@@ -467,16 +670,17 @@ abstract class PostgresDriftSuite
         }
     }
 
-    private static Configuration configuration(Database database, Jdbc jdbc, List<String> schemas, Generator generator)
+    private static Configuration configuration(Database database, Jdbc jdbc, List<String> schemas, Modes modes, Generator generator)
     {
+        if (!modes.hasRoutines()) {
+            database.withIncludeRoutines(false).withTableValuedFunctionsAsTables(false);
+        }
         return new Configuration()
             .withLogging(Logging.WARN)
             .withOnError(OnError.FAIL)
             .withJdbc(jdbc)
             .withGenerator(generator.withDatabase(database
                 .withIncludes(".*")
-                .withIncludeRoutines(false)
-                .withTableValuedFunctionsAsTables(false)
                 .withSchemata(schemas.stream().map(schema -> new SchemaMappingType().withInputSchema(schema)).toList())));
     }
 
@@ -497,14 +701,14 @@ abstract class PostgresDriftSuite
         }
     }
 
-    private static DumpOptions.Builder options(String fixture, DumpMode views) throws IOException
+    private static DumpOptions.Builder options(String fixture, Modes modes) throws IOException
     {
-        return DumpOptions.builder().schemas(schemas(fixture)).routines(DumpMode.NONE).views(views);
+        return DumpOptions.builder().schemas(schemas(fixture)).routines(modes.routines()).views(modes.views());
     }
 
-    private String dump(String fixture, DumpMode views) throws Exception
+    private String dump(String fixture, Modes modes) throws Exception
     {
-        return dump(fixture, options(fixture, views).build());
+        return dump(fixture, options(fixture, modes).build());
     }
 
     private String dump(String database, DumpOptions options) throws Exception
@@ -514,9 +718,9 @@ abstract class PostgresDriftSuite
         }
     }
 
-    private Generated live(String fixture, DumpMode views)
+    private Generated live(String fixture, Modes modes)
     {
-        return Objects.requireNonNull(live.get(fixture).get(views), fixture);
+        return Objects.requireNonNull(live.get(fixture).get(modes), fixture);
     }
 
     private static List<String> schemas(String fixture) throws IOException
@@ -532,14 +736,20 @@ abstract class PostgresDriftSuite
         }
     }
 
-    private void load(String fixture, String database) throws Exception
+    private void load(String database, String sql) throws Exception
     {
         try (Connection connection = testcontainers.privilegedConnection(container); Statement statement = connection.createStatement()) {
             statement.execute("CREATE DATABASE \"" + database + "\"");
         }
-        try (Connection connection = connection(database); Statement statement = connection.createStatement()) {
-            statement.execute(sql(fixture));
+        try (Connection connection = scriptConnection(database); Statement statement = connection.createStatement()) {
+            statement.execute(sql);
         }
+    }
+
+    /** A connection that sends a text as it is. The driver otherwise splits it at each {@code ;}, also in the body of a function in SQL. */
+    private Connection scriptConnection(String database) throws SQLException
+    {
+        return DriverManager.getConnection(url(database) + "&preferQueryMode=simple", container.getUsername(), container.getPassword());
     }
 
     private Connection connection(String database) throws SQLException
