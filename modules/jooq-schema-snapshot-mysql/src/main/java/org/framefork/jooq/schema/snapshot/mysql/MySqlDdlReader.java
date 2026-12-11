@@ -67,6 +67,8 @@ import org.jspecify.annotations.Nullable;
  * schema, while {@code SHOW CREATE VIEW} and mysqldump leave out the view's own schema; {@link MySqlSchemaDumper} writes the qualified
  * form. From another source the view's DDL string in the generated code can differ in that qualification, nothing else.
  *
+ * <p>A view whose select is the dumper's placeholder ({@link MySqlViewPlaceholder}) has no definition in the model.
+ *
  * <p>A view's column types are not in its DDL. The reader takes them from a {@link ViewColumnHeader} above the view when there is one,
  * infers them for a plain projection of one table ({@code select `s`.`t`.`c` AS `c`, … from `s`.`t`}), and fails otherwise.
  */
@@ -186,6 +188,8 @@ public final class MySqlDdlReader
         final List<ParsedForeignKey> foreignKeys = new ArrayList<>();
         final List<ParsedCheck> checks = new ArrayList<>();
         String comment = "";
+        boolean view;
+        /** Null for a table, and for a view whose select is a {@link MySqlViewPlaceholder}. */
         @Nullable String viewDefinition;
         /** A plain projection's source table and its (source column, alias) pairs, when the view has no header. */
         @Nullable SchemaObject viewSource;
@@ -201,7 +205,7 @@ public final class MySqlDdlReader
 
         boolean isView()
         {
-            return viewDefinition != null;
+            return view;
         }
 
         String qualifiedName()
@@ -486,9 +490,12 @@ public final class MySqlDdlReader
             throw new MySqlDdlException(table.location() + ": " + e.getMessage(), e);
         }
         String select = statement.substring(head.selectStart());
-        // information_schema.VIEWS.VIEW_DEFINITION is the select; MySQLDatabase prefixes it with `create view <name> as`.
-        table.viewDefinition = "create view `" + table.name + "` as " + select;
         List<String> names = head.columns() != null ? head.columns() : selectAliases(select);
+        table.view = true;
+        if (names == null || !select.equals(MySqlViewPlaceholder.select(names))) {
+            // information_schema.VIEWS.VIEW_DEFINITION is the select; MySQLDatabase prefixes it with `create view <name> as`.
+            table.viewDefinition = "create view `" + table.name + "` as " + select;
+        }
 
         if (!header.isEmpty()) {
             for (int i = 0; i < header.size(); i++) {
@@ -689,7 +696,9 @@ public final class MySqlDdlReader
 
         private void addView(ParsedTable view)
         {
-            info.getViews().add(new View().withTableCatalog("").withTableSchema(view.schema).withTableName(view.name).withViewDefinition(view.viewDefinition));
+            if (view.viewDefinition != null) {
+                info.getViews().add(new View().withTableCatalog("").withTableSchema(view.schema).withTableName(view.name).withViewDefinition(view.viewDefinition));
+            }
             if (view.viewSource == null) {
                 for (int i = 0; i < view.columns.size(); i++) {
                     info.getColumns().add(column(view, view.columns.get(i), i + 1));

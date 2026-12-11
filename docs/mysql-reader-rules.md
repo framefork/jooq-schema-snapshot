@@ -64,7 +64,8 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 
 ## Views
 
-- A view's definition is `` create view `<name>` as <select> ``, the select as `information_schema.VIEWS` stores it, which qualifies every table with its schema. `SHOW CREATE VIEW` leaves out the view's own schema, so the dumper puts the `information_schema.VIEWS` text after `AS`.
+- A view whose select is the placeholder of the view mode `signatures` (``select NULL AS `id`, NULL AS `total` from DUAL where false``) has no definition, so jOOQ's class of it holds no SQL. MySQL prints no select in this form.
+- Any other view's definition is `` create view `<name>` as <select> ``, the select as `information_schema.VIEWS` stores it, which qualifies every table with its schema. `SHOW CREATE VIEW` leaves out the view's own schema, so the dumper puts the `information_schema.VIEWS` text after `AS`.
 - A view's column types are not in its DDL. The reader takes them from the view column header when there is one, and fails when the header's column names differ from the view's.
 - A view's column names are the ones in its column list (`` CREATE VIEW `app`.`v` (`x`,`y`) AS … ``), else the top-level aliases of its select. MySQL stores the column list apart from the select, so it is not in the view's definition.
 - Without a header, a plain projection of one table (`` select `app`.`orders`.`id` AS `id`, … from `app`.`orders` ``) takes the types of its table's columns, which must be among the files read. Three MySQL quirks apply: a view column over an `AUTO_INCREMENT` column reports `DEFAULT 0` and is no identity, a view column over a generated column is no generated column, and a view column reports the comment of the table column it selects.
@@ -84,7 +85,7 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 
 ## Loading the snapshot into a server
 
-The snapshot is ordered by name, not by foreign key dependencies, the way `mysqldump` orders tables. Load it with `SET FOREIGN_KEY_CHECKS = 0`, as a `mysqldump` file does. Tables come before routines and routines before views, because a view can call a function. MySQL's definition of a view leaves the schema out of a function call that has none, so a view loads with its own schema as the current database. A view over another view is ordered by name only, so a view that selects from a later view does not load in file order.
+The snapshot is ordered by name, not by foreign key dependencies, the way `mysqldump` orders tables. Load it with `SET FOREIGN_KEY_CHECKS = 0`, as a `mysqldump` file does. Tables come before routines and routines before views, because a view can call a function. MySQL's definition of a view leaves the schema out of a function call that has none, so a view with its SQL loads with its own schema as the current database. A view over another view is ordered by name only, so a view with its SQL does not load in file order when it selects from a later view. A placeholder select depends on nothing.
 
 ## Known gaps
 

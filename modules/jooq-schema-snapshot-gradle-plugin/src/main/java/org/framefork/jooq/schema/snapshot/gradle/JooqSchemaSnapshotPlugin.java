@@ -138,8 +138,8 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
         extension.getDatabase().getTestcontainers().getTmpfs().convention(true);
         extension.getDatabase().getJdbc().getAllowMigrations().convention(false);
         extension.getDump().getRoutines().convention(AbstractJooqSnapshotDatabaseTask.DEFAULT_DUMP_MODE);
-        extension.getDump().getViews().convention(AbstractJooqSnapshotDatabaseTask.DEFAULT_DUMP_MODE);
         extension.getDump().getViewColumnHeader().convention("always");
+        extension.getDump().getViews().convention(AbstractJooqSnapshotDatabaseTask.defaultViews(extension.getDump().getViewColumnHeader()));
         extension.getVerify().getAddToCheck().convention(true);
         extension.getVerify().getSkipWhenTestExcluded().convention(true);
         extension.getVerify().getReaderDriftCheck().convention(true);

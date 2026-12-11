@@ -32,6 +32,7 @@ public final class DumpOptions
 
     /**
      * Options with the default modes of {@link #routines()} and {@link #views()}; {@link #builder()} sets those too.
+     * With {@link ViewColumnHeader.Mode#NEVER}, the view mode is {@link DumpMode#FULL}.
      *
      * @param schemas the schemas to dump; empty means {@link SchemaDumper#defaultSchemas}
      * @param includes regular expressions matched against the whole {@code schema.object}; empty means every object of the schemas
@@ -42,12 +43,16 @@ public final class DumpOptions
      */
     public DumpOptions(List<String> schemas, List<String> includes, List<String> excludes, ViewColumnHeader.Mode viewColumnHeader, Map<String, String> dialectOptions)
     {
-        this(schemas, includes, excludes, DumpMode.SIGNATURES, DumpMode.SIGNATURES, viewColumnHeader, dialectOptions);
+        this(schemas, includes, excludes, DumpMode.SIGNATURES, defaultViews(viewColumnHeader), viewColumnHeader, dialectOptions);
     }
 
     private DumpOptions(List<String> schemas, List<String> includes, List<String> excludes, DumpMode routines, DumpMode views, ViewColumnHeader.Mode viewColumnHeader,
         Map<String, String> dialectOptions)
     {
+        if (views == DumpMode.SIGNATURES && viewColumnHeader == ViewColumnHeader.Mode.NEVER) {
+            throw new IllegalArgumentException("The view mode signatures needs the view column headers that the header mode never leaves out."
+                + " Use another header mode, or the view mode full or none");
+        }
         this.schemas = List.copyOf(schemas);
         this.includes = List.copyOf(includes);
         this.excludes = List.copyOf(excludes);
@@ -57,6 +62,12 @@ public final class DumpOptions
         this.dialectOptions = Collections.unmodifiableMap(new LinkedHashMap<>(dialectOptions));
         this.includePatterns = this.includes.stream().map(Pattern::compile).toList();
         this.excludePatterns = this.excludes.stream().map(Pattern::compile).toList();
+    }
+
+    /** Signatures, unless the header mode keeps their column types out of the dump. */
+    private static DumpMode defaultViews(ViewColumnHeader.Mode viewColumnHeader)
+    {
+        return viewColumnHeader == ViewColumnHeader.Mode.NEVER ? DumpMode.FULL : DumpMode.SIGNATURES;
     }
 
     /** Every object of the connection's default schemas, routines and views as signatures, a header above every view, no dialect options. */
@@ -94,13 +105,16 @@ public final class DumpOptions
         return routines;
     }
 
-    /** How much of the views and materialized views the dump holds. {@link DumpMode#SIGNATURES} by default. */
+    /**
+     * How much of the views and materialized views the dump holds. {@link DumpMode#SIGNATURES} by default, or {@link DumpMode#FULL} with
+     * {@link ViewColumnHeader.Mode#NEVER}.
+     */
     public DumpMode views()
     {
         return views;
     }
 
-    /** Which views get a {@link ViewColumnHeader}. */
+    /** Which views get a {@link ViewColumnHeader}. With the view mode {@link DumpMode#SIGNATURES}, all of them do. */
     public ViewColumnHeader.Mode viewColumnHeader()
     {
         return viewColumnHeader;
@@ -183,7 +197,7 @@ public final class DumpOptions
         private final List<String> includes = new ArrayList<>();
         private final List<String> excludes = new ArrayList<>();
         private DumpMode routines = DumpMode.SIGNATURES;
-        private DumpMode views = DumpMode.SIGNATURES;
+        private @Nullable DumpMode views;
         private ViewColumnHeader.Mode viewColumnHeader = ViewColumnHeader.Mode.ALWAYS;
         private final Map<String, String> dialectOptions = new LinkedHashMap<>();
 
@@ -254,9 +268,10 @@ public final class DumpOptions
             return this;
         }
 
+        /** @throws IllegalArgumentException when the view mode {@link DumpMode#SIGNATURES} was set together with {@link ViewColumnHeader.Mode#NEVER} */
         public DumpOptions build()
         {
-            return new DumpOptions(schemas, includes, excludes, routines, views, viewColumnHeader, dialectOptions);
+            return new DumpOptions(schemas, includes, excludes, routines, views != null ? views : defaultViews(viewColumnHeader), viewColumnHeader, dialectOptions);
         }
 
     }

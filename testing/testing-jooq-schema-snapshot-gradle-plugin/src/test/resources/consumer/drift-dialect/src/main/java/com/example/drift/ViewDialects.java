@@ -2,8 +2,13 @@ package com.example.drift;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.Collection;
 import java.util.List;
+import org.framefork.jooq.schema.snapshot.DumpMode;
+import org.framefork.jooq.schema.snapshot.DumpOptions;
+import org.framefork.jooq.schema.snapshot.SchemaDumper;
 import org.framefork.jooq.schema.snapshot.SnapshotReadResult;
 import org.framefork.jooq.schema.snapshot.SnapshotReader;
 import org.framefork.jooq.schema.snapshot.SnapshotStatement;
@@ -78,6 +83,19 @@ public class ViewDialects {
         public String id() { return "mysql-view-full-drift"; }
         public SnapshotReader reader() { return new FullDriftReader(); }
         public String snapshotDatabaseClass() { return FullDriftDatabase.class.getName(); }
+        public SchemaDumper dumper() { return new FullDumper(); }
+    }
+
+    /** MySQL's dumper, which here writes the SQL of views whatever the mode. */
+    public static class FullDumper implements SchemaDumper {
+
+        private final SchemaDumper mysql = new MySqlSnapshotDialect().dumper();
+
+        public String dump(Connection connection, DumpOptions options) throws SQLException {
+            return mysql.dump(connection, DumpOptions.builder().schemas(options.schemas()).excludes(options.excludes()).views(DumpMode.FULL).build());
+        }
+
+        public List<String> defaultSchemas(Connection connection) throws SQLException { return mysql.defaultSchemas(connection); }
     }
 
     public static class FullDriftReader extends EditingReader {

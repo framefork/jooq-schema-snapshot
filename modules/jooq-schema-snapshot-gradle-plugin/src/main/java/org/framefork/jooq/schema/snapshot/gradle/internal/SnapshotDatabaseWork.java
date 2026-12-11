@@ -52,6 +52,7 @@ final class SnapshotDatabaseWork
     private final Path rootDirectory;
     private final DumpMode routines;
     private final DumpMode views;
+    private final ViewColumnHeader.Mode viewColumnHeader;
 
     SnapshotDatabaseWork(DatabaseParameters parameters)
     {
@@ -60,6 +61,9 @@ final class SnapshotDatabaseWork
         this.rootDirectory = parameters.getRootDirectory().get().getAsFile().toPath();
         this.routines = DumpMode.fromId(parameters.getRoutines().get());
         this.views = DumpMode.fromId(parameters.getViews().get());
+        this.viewColumnHeader = ViewColumnHeader.Mode.fromId(parameters.getViewColumnHeader().get());
+        // Fails on modes that contradict each other, before a database starts.
+        DumpOptions.builder().views(views).viewColumnHeader(viewColumnHeader).build();
     }
 
     void export() throws Exception
@@ -246,7 +250,7 @@ final class SnapshotDatabaseWork
                 .excludes(parameters.getExcludes().get())
                 .routines(routines)
                 .views(views)
-                .viewColumnHeader(ViewColumnHeader.Mode.fromId(parameters.getViewColumnHeader().get()))
+                .viewColumnHeader(viewColumnHeader)
                 .dialectOptions(parameters.getDialectOptions().get())
                 .build();
             String content = dialect.dumper().dump(connection, options);

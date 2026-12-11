@@ -103,14 +103,14 @@ public final class ViewColumnHeader
 
     }
 
-    /** Which views a dumper writes a header above. */
+    /** Which views a dumper writes a header above. With the view mode {@link DumpMode#SIGNATURES} it writes one above every view. */
     public enum Mode
     {
         /** Every view. The default: the file states every view's column types for review. */
         ALWAYS("always"),
         /** Only the views whose column types the dialect's reader cannot derive from the select alone, which keeps the file shorter. */
         WHEN_NEEDED("when-needed"),
-        /** No view. The reader then fails on a view it cannot type, so this suits schemas without such views. */
+        /** No view. The reader then fails on a view it cannot type, so this suits schemas without such views. Contradicts {@link DumpMode#SIGNATURES} for views. */
         NEVER("never"),
         ;
 

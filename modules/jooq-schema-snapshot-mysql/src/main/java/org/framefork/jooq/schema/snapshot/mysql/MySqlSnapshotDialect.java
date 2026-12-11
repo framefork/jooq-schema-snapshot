@@ -90,4 +90,11 @@ public final class MySqlSnapshotDialect implements SnapshotDialect
     {
         return MySqlSchemaDumper.objectNames(connection, schemas);
     }
+
+    /** From {@code information_schema.TABLES}. */
+    @Override
+    public SortedSet<String> viewNames(Connection connection, List<String> schemas) throws SQLException
+    {
+        return MySqlSchemaDumper.viewNames(connection, schemas);
+    }
 }

@@ -9,11 +9,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.framefork.jooq.schema.snapshot.DumpMode;
@@ -131,7 +133,7 @@ abstract class MySqlDriftSuite
     void theReadersModelOfTheDumpEqualsJooqsModelOfTheLiveDatabase() throws Exception
     {
         for (ViewColumnHeader.Mode mode : List.of(ViewColumnHeader.Mode.ALWAYS, ViewColumnHeader.Mode.WHEN_NEEDED)) {
-            Path snapshot = dump(DumpOptions.builder().schemas(SCHEMAS).viewColumnHeader(mode).build(), "schema-" + mode.id() + ".sql");
+            Path snapshot = dump(DumpOptions.builder().schemas(SCHEMAS).views(DumpMode.FULL).viewColumnHeader(mode).build(), "schema-" + mode.id() + ".sql");
 
             assertModelsEqual(snapshot);
         }
@@ -140,7 +142,68 @@ abstract class MySqlDriftSuite
     @Test
     void theModelDoesNotDependOnWhetherTheDumpHoldsTheBodiesOfRoutines() throws Exception
     {
-        assertModelsEqual(dump(DumpOptions.builder().schemas(SCHEMAS).routines(DumpMode.FULL).build(), "full.sql"));
+        assertModelsEqual(dump(DumpOptions.builder().schemas(SCHEMAS).routines(DumpMode.FULL).views(DumpMode.FULL).build(), "full.sql"));
+    }
+
+    @Test
+    void theModelOfADumpWithoutTheSqlOfViewsEqualsTheLiveOneWithoutIt(@TempDir Path target) throws Exception
+    {
+        InformationSchema liveWithoutSources = liveModel(target, SCHEMAS);
+        liveWithoutSources.getViews().clear();
+
+        Path signatures = dump(DumpOptions.builder().schemas(SCHEMAS).build(), "view-signatures.sql");
+        assertThat(Files.readString(signatures)).contains("CREATE VIEW `app`.`order_totals` AS select NULL AS `order_id`, NULL AS `items`, NULL AS `total`, NULL AS `ordered_on` from DUAL where false;\n")
+            .doesNotContain("count(", "sum(", "SQL SECURITY DEFINER VIEW");
+        assertThat(dialect.reader().statements("schema.sql", Files.readString(signatures)).stream().filter(statement -> statement.text().contains("CREATE VIEW ")))
+            .hasSize(10).allMatch(statement -> ViewColumnHeader.isHeaderLine(statement.text()));
+        assertModelsEqual(signatures, liveWithoutSources);
+
+        String views = viewNames();
+        Path none = dump(DumpOptions.builder().schemas(SCHEMAS).views(DumpMode.NONE).build(), "view-none.sql");
+        assertThat(Files.readString(none)).doesNotContain("VIEW");
+        assertModelsEqual(none, liveModel(target.resolve("none"), SCHEMAS, views));
+    }
+
+    @Test
+    void theJavaGeneratedFromADumpWithoutTheSqlOfViewsEqualsTheLiveOneWithoutIt() throws Exception
+    {
+        Path signatures = dump(DumpOptions.builder().schemas(SCHEMAS).build(), "java-view-signatures.sql");
+        Path live = dir.resolve("java/live-signatures");
+        Configuration liveConfiguration = javaConfiguration(new Database().withName(dialect.liveDatabaseClass()), jdbc(), live);
+        liveConfiguration.getGenerator().getGenerate().setSourcesOnViews(false);
+        GenerationTool.generate(liveConfiguration);
+        Path reader = dir.resolve("java/reader-signatures");
+        Configuration readerConfiguration = javaConfiguration(snapshotDatabase(signatures), null, reader);
+        readerConfiguration.getGenerator().getGenerate().setSourcesOnViews(false);
+        GenerationTool.generate(readerConfiguration);
+        assertThat(SourceTreeDiff.compare(reader, live)).isEmpty();
+
+        // No placeholder reaches a class either when the configuration asks for the SQL of views.
+        Path readerWithSources = dir.resolve("java/reader-signatures-sources");
+        GenerationTool.generate(javaConfiguration(snapshotDatabase(signatures), null, readerWithSources));
+        assertThat(Files.readString(readerWithSources.resolve("com/example/jooq/app/tables/OrderTotals.java"))).doesNotContainIgnoringCase("DUAL", "create view");
+
+        Path none = dump(DumpOptions.builder().schemas(SCHEMAS).views(DumpMode.NONE).build(), "java-view-none.sql");
+        Path liveNone = dir.resolve("java/live-none");
+        Configuration liveNoneConfiguration = javaConfiguration(new Database().withName(dialect.liveDatabaseClass()), jdbc(), liveNone);
+        liveNoneConfiguration.getGenerator().getDatabase().setExcludes(viewNames());
+        GenerationTool.generate(liveNoneConfiguration);
+        Path readerNone = dir.resolve("java/reader-none");
+        GenerationTool.generate(javaConfiguration(snapshotDatabase(none), null, readerNone));
+        assertThat(SourceTreeDiff.compare(readerNone, liveNone)).isEmpty();
+    }
+
+    /** What the drift check excludes from the live side with the view mode none. */
+    private String viewNames() throws SQLException
+    {
+        try (Connection connection = root()) {
+            return dialect.viewNames(connection, SCHEMAS).stream().map(Pattern::quote).collect(Collectors.joining("|"));
+        }
+    }
+
+    private Database snapshotDatabase(Path snapshot)
+    {
+        return new Database().withName(dialect.snapshotDatabaseClass()).withProperties(new Property().withKey("scripts").withValue(snapshot.toString()));
     }
 
     @Test
@@ -250,11 +313,11 @@ abstract class MySqlDriftSuite
     {
         try (Connection connection = root(); Statement statement = connection.createStatement()) {
             statement.execute("CREATE USER 'reader'@'%' IDENTIFIED BY 'reader'");
-            statement.execute("GRANT SELECT, SHOW VIEW, EXECUTE ON `app`.* TO 'reader'@'%'");
+            statement.execute("GRANT SELECT, EXECUTE ON `app`.* TO 'reader'@'%'");
         }
         try (Connection connection = DriverManager.getConnection(container.getJdbcUrl(), "reader", "reader")) {
             DumpOptions.Builder options = DumpOptions.builder().schemas("app");
-            assertThat(dialect.dumper().dump(connection, options.build())).contains("CREATE FUNCTION `app`.`is_open`()");
+            assertThat(dialect.dumper().dump(connection, options.build())).contains("CREATE FUNCTION `app`.`is_open`()", "CREATE VIEW `app`.`order_totals` AS select NULL");
             assertThatThrownBy(() -> dialect.dumper().dump(connection, options.routines(DumpMode.FULL).build()))
                 .isInstanceOf(SQLException.class)
                 .hasMessageContaining("MySQL does not show this user the body of app.")
@@ -269,7 +332,7 @@ abstract class MySqlDriftSuite
     @Test
     void strippingTheTableOptionsDoesNotChangeTheReadersModel() throws Exception
     {
-        Path snapshot = dump(DumpOptions.builder().schemas(SCHEMAS).dialectOption(MySqlSchemaDumper.STRIP_TABLE_OPTIONS, "true").build(), "stripped.sql");
+        Path snapshot = dump(DumpOptions.builder().schemas(SCHEMAS).views(DumpMode.FULL).dialectOption(MySqlSchemaDumper.STRIP_TABLE_OPTIONS, "true").build(), "stripped.sql");
 
         assertThat(Files.readString(snapshot)).doesNotContain("ENGINE=", "DEFAULT CHARSET=", "COLLATE=utf8mb4_0900_ai_ci").contains("COLLATE utf8mb4_bin");
         assertModelsEqual(snapshot);
@@ -294,7 +357,7 @@ abstract class MySqlDriftSuite
 
         // With every view typed by its header, and with the plain projections typed by the reader from their tables.
         for (ViewColumnHeader.Mode mode : List.of(ViewColumnHeader.Mode.ALWAYS, ViewColumnHeader.Mode.WHEN_NEEDED)) {
-            Path snapshot = dump(DumpOptions.builder().schemas(SCHEMAS).viewColumnHeader(mode).build(), "java-" + mode.id() + ".sql");
+            Path snapshot = dump(DumpOptions.builder().schemas(SCHEMAS).views(DumpMode.FULL).viewColumnHeader(mode).build(), "java-" + mode.id() + ".sql");
             Path fromSnapshot = dir.resolve("java/reader-" + mode.id());
 
             // The snapshot side as a user of jOOQ's own codegen plugins configures it: the class name and the scripts property, no JDBC.
@@ -306,15 +369,15 @@ abstract class MySqlDriftSuite
     }
 
     @Test
-    void theDumpLoadsIntoAnEmptyServerAndDumpsBackToTheSameBytes() throws Exception
+    void theDumpLoadsIntoAnEmptyServer() throws Exception
     {
         try (JdbcDatabaseContainer<?> empty = newContainer()) {
             empty.start();
-            for (DumpMode routines : List.of(DumpMode.SIGNATURES, DumpMode.FULL)) {
+            for (DumpMode mode : List.of(DumpMode.SIGNATURES, DumpMode.FULL)) {
                 // The snapshot does not hold the SQL mode of a routine, so this routine's body does not load.
-                List<String> excludes = routines == DumpMode.FULL ? List.of("app\\.ansi") : List.of();
-                DumpOptions options = DumpOptions.builder().schemas(SCHEMAS).routines(routines).excludes(excludes).build();
-                String dumped = Files.readString(dump(options, "schema-" + routines.id() + ".sql"));
+                List<String> excludes = mode == DumpMode.FULL ? List.of("app\\.ansi") : List.of();
+                DumpOptions options = DumpOptions.builder().schemas(SCHEMAS).routines(mode).views(mode).excludes(excludes).build();
+                String dumped = Files.readString(dump(options, "schema-" + mode.id() + ".sql"));
 
                 try (Connection connection = testcontainers.privilegedConnection(empty); Statement statement = connection.createStatement()) {
                     // The snapshot orders tables by name, not by their foreign keys, so it loads as mysqldump output does: with the checks off.
@@ -330,7 +393,18 @@ abstract class MySqlDriftSuite
                             inCatalog.execute(sql(object));
                         }
                     }
-                    assertThat(dialect.dumper().dump(connection, options)).as("routines " + routines.id()).isEqualTo(dumped);
+                    if (mode == DumpMode.FULL) {
+                        assertThat(dialect.dumper().dump(connection, options)).isEqualTo(dumped);
+                        continue;
+                    }
+                    // A placeholder has no column types, so a view loaded from a signature has others.
+                    DumpOptions withoutViews = DumpOptions.builder().schemas(SCHEMAS).views(DumpMode.NONE).build();
+                    assertThat(dialect.dumper().dump(connection, withoutViews)).isEqualTo(Files.readString(dump(withoutViews, "without-views.sql")));
+                    for (String view : dialect.viewNames(connection, SCHEMAS)) {
+                        try (Statement select = connection.createStatement(); ResultSet rows = select.executeQuery("SELECT * FROM " + view)) {
+                            assertThat(rows.next()).as("rows of " + view).isFalse();
+                        }
+                    }
                 }
             }
         }
@@ -431,7 +505,7 @@ abstract class MySqlDriftSuite
     {
         String content;
         try (Connection connection = root()) {
-            content = dialect.dumper().dump(connection, DumpOptions.builder().schemas(SCHEMAS).viewColumnHeader(mode).build());
+            content = dialect.dumper().dump(connection, DumpOptions.builder().schemas(SCHEMAS).views(DumpMode.FULL).viewColumnHeader(mode).build());
         }
         return dialect.reader().statements("schema.sql", content).stream()
             .filter(statement -> statement.text().lines().anyMatch(ViewColumnHeader::isHeaderLine))
@@ -451,13 +525,18 @@ abstract class MySqlDriftSuite
     /** jOOQ's XMLGenerator on the live MySQLDatabase with neutral settings, the ENUM literals put back: the live side of the model comparison. */
     InformationSchema liveModel(Path target, List<String> schemas) throws Exception
     {
+        return liveModel(target, schemas, "");
+    }
+
+    private InformationSchema liveModel(Path target, List<String> schemas, String excludes) throws Exception
+    {
         GenerationTool.generate(new Configuration()
             .withLogging(Logging.WARN)
             .withOnError(OnError.FAIL)
             .withJdbc(jdbc())
             .withGenerator(new Generator()
                 .withName("org.jooq.codegen.XMLGenerator")
-                .withDatabase(new Database().withName(dialect.liveDatabaseClass()).withUnsignedTypes(true).withIncludes(".*").withSchemata(schemata(schemas)))
+                .withDatabase(new Database().withName(dialect.liveDatabaseClass()).withUnsignedTypes(true).withIncludes(".*").withExcludes(excludes).withSchemata(schemata(schemas)))
                 .withTarget(new Target().withPackageName("snapshot").withDirectory(target.toString()))));
         Path xml;
         try (Stream<Path> files = Files.walk(target)) {

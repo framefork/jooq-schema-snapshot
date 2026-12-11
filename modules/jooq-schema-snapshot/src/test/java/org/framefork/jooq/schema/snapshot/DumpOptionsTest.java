@@ -68,6 +68,18 @@ class DumpOptionsTest
     }
 
     @Test
+    void theHeaderModeNeverGivesFullViewsAndContradictsSignatures()
+    {
+        assertThat(DumpOptions.builder().viewColumnHeader(ViewColumnHeader.Mode.NEVER).build().views()).isEqualTo(DumpMode.FULL);
+        assertThat(new DumpOptions(List.of(), List.of(), List.of(), ViewColumnHeader.Mode.NEVER, Map.of()).views()).isEqualTo(DumpMode.FULL);
+        assertThat(DumpOptions.builder().viewColumnHeader(ViewColumnHeader.Mode.NEVER).views(DumpMode.NONE).build().views()).isEqualTo(DumpMode.NONE);
+        assertThat(DumpOptions.builder().viewColumnHeader(ViewColumnHeader.Mode.WHEN_NEEDED).build().views()).isEqualTo(DumpMode.SIGNATURES);
+        assertThatThrownBy(() -> DumpOptions.builder().views(DumpMode.SIGNATURES).viewColumnHeader(ViewColumnHeader.Mode.NEVER).build())
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("Use another header mode, or the view mode full or none");
+    }
+
+    @Test
     void readsTheModesFromTheirNamesInBuildScripts()
     {
         assertThat(DumpMode.values()).allSatisfy(mode -> assertThat(DumpMode.fromId(mode.id())).isEqualTo(mode));

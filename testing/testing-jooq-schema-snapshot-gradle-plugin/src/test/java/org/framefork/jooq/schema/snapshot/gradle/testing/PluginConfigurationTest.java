@@ -64,6 +64,24 @@ class PluginConfigurationTest
     }
 
     @Test
+    void viewSignaturesWithoutHeadersFailBeforeTheDatabaseIsOpened()
+    {
+        ConsumerBuild build = consumer("""
+            jooqSchemaSnapshot {
+                dialect = "mysql"
+                dump {
+                    views = "signatures"
+                    viewColumnHeader = "never"
+                }
+            }
+            """);
+
+        BuildResult result = build.buildAndFail("exportJooqSnapshot");
+
+        assertThat(result.getOutput()).contains("The view mode signatures needs the view column headers that the header mode never leaves out.").doesNotContain(" started in ");
+    }
+
+    @Test
     void bothSourcesFailWhileTheBuildScriptIsEvaluated()
     {
         ConsumerBuild build = consumer("""

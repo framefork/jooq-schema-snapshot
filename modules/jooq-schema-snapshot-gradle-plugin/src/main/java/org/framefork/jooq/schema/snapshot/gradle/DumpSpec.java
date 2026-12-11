@@ -20,12 +20,16 @@ public abstract class DumpSpec
      */
     public abstract Property<String> getRoutines();
 
-    /** How much of the views and materialized views the snapshot holds: {@code none}, {@code signatures} (the default) or {@code full}. */
+    /**
+     * How much of the views and materialized views the snapshot holds: {@code none}, {@code signatures} (the default) or {@code full}. With
+     * {@code signatures}, a placeholder stands for a view's SQL, and the generated class holds no SQL. The default is {@code full} when
+     * {@link #getViewColumnHeader()} is {@code never}.
+     */
     public abstract Property<String> getViews();
 
     /**
      * Which views get a view column header: {@code always} (the default), {@code when-needed} (only views the reader cannot type from the select
-     * alone) or {@code never}.
+     * alone) or {@code never}. With the view mode {@code signatures} every view gets one, and {@code never} fails.
      */
     public abstract Property<String> getViewColumnHeader();
 

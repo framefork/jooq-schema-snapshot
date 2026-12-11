@@ -253,6 +253,46 @@ class TestcontainersSourceTest
     }
 
     @Test
+    void viewsVerifyInEveryModeAndASnapshotOfAnotherModeIsStale()
+    {
+        ConsumerBuild build = flywayConsumer("mysql", "");
+        String script = build.read("build.gradle.kts");
+
+        build.write("build.gradle.kts", script.replace("dump {", "dump {\n                        views = \"none\""));
+        BuildResult none = build.buildAndFail("verifyJooqSnapshot");
+        assertThat(none.getOutput()).contains("  not produced any more: app.customer_totals, app.paid_orders\n").doesNotContain("The reader rules have drifted");
+        build.build("exportJooqSnapshot");
+        assertThat(build.read("src/main/jooq/schema.sql")).doesNotContain("VIEW");
+        build.build("verifyJooqSnapshot", "compileJava");
+        assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/tables/PaidOrders.java")).isFalse();
+
+        // The header mode never gives the view mode full. The reader types the plain projection; the other view needs a header.
+        build.write("build.gradle.kts", script.replace("excludes = listOf(", "viewColumnHeader = \"never\"\n                        excludes = listOf(\"app\\\\.customer_totals\", "));
+        build.build("exportJooqSnapshot");
+        assertThat(build.read("src/main/jooq/schema.sql")).contains("VIEW `app`.`paid_orders` AS select `app`.`orders`.`id` AS `id`").doesNotContain("-- @column");
+        build.build("verifyJooqSnapshot");
+
+        build.write("build.gradle.kts", script.replace("dump {", "dump {\n                        views = \"full\""));
+        build.build("exportJooqSnapshot");
+        assertThat(build.read("src/main/jooq/schema.sql")).isEqualTo(build.copy("schema-0.1.0.sql", "expected.sql").read("expected.sql"));
+        build.build("verifyJooqSnapshot");
+    }
+
+    @Test
+    void theSnapshotOfRelease010IsStaleAndTheMessageNamesItsViews()
+    {
+        ConsumerBuild build = flywayConsumer("mysql", "").copy("schema-0.1.0.sql", "src/main/jooq/schema.sql");
+
+        BuildResult result = build.buildAndFail("verifyJooqSnapshot");
+
+        assertThat(result.getOutput()).contains(
+            "The committed jOOQ schema snapshot does not match the schema the migrations produce.",
+            "  changed: app.customer_totals, app.paid_orders\n",
+            "Run:  ./gradlew :exportJooqSnapshot\n").doesNotContain("The reader rules have drifted");
+        build.build("exportJooqSnapshot", "verifyJooqSnapshot");
+    }
+
+    @Test
     void aChangedColumnOfAViewWithoutItsSqlFailsTheVerification()
     {
         BuildResult result = driftConsumer("mysql-view-signatures-drift").buildAndFail("verifyJooqSnapshot");
