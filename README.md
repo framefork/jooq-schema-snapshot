@@ -609,10 +609,11 @@ The library's own version starts at 0.x: the SPI and the per-dialect SQL forms m
 
 ### Upgrading from 0.1.0
 
-- **Views are in the snapshot without their SQL.** If the database has views, `verifyJooqSnapshot` reports the snapshot as stale and names them. Export it once. The generated view classes then no longer hold the SQL. Until the export, the generated code stays the same. To keep the SQL, set `dump { views = "full" }`, or `.views(DumpMode.FULL)` on the `DumpOptions` builder of the Java API.
-- **The header mode `when-needed` writes more headers**, above views whose column types the reader could get wrong without one, such as a `UNION` or a view with a `bit` column. Export the snapshot once.
+- **Views are in the snapshot without their SQL.** If the database has views, `verifyJooqSnapshot` reports the snapshot as stale and names them. Export it once. The generated view classes then no longer hold the SQL. Until the export, a snapshot from 0.1.0 generates the same view classes as before, unless the next entry applies to it. To keep the SQL, set `dump { views = "full" }`, or `.views(DumpMode.FULL)` on the `DumpOptions` builder of the Java API.
+- **The header mode `when-needed` writes more headers**, above views whose column types the reader could get wrong without one, such as a `UNION` or a view with a `bit` column. Export the snapshot once. Until then, the build fails if the snapshot has a view without a header that uses `UNION` or `STRAIGHT_JOIN`, because the reader cannot infer its column types.
 - **Functions and procedures are in the snapshot.** If the database has any that the dump's user can see, `verifyJooqSnapshot` reports the snapshot as stale. Export it once. jOOQ then generates their classes, unless your generator configuration leaves routines out. To keep them out of the snapshot, set `dump { routines = "none" }`.
-- **Some generated code changes**, to what jOOQ generates from the live database. The enum class of a column with a comment gets that comment. An invisible auto-increment column is no identity, and an invisible generated column is no generated column.
+- **Some generated code changes**, to what jOOQ generates from the live database. The enum class of a column with a comment gets that comment. An invisible auto-increment column is no identity, and an invisible generated column is no generated column. A column comment that holds text like `/*!80023 INVISIBLE */` keeps that text.
+- **No view keeps its definer.** In the view mode `full`, a snapshot from 0.1.0 is stale if it has a view definer whose user name is empty or holds a backtick. Export it once.
 - **`SnapshotObject.Kind` has new constants**: `SCHEMA`, `FUNCTION` and `PROCEDURE`. A `switch` expression over it without a `default` needs branches for them.
 
 ## Adding a dialect
