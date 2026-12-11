@@ -33,7 +33,7 @@ CREATE PROCEDURE `app`.`close_order`(a int /* ) the order's ' */, -- ) id
   b int) SELECT a
 //
 -- A function and a procedure of one name, in both schemas.
-CREATE FUNCTION `app`.`recalculate`(a int) RETURNS int DETERMINISTIC COMMENT 'the function' RETURN a
+CREATE FUNCTION `app`.`recalculate`(a int) RETURNS int DETERMINISTIC COMMENT 'the\tfunction\r\n in  lines\n' RETURN a
 //
 CREATE PROCEDURE `app`.`recalculate`(a int, b int) COMMENT 'the procedure' SELECT a
 //

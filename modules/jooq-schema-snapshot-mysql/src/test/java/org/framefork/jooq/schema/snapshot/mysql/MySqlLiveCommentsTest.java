@@ -18,6 +18,16 @@ class MySqlLiveCommentsTest
     }
 
     @Test
+    void aCommentGetsItsTabsAndLineBreaksBack()
+    {
+        assertThat(MySqlLiveComments.restored("a b", "a\tb")).isEqualTo("a\tb");
+        assertThat(MySqlLiveComments.restored("a    b", "a\tb")).isEqualTo("a\tb");
+        assertThat(MySqlLiveComments.restored("a\nb", "a\r\nb\r")).isEqualTo("a\r\nb\r");
+        assertThat(MySqlLiveComments.restored("ab", "a\tb")).isNull();
+        assertThat(MySqlLiveComments.restored("a\tc", "a\tb")).isNull();
+    }
+
+    @Test
     void anyOtherCommentIsLeftAsJooqExportedIt()
     {
         assertThat(MySqlLiveComments.restored("x", "x")).isNull();

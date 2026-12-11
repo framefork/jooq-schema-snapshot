@@ -69,7 +69,7 @@ CREATE TABLE `app`.`sites` (
   `scan` longblob,
   `anywhere` geometry DEFAULT NULL,
   `position` point NOT NULL /*!80003 SRID 4326 */,
-  `fence` linestring DEFAULT NULL COMMENT 'around it',
+  `fence` linestring DEFAULT NULL COMMENT 'around\t\r\nit\r',
   `area` polygon DEFAULT NULL,
   `gates` multipoint DEFAULT NULL,
   `roads` multilinestring DEFAULT NULL,
@@ -77,7 +77,7 @@ CREATE TABLE `app`.`sites` (
   `everything` geomcollection DEFAULT NULL,
   PRIMARY KEY (`id`),
   SPATIAL KEY `sites_position` (`position`)
-) ENGINE=InnoDB;
+) ENGINE=InnoDB COMMENT='a\tsite\r\nin  two lines\n\n';
 
 CREATE VIEW `app`.`site_list` AS SELECT * FROM `app`.`sites`;
 
