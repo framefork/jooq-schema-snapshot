@@ -138,6 +138,51 @@ class TestcontainersSourceTest
     }
 
     @Test
+    void routinesVerifyInEveryModeAndWhateverTheGeneratorConfigurationSaysOfThem()
+    {
+        ConsumerBuild build = routineConsumer();
+
+        // Signatures, with the routine classes generated.
+        build.build("exportJooqSnapshot");
+        assertThat(build.read("src/main/jooq/schema.sql")).contains("CREATE FUNCTION `app`.`discount`(\n  `rate` decimal(5,2)\n)", "CREATE PROCEDURE `app`.`close_order`(")
+            .doesNotContain("rate * 2", "closing");
+        build.build("verifyJooqSnapshot", "compileJava");
+        assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/routines/Discount.java")).isTrue();
+        assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/routines/CloseOrder.java")).isTrue();
+
+        // The same snapshot with <routines>false</routines>, so without the classes.
+        build.copy("codegen.xml", "src/main/jooq/codegen.xml");
+        build.build("verifyJooqSnapshot", "compileJava");
+        assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/routines")).isFalse();
+    }
+
+    @Test
+    void theRoutineModeNoneKeepsRoutinesOutOfTheSnapshotAndTheGeneratedCode()
+    {
+        ConsumerBuild build = routineConsumer();
+        build.write("build.gradle.kts", build.read("build.gradle.kts").replace("dump {", "dump {\n                        routines = \"none\""));
+
+        build.build("exportJooqSnapshot");
+        assertThat(build.read("src/main/jooq/schema.sql")).doesNotContain("CREATE FUNCTION", "CREATE PROCEDURE").contains("CREATE TABLE `app`.`discount`");
+        build.build("verifyJooqSnapshot", "compileJava");
+
+        assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/routines")).isFalse();
+        // A table that shares its name with a routine stays.
+        assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/tables/Discount.java")).isTrue();
+    }
+
+    @Test
+    void theRoutineModeFullVerifiesToo()
+    {
+        ConsumerBuild build = routineConsumer();
+        build.write("build.gradle.kts", build.read("build.gradle.kts").replace("dump {", "dump {\n                        routines = \"full\""));
+
+        build.build("exportJooqSnapshot");
+        assertThat(build.read("src/main/jooq/schema.sql")).contains("DELIMITER ;;\n", "rate * 2", "'closing;'").doesNotContain("DEFINER=");
+        build.build("verifyJooqSnapshot");
+    }
+
+    @Test
     void aReaderModelDriftFailsTheVerification()
     {
         ConsumerBuild build = driftConsumer("mysql-model-drift");
@@ -225,6 +270,29 @@ class TestcontainersSourceTest
 
         assertThat(result.getOutput()).contains("The reader rules have drifted.", "  model: app.customer_totals, app.paid_orders\n",
             "  generated Java: com/example/jooq/tables/CustomerTotals.java, com/example/jooq/tables/PaidOrders.java\n");
+    }
+
+    /** A consumer whose migrations create a function and a procedure, and whose generator configuration leaves them to jOOQ's default. */
+    private ConsumerBuild routineConsumer()
+    {
+        ConsumerBuild build = flywayConsumer("mysql", "");
+        // MySQL lets a user without SUPER create a function while binary logging is on only with this flag.
+        build.write("build.gradle.kts", build.read("build.gradle.kts").replace("databaseName = \"app\"", "databaseName = \"app\"\n            command = listOf(\"--log-bin-trust-function-creators=1\")"));
+        build.write("src/main/jooq/codegen.xml", build.read("src/main/jooq/codegen.xml").replace("<routines>false</routines>", ""));
+        return build.write("src/main/resources/db/migration/V2__routines.sql", """
+            CREATE TABLE discount (
+              rate decimal(5,2) NOT NULL
+            );
+
+            CREATE FUNCTION discount(rate decimal(5,2)) RETURNS decimal(12,4) DETERMINISTIC RETURN rate * 2;
+
+            DELIMITER //
+            CREATE PROCEDURE close_order(IN order_id bigint unsigned, OUT note varchar(20))
+            BEGIN
+              SET note = 'closing;';
+            END//
+            DELIMITER ;
+            """);
     }
 
     /** A dialect from the consumer's own tooling: no default coordinates, so the build adds the dialect, the driver, Testcontainers and Flyway. */

@@ -23,6 +23,7 @@ import java.util.stream.Stream;
 import org.framefork.jooq.schema.snapshot.SnapshotReadResult;
 import org.framefork.jooq.schema.snapshot.SnapshotStatement;
 import org.framefork.jooq.schema.snapshot.ViewColumnHeader;
+import org.framefork.jooq.schema.snapshot.mysql.MySqlRoutineReader.ParsedRoutine;
 import org.jooq.util.xml.jaxb.CheckConstraint;
 import org.jooq.util.xml.jaxb.Column;
 import org.jooq.util.xml.jaxb.ForeignKeyRule;
@@ -41,18 +42,19 @@ import org.jooq.util.xml.jaxb.View;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Reads MySQL 8 schema files, {@code SHOW CREATE TABLE} and {@code SHOW CREATE VIEW} statements, into jOOQ's information_schema model,
- * the one jOOQ's XMLDatabase generates code from. The model equals what jOOQ's XMLGenerator exports
+ * Reads MySQL 8 schema files, {@code SHOW CREATE TABLE} and {@code SHOW CREATE VIEW} statements and the functions and procedures of a dump, into
+ * jOOQ's information_schema model, the one jOOQ's XMLDatabase generates code from. The model equals what jOOQ's XMLGenerator exports
  * from the live database through MySQLDatabase (with the ENUM columns written as {@link MySqlSnapshotDatabase} reads them), so code
  * generated from it equals code generated from the database, without one.
  *
  * <p>It reads only MySQL's own canonical output, as {@link MySqlSchemaDumper} writes it: one table element per line, backticked
  * identifiers, lower-case types, quoted defaults. Anything else fails with a {@link MySqlDdlException} naming the file and line, so a
- * construct the reader does not know fails the build instead of generating something wrong.
+ * construct the reader does not know fails the build instead of generating something wrong. Of a function or procedure, it reads the
+ * parameters, the return type and the comment, and skips everything behind them.
  *
- * <p>A file holds any number of statements, each ending with {@code ;} at the end of a line. Each object's schema comes from its
- * qualified name ({@code CREATE TABLE `s`.`t`}), else from the last {@code USE `s`;} in the file, else from a file name
- * {@code <schema>.<object>.sql}. Supported types: the integer types,
+ * <p>A file holds any number of statements, each ending with {@code ;} at the end of a line or standing in a {@code DELIMITER} block.
+ * Each object's schema comes from its qualified name ({@code CREATE TABLE `s`.`t`}), else from the last {@code USE `s`;} in the file,
+ * else from a file name {@code <schema>.<object>.sql}. Supported types of a column: the integer types,
  * {@code decimal}, {@code double}, {@code float}, {@code bit}, {@code date}, {@code datetime}, {@code timestamp}, {@code time},
  * {@code char}, {@code varchar}, {@code binary}, {@code varbinary}, {@code text}, {@code mediumtext}, {@code longtext},
  * {@code longblob}, {@code json} and {@code enum}.
@@ -107,10 +109,11 @@ public final class MySqlDdlReader
             }
         }
         List<ParsedTable> tables = new ArrayList<>();
+        List<ParsedRoutine> routines = new ArrayList<>();
         for (Path file : files.stream().sorted(Comparator.comparing(file -> file.getFileName().toString())).toList()) {
-            tables.addAll(parseFile(file.getFileName().toString(), Files.readString(file, StandardCharsets.UTF_8)));
+            parseFile(file.getFileName().toString(), Files.readString(file, StandardCharsets.UTF_8), tables, routines);
         }
-        return new ModelBuilder(tables).build();
+        return new ModelBuilder(tables, routines).build();
     }
 
     /**
@@ -212,25 +215,30 @@ public final class MySqlDdlReader
         }
     }
 
-    private static List<ParsedTable> parseFile(String fileName, String content)
+    /** Parses the file's objects into {@code tables}, which takes the views as well, and {@code routines}. */
+    private static void parseFile(String fileName, String content, List<ParsedTable> tables, List<ParsedRoutine> routines)
     {
-        List<ParsedTable> tables = new ArrayList<>();
         for (MySqlStatementSplitter.RawStatement raw : MySqlStatementSplitter.split(fileName, content)) {
             if (raw.statement().schema() == null) {
                 continue;
             }
+            boolean isTable = raw.sql().startsWith("CREATE TABLE ");
+            boolean isRoutine = MySqlRoutineReader.isRoutine(raw.sql());
+            if ((isTable || isRoutine) && !raw.header().isEmpty()) {
+                throw new MySqlDdlException(fileName + ":" + raw.headerLines().getFirst() + ": a " + ViewColumnHeader.MARKER.strip() + " header belongs only above a CREATE VIEW");
+            }
+            if (isRoutine) {
+                routines.add(MySqlRoutineReader.parse(fileName + ":" + raw.sqlLine(), raw.statement().schema(), raw.statement().name(), raw.sql()));
+                continue;
+            }
             ParsedTable table = new ParsedTable(fileName, raw.sqlLine(), raw.statement().schema(), raw.statement().name());
-            if (raw.sql().startsWith("CREATE TABLE ")) {
-                if (!raw.header().isEmpty()) {
-                    throw new MySqlDdlException(fileName + ":" + raw.headerLines().getFirst() + ": a " + ViewColumnHeader.MARKER.strip() + " header belongs only above a CREATE VIEW");
-                }
+            if (isTable) {
                 parseTable(table, raw.sql(), raw.sqlLine() - 1);
             } else {
                 parseView(table, raw.sql(), raw.header(), raw.headerLines());
             }
             tables.add(table);
         }
-        return tables;
     }
 
     private static void parseTable(ParsedTable table, String statement, int firstLineIndex)
@@ -647,13 +655,15 @@ public final class MySqlDdlReader
     {
 
         private final List<ParsedTable> tables;
+        private final List<ParsedRoutine> routines;
         private final Map<SchemaObject, ParsedTable> byName;
         private final List<String> warnings = new ArrayList<>();
         private final InformationSchema info = new InformationSchema();
 
-        ModelBuilder(List<ParsedTable> tables)
+        ModelBuilder(List<ParsedTable> tables, List<ParsedRoutine> routines)
         {
             this.tables = tables;
+            this.routines = routines;
             this.byName = tables.stream().collect(Collectors.toMap(t -> new SchemaObject(t.schema, t.name), Function.identity(), (a, b) -> {
                 throw new MySqlDdlException(a.qualifiedName() + " is defined twice: " + a.location() + " and " + b.location());
             }));
@@ -661,7 +671,7 @@ public final class MySqlDdlReader
 
         SnapshotReadResult build()
         {
-            for (String schema : tables.stream().map(t -> t.schema).collect(Collectors.toCollection(TreeSet::new))) {
+            for (String schema : Stream.concat(tables.stream().map(t -> t.schema), routines.stream().map(ParsedRoutine::schema)).collect(Collectors.toCollection(TreeSet::new))) {
                 info.getSchemata().add(new Schema().withCatalogName("").withSchemaName(schema).withComment(""));
             }
             for (ParsedTable table : tables) {
@@ -673,6 +683,7 @@ public final class MySqlDdlReader
                     addTable(table);
                 }
             }
+            MySqlRoutineReader.addTo(info, routines);
             return new SnapshotReadResult(info, warnings);
         }
 

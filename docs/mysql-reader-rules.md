@@ -1,6 +1,6 @@
 # MySQL reader rules
 
-`MySqlDdlReader` does not parse SQL in general. It reads MySQL's own canonical `SHOW CREATE TABLE` and `SHOW CREATE VIEW` output, as `MySqlSchemaDumper` writes it, and builds jOOQ's information_schema model from it. The model must equal what jOOQ's `XMLGenerator` exports from the live database through `MySQLDatabase`, so that the generated Java is the same as when jOOQ reads the database itself.
+`MySqlDdlReader` does not parse SQL in general. It reads MySQL's own canonical `SHOW CREATE TABLE` and `SHOW CREATE VIEW` output and the headers of functions and procedures, as `MySqlSchemaDumper` writes them, and builds jOOQ's information_schema model from it. The model must equal what jOOQ's `XMLGenerator` exports from the live database through `MySQLDatabase`, so that the generated Java is the same as when jOOQ reads the database itself.
 
 What the reader encodes is therefore not a grammar but two sets of facts:
 
@@ -11,7 +11,7 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 
 ## Input
 
-- A file holds any number of statements. A statement ends with `;` at the end of a line.
+- A file holds any number of statements. A statement ends with `;` at the end of a line. A routine with a body stands in a `DELIMITER` block instead. The first line that holds only the delimiter ends it, and `DELIMITER ;` has to follow. The dumper picks a delimiter that is nowhere in the statement.
 - An object's schema comes from its qualified name (`` CREATE TABLE `app`.`orders` ``), else from the last `` USE `app`; `` in the file, else from a file name `<schema>.<object>.sql`. The dumper always qualifies names, so each statement stands alone.
 - Comment lines above a statement are kept with it. Lines starting with the view column header marker (`-- @column `) belong to the `CREATE VIEW` below them; above anything else they fail.
 - CRLF line ends read like LF, for checkouts with `core.autocrlf`.
@@ -71,13 +71,25 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 - Any other view without a header fails, and the message names the header lines to add and the `information_schema.COLUMNS` query that gives them.
 - The header payload is MySQL's own column definition, built from `information_schema.COLUMNS` (`COLUMN_TYPE`, `IS_NULLABLE`, `COLUMN_DEFAULT`, `COLUMN_COMMENT`), so the reader reads it with the same column parser as a table's columns.
 
+## Functions and procedures
+
+- The reader reads a routine's parameters, return type and comment, and nothing behind them. Any other clause in their place fails.
+- The dumper builds the header from `information_schema.ROUTINES` and `PARAMETERS`, because `SHOW CREATE` repeats the parameter list as its author typed it. A body, for the routine mode `full`, comes from `SHOW CREATE`: `ROUTINES.ROUTINE_DEFINITION` loses the escapes in string literals.
+- MySQL allows a function and a procedure of one name. Their specific names are then `<name>__FUNCTION` and `<name>__PROCEDURE`, and jOOQ adds the type to the names of their classes. The open-source `XMLDatabase` would number them, so `MySqlSnapshotDatabase` reads the routines itself.
+- Routines are sorted by schema, then by name in MySQL's collation, which ignores case and accents and puts `_` behind the letters, then functions before procedures. The generated `Routines` class keeps that order.
+- `MySQLRoutineDefinition` removes every `@` from a parameter's name.
+- A parameter's type is not a column's. Its `data_type` has `unsigned` but no display width, so `tinyint(1)` is `tinyint`. An enum or a set is the bare type, and jOOQ generates a string from it. A date or time type has no precision. `float(p,s)` and `double(p,s)` have p and s.
+- The supported types of a parameter are every type MySQL has, more than those of a column.
+- The dumper adds the character set and collation to a type, unless they are the default of every schema in the dump. A type without them takes the default of the database that is current when the routine is created, so load the snapshot with one of its schemas as the current database. The reader reads past them.
+
 ## Loading the snapshot into a server
 
-The snapshot is ordered by name, not by foreign key dependencies, the way `mysqldump` orders tables. Load it with `SET FOREIGN_KEY_CHECKS = 0`, as a `mysqldump` file does. Tables come before views, and a view over another view is ordered by name only, so a view that selects from a later view does not load in file order.
+The snapshot is ordered by name, not by foreign key dependencies, the way `mysqldump` orders tables. Load it with `SET FOREIGN_KEY_CHECKS = 0`, as a `mysqldump` file does. Tables come before routines and routines before views, because a view can call a function. MySQL's definition of a view leaves the schema out of a function call that has none, so a view loads with its own schema as the current database. A view over another view is ordered by name only, so a view that selects from a later view does not load in file order.
 
 ## Known gaps
 
-- Routines, triggers and events are not read; jOOQ's generated table code does not need them, and the dumper does not write them.
+- Triggers and events are not read, and the dumper does not write them; jOOQ generates nothing from them.
+- A literal of an enum or set parameter with a character outside the Basic Multilingual Plane, such as an emoji, comes out as `?`: `information_schema` reports it so. The generated code does not hold the literals.
 - Partitioning and table options other than the comment are read past.
 - Reading `XMLGenerator`'s XML back trims every string of the live model, not only comments. The drift check puts back only the comments' spaces, so a column default or a generation expression that starts or ends with whitespace still shows as a false difference in the model comparison; the generated Java comparison is not affected.
 - The reader copies jOOQ's and MySQL's behavior, not MySQL's semantics. When either changes, the drift check fails, and the rule has to follow.

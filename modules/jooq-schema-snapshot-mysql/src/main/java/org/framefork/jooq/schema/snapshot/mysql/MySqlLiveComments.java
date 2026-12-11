@@ -10,11 +10,12 @@ import java.util.Map;
 import java.util.Objects;
 import org.jooq.util.xml.jaxb.Column;
 import org.jooq.util.xml.jaxb.InformationSchema;
+import org.jooq.util.xml.jaxb.Routine;
 import org.jooq.util.xml.jaxb.Table;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Puts back the leading and trailing whitespace of table and column comments in an information_schema model that jOOQ's XMLGenerator exported
+ * Puts back the leading and trailing whitespace of table, column and routine comments in an information_schema model that jOOQ's XMLGenerator exported
  * from a live MySQL. MySQLDatabase reads the comments verbatim and XMLGenerator writes them verbatim, but jOOQ's {@code MiniJAXB.unmarshal} reads
  * every comment back through {@code StringAdapter}, which calls {@link String#trim()}. The generated Java keeps the whitespace, and so does
  * {@link MySqlDdlReader}; this makes the live model keep it too.
@@ -29,11 +30,12 @@ public final class MySqlLiveComments
     {
     }
 
-    /** Reads the table and column comments of the model's schemas from {@code connection} and restores their whitespace in place. */
+    /** Reads the table, column and routine comments of the model's schemas from {@code connection} and restores their whitespace in place. */
     public static void restoreWhitespace(InformationSchema info, Connection connection) throws SQLException
     {
         Map<List<String>, String> tableComments = new HashMap<>();
         Map<List<String>, String> columnComments = new HashMap<>();
+        Map<List<String>, String> routineComments = new HashMap<>();
         for (var schema : info.getSchemata()) {
             String name = schema.getSchemaName();
             // MySQLDatabase reads no comment of a view; information_schema reports the word VIEW for it.
@@ -55,6 +57,15 @@ public final class MySqlLiveComments
                     }
                 }
             }
+            try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT ROUTINE_NAME, ROUTINE_TYPE, ROUTINE_COMMENT FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ?")) {
+                statement.setString(1, name);
+                try (ResultSet rs = statement.executeQuery()) {
+                    while (rs.next()) {
+                        routineComments.put(List.of(name, rs.getString(1), rs.getString(2)), Objects.requireNonNullElse(rs.getString(3), ""));
+                    }
+                }
+            }
         }
         for (Table table : info.getTables()) {
             String restored = restored(table.getComment(), tableComments.get(List.of(table.getTableSchema(), table.getTableName())));
@@ -66,6 +77,12 @@ public final class MySqlLiveComments
             String restored = restored(column.getComment(), columnComments.get(List.of(column.getTableSchema(), column.getTableName(), column.getColumnName())));
             if (restored != null) {
                 column.setComment(restored);
+            }
+        }
+        for (Routine routine : info.getRoutines()) {
+            String restored = restored(routine.getComment(), routineComments.get(List.of(routine.getRoutineSchema(), routine.getRoutineName(), routine.getRoutineType().name())));
+            if (restored != null) {
+                routine.setComment(restored);
             }
         }
     }

@@ -8,12 +8,15 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import org.framefork.jooq.schema.snapshot.DumpMode;
 import org.framefork.jooq.schema.snapshot.DumpOptions;
 import org.framefork.jooq.schema.snapshot.SnapshotDialect;
 import org.framefork.jooq.schema.snapshot.SnapshotDialects;
@@ -58,7 +61,7 @@ abstract class MySqlDriftSuite
 
     private static final List<String> SCHEMAS = List.of("app", "app_reporting");
 
-    private final SnapshotDialect dialect = SnapshotDialects.find("mysql");
+    final SnapshotDialect dialect = SnapshotDialects.find("mysql");
     private final DialectTestcontainers testcontainers = DialectTestcontainersLookup.find("mysql");
 
     private JdbcDatabaseContainer<?> container;
@@ -73,10 +76,7 @@ abstract class MySqlDriftSuite
     @BeforeAll
     void startTheDatabaseWithTheFixture(@TempDir Path liveDir) throws Exception
     {
-        container = testcontainers.create(DockerImageName.parse(image()));
-        container.withDatabaseName("app");
-        container.withTmpFs(Map.of(testcontainers.dataDirectory(), "rw"));
-        container.withLabel("purpose", "jooq-schema-snapshot-drift-suite");
+        container = newContainer();
         container.start();
         try (Connection connection = root(); Statement statement = connection.createStatement()) {
             statement.execute("CREATE DATABASE `app_reporting`");
@@ -87,8 +87,29 @@ abstract class MySqlDriftSuite
                     statement.execute(withoutComments);
                 }
             }
+            String routines = new String(getClass().getResourceAsStream("/fixture/routines.sql").readAllBytes(), StandardCharsets.UTF_8);
+            for (String sql : routines.split("\n//\n")) {
+                String withoutComments = sql.lines().dropWhile(line -> line.startsWith("--") || line.isEmpty()).collect(Collectors.joining("\n"));
+                if (withoutComments.isEmpty()) {
+                    continue;
+                }
+                // A view resolves an unqualified function in the connection's current database.
+                connection.setCatalog(withoutComments.startsWith("CREATE VIEW `app_reporting`") ? "app_reporting" : "app");
+                try (Statement inCatalog = connection.createStatement()) {
+                    inCatalog.execute(withoutComments);
+                }
+            }
         }
-        liveModel = liveModel(liveDir);
+        liveModel = liveModel(liveDir, SCHEMAS);
+    }
+
+    private JdbcDatabaseContainer<?> newContainer()
+    {
+        JdbcDatabaseContainer<?> result = testcontainers.create(DockerImageName.parse(image()));
+        result.withDatabaseName("app");
+        result.withTmpFs(Map.of(testcontainers.dataDirectory(), "rw"));
+        result.withLabel("purpose", "jooq-schema-snapshot-drift-suite");
+        return result;
     }
 
     @AfterAll
@@ -117,6 +138,135 @@ abstract class MySqlDriftSuite
     }
 
     @Test
+    void theModelDoesNotDependOnWhetherTheDumpHoldsTheBodiesOfRoutines() throws Exception
+    {
+        assertModelsEqual(dump(DumpOptions.builder().schemas(SCHEMAS).routines(DumpMode.FULL).build(), "full.sql"));
+    }
+
+    @Test
+    void theRoutineModeDecidesWhatTheDumpHoldsOfTheRoutines() throws Exception
+    {
+        String signatures = Files.readString(dump(DumpOptions.builder().schemas(SCHEMAS).build(), "signatures.sql"));
+        assertThat(signatures).contains("""
+            CREATE PROCEDURE `app`.`close_orders`(
+              IN `older_than` datetime(6),
+              OUT `closed` int unsigned,
+              INOUT `note` varchar(200),
+              OUT `state` enum('DONE','FAILED')
+            )
+                COMMENT ' closes the customer''s "old" orders; */ with \\\\ and ünïcode\\nin two lines '
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'The jOOQ schema snapshot holds only the signature of this procedure';
+            """, """
+            CREATE FUNCTION `app`.`is_open`() RETURNS tinyint(1)
+                NO SQL
+            RETURN (SELECT 1 UNION ALL SELECT 2);
+            """, "  IN `a_vcl` varchar(20) CHARACTER SET latin1 COLLATE latin1_bin,\n", "  IN `a_vc` varchar(50),\n");
+        // Every body is a stub.
+        assertThat(signatures).doesNotContain("DELIMITER", "BEGIN", "INVOKER", "concat(", "DEFINER=");
+        assertThat(signatures.split("The jOOQ schema snapshot holds only the signature of this procedure", -1)).hasSize(8);
+        assertThat(signatures.split("RETURN \\(SELECT 1 UNION ALL SELECT 2\\);", -1)).hasSize(13);
+
+        String full = Files.readString(dump(DumpOptions.builder().schemas(SCHEMAS).routines(DumpMode.FULL).build(), "full.sql"));
+        assertThat(full).contains("""
+                COMMENT ' closes the customer''s "old" orders; */ with \\\\ and ünïcode\\nin two lines '
+                MODIFIES SQL DATA
+                SQL SECURITY INVOKER
+            BEGIN
+              -- a comment; with a quote ' and
+              -- DELIMITER ;
+              DECLARE marker varchar(50) DEFAULT 'x;;';
+              IF note IS NULL THEN
+                SET note = 'it\\'s $$ // \\\\ ;', marker = _utf8mb4'a''b;
+            DELIMITER ;
+            ';
+              END IF;
+              /* a block; comment */
+              SET closed = 0, state = 'DONE';
+            END
+            $3$
+            DELIMITER ;
+            """, """
+            DELIMITER ;;
+            CREATE PROCEDURE `app`.`close_order`(
+              IN `a` int,
+              IN `b` int
+            )
+            SELECT a
+            ;;
+            DELIMITER ;
+            """);
+        assertThat(full).doesNotContain("DEFINER=", "The jOOQ schema snapshot", "UNION ALL");
+        assertThat(dialect.reader().statements("full.sql", full)).extracting(SnapshotStatement::qualifiedName)
+            .isEqualTo(dialect.reader().statements("signatures.sql", signatures).stream().map(SnapshotStatement::qualifiedName).toList());
+
+        String none = Files.readString(dump(DumpOptions.builder().schemas(SCHEMAS).routines(DumpMode.NONE).build(), "none.sql"));
+        assertThat(none).doesNotContain("CREATE FUNCTION", "CREATE PROCEDURE").contains("CREATE TABLE `app`.`orders`", "VIEW `app`.`order_labels`");
+    }
+
+    @Test
+    void aRoutineOfADatabaseLoadedFromSignaturesFails() throws Exception
+    {
+        Path snapshot = dump(DumpOptions.builder().schemas(SCHEMAS).build(), "stubs.sql");
+        List<SnapshotStatement> statements = dialect.reader().statements("stubs.sql", Files.readString(snapshot));
+        try (Connection connection = root(); Statement statement = connection.createStatement()) {
+            statement.execute("CREATE DATABASE `stubs`");
+            try {
+                for (SnapshotStatement object : statements) {
+                    if (object.text().startsWith("CREATE FUNCTION `app`.") || object.text().startsWith("CREATE PROCEDURE `app`.`recalculate`")) {
+                        statement.execute(sql(object).replaceFirst("`app`\\.", "`stubs`."));
+                    }
+                }
+                for (String call : List.of("recalculate(1)", "Order_Label(1)", "orderLabels()", "discount(1, 1)", "is_open()", "total_items()", "origin()", "seen_at()", "settings()", "orders()")) {
+                    assertThatThrownBy(() -> statement.executeQuery("SELECT `stubs`." + call)).as(call).isInstanceOf(SQLException.class).hasMessageContaining("Subquery returns more than 1 row");
+                }
+                assertThatThrownBy(() -> statement.execute("CALL `stubs`.`recalculate`(1, 2)")).isInstanceOf(SQLException.class).hasMessageContaining("only the signature");
+            } finally {
+                statement.execute("DROP DATABASE `stubs`");
+            }
+        }
+    }
+
+    @Test
+    void aRoutineNamesItsCharacterSetsWhenTheDumpedSchemasDifferInTheirDefault() throws Exception
+    {
+        try (Connection connection = root(); Statement statement = connection.createStatement()) {
+            statement.execute("CREATE DATABASE `legacy` CHARACTER SET latin1");
+            try {
+                statement.execute("CREATE FUNCTION `legacy`.`upper_name`(name varchar(20) CHARACTER SET latin1) RETURNS varchar(20) CHARACTER SET latin1 NO SQL RETURN upper(name)");
+
+                // Whatever schema is current when the routines are created, their types come out right.
+                assertThat(dialect.dumper().dump(connection, DumpOptions.builder().schemas("app", "legacy").build()))
+                    .contains("  `name` varchar(20) CHARACTER SET latin1 COLLATE latin1_swedish_ci\n) RETURNS varchar(20) CHARACTER SET latin1 COLLATE latin1_swedish_ci\n")
+                    .contains("  IN `a_vc` varchar(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci,\n");
+                assertThat(dialect.dumper().dump(connection, DumpOptions.builder().schemas("legacy").build())).contains("  `name` varchar(20)\n) RETURNS varchar(20)\n");
+            } finally {
+                statement.execute("DROP DATABASE `legacy`");
+            }
+        }
+    }
+
+    @Test
+    void aUserWhoMayNotSeeBodiesGetsSignaturesAndAnExplanationInsteadOfAFullDump() throws Exception
+    {
+        try (Connection connection = root(); Statement statement = connection.createStatement()) {
+            statement.execute("CREATE USER 'reader'@'%' IDENTIFIED BY 'reader'");
+            statement.execute("GRANT SELECT, SHOW VIEW, EXECUTE ON `app`.* TO 'reader'@'%'");
+        }
+        try (Connection connection = DriverManager.getConnection(container.getJdbcUrl(), "reader", "reader")) {
+            DumpOptions.Builder options = DumpOptions.builder().schemas("app");
+            assertThat(dialect.dumper().dump(connection, options.build())).contains("CREATE FUNCTION `app`.`is_open`()");
+            assertThatThrownBy(() -> dialect.dumper().dump(connection, options.routines(DumpMode.FULL).build()))
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("MySQL does not show this user the body of app.")
+                .hasMessageContaining("SHOW_ROUTINE");
+        } finally {
+            try (Connection connection = root(); Statement statement = connection.createStatement()) {
+                statement.execute("DROP USER 'reader'@'%'");
+            }
+        }
+    }
+
+    @Test
     void strippingTheTableOptionsDoesNotChangeTheReadersModel() throws Exception
     {
         Path snapshot = dump(DumpOptions.builder().schemas(SCHEMAS).dialectOption(MySqlSchemaDumper.STRIP_TABLE_OPTIONS, "true").build(), "stripped.sql");
@@ -133,7 +283,9 @@ abstract class MySqlDriftSuite
         try (Stream<Path> files = Files.walk(fromLive)) {
             assertThat(files.filter(Files::isRegularFile).map(file -> fromLive.relativize(file).toString().replace('\\', '/'))).contains(
                 "com/example/jooq/app/enums/OrdersStatus.java", "com/example/jooq/app/tables/ItemLines.java", "com/example/jooq/app/tables/OrderTotals.java",
-                "com/example/jooq/app_reporting/tables/DailySales.java", "com/example/jooq/app_reporting/tables/MonthlySales.java");
+                "com/example/jooq/app_reporting/tables/DailySales.java", "com/example/jooq/app_reporting/tables/MonthlySales.java",
+                "com/example/jooq/app/routines/CloseOrders.java", "com/example/jooq/app/routines/Recalculate_FUNCTION.java", "com/example/jooq/app/routines/Recalculate_PROCEDURE.java",
+                "com/example/jooq/app_reporting/routines/Recalculate.java");
         }
         // jOOQ generates the comments with their leading and trailing spaces, so the reader keeps them, and the live model of the drift check gets
         // back the spaces that reading XMLGenerator's XML trims.
@@ -156,40 +308,58 @@ abstract class MySqlDriftSuite
     @Test
     void theDumpLoadsIntoAnEmptyServerAndDumpsBackToTheSameBytes() throws Exception
     {
-        DumpOptions options = DumpOptions.builder().schemas(SCHEMAS).build();
-        Path snapshot = dump(options, "schema.sql");
-        String dumped = Files.readString(snapshot);
-        List<SnapshotStatement> statements = dialect.reader().statements("schema.sql", dumped);
-        assertThat(statements).extracting(SnapshotStatement::qualifiedName).containsExactly(
-            "app.customers", "app.events", "app.flyway_schema_history", "app.order_items", "app.orders", "app_reporting.daily_sales", "app_reporting.notes", "app.active_orders", "app.event_names", "app.item_lines", "app.item_prices", "app.order_totals",
-            "app_reporting.busy_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
+        try (JdbcDatabaseContainer<?> empty = newContainer()) {
+            empty.start();
+            for (DumpMode routines : List.of(DumpMode.SIGNATURES, DumpMode.FULL)) {
+                // The snapshot does not hold the SQL mode of a routine, so this routine's body does not load.
+                List<String> excludes = routines == DumpMode.FULL ? List.of("app\\.ansi") : List.of();
+                DumpOptions options = DumpOptions.builder().schemas(SCHEMAS).routines(routines).excludes(excludes).build();
+                String dumped = Files.readString(dump(options, "schema-" + routines.id() + ".sql"));
 
-        try (Connection connection = root(); Statement statement = connection.createStatement()) {
-            // The snapshot orders tables by name, not by their foreign keys, so it loads as mysqldump output does: with the checks off.
-            statement.execute("SET FOREIGN_KEY_CHECKS = 0");
-            for (String schema : SCHEMAS) {
-                statement.execute("DROP DATABASE `" + schema + "`");
-                statement.execute("CREATE DATABASE `" + schema + "`");
-            }
-            for (SnapshotStatement object : statements) {
-                String text = object.text().strip();
-                statement.execute(text.substring(0, text.length() - 1));
+                try (Connection connection = testcontainers.privilegedConnection(empty); Statement statement = connection.createStatement()) {
+                    // The snapshot orders tables by name, not by their foreign keys, so it loads as mysqldump output does: with the checks off.
+                    statement.execute("SET FOREIGN_KEY_CHECKS = 0");
+                    for (String schema : SCHEMAS) {
+                        statement.execute("DROP DATABASE IF EXISTS `" + schema + "`");
+                        statement.execute("CREATE DATABASE `" + schema + "`");
+                    }
+                    for (SnapshotStatement object : dialect.reader().statements("schema.sql", dumped)) {
+                        // MySQL's definition of a view leaves the schema out of a function it calls.
+                        connection.setCatalog(object.schema());
+                        try (Statement inCatalog = connection.createStatement()) {
+                            inCatalog.execute(sql(object));
+                        }
+                    }
+                    assertThat(dialect.dumper().dump(connection, options)).as("routines " + routines.id()).isEqualTo(dumped);
+                }
             }
         }
+    }
 
-        assertThat(Files.readString(dump(options, "reloaded.sql"))).isEqualTo(dumped);
+    @Test
+    void theDumpHoldsTheObjectsInLoadOrder() throws Exception
+    {
+        assertThat(objects(DumpOptions.builder().schemas(SCHEMAS).build())).containsExactly(
+            "app.customers", "app.events", "app.flyway_schema_history", "app.order_items", "app.orders", "app_reporting.daily_sales", "app_reporting.notes",
+            "app.Order_Label", "app.discount", "app.is_open", "app.orderLabels", "app.orders", "app.origin", "app.recalculate", "app.seen_at", "app.settings", "app.total_items",
+            "app_reporting.day_label", "app_reporting.day_labels",
+            "app.all_types", "app.ansi", "app.close_order", "app.close_orders", "app.it's a `proc`; žluť", "app.recalculate", "app_reporting.recalculate",
+            "app.active_orders", "app.event_names", "app.item_lines", "app.item_prices", "app.order_labels", "app.order_totals",
+            "app_reporting.busy_days", "app_reporting.labelled_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
     }
 
     @Test
     void theDumpOptionsSelectSchemasAndObjects() throws Exception
     {
-        assertThat(objects(DumpOptions.builder().build())).as("the connection's database")
-            .containsExactly("app.customers", "app.events", "app.flyway_schema_history", "app.order_items", "app.orders", "app.active_orders", "app.event_names", "app.item_lines", "app.item_prices", "app.order_totals");
-        assertThat(objects(DumpOptions.builder().schemas("app_reporting").build())).containsExactly("app_reporting.daily_sales", "app_reporting.notes", "app_reporting.busy_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
-        assertThat(objects(DumpOptions.builder().schemas(SCHEMAS).excludes("app\\.flyway_schema_history", "app_reporting\\..*").build()))
-            .containsExactly("app.customers", "app.events", "app.order_items", "app.orders", "app.active_orders", "app.event_names", "app.item_lines", "app.item_prices", "app.order_totals");
-        assertThat(objects(DumpOptions.builder().schemas(SCHEMAS).includes("app\\.order.*").excludes("app\\.order_totals").build()))
-            .containsExactly("app.order_items", "app.orders");
+        assertThat(objects(DumpOptions.builder().build())).as("the connection's database").isNotEmpty().allMatch(name -> name.startsWith("app."));
+        assertThat(objects(DumpOptions.builder().schemas("app_reporting").build())).containsExactly("app_reporting.daily_sales", "app_reporting.notes",
+            "app_reporting.day_label", "app_reporting.day_labels", "app_reporting.recalculate",
+            "app_reporting.busy_days", "app_reporting.labelled_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
+        assertThat(objects(DumpOptions.builder().schemas(SCHEMAS).excludes("app\\.flyway_schema_history", "app_reporting\\..*").routines(DumpMode.NONE).build()))
+            .containsExactly("app.customers", "app.events", "app.order_items", "app.orders", "app.active_orders", "app.event_names", "app.item_lines", "app.item_prices", "app.order_labels", "app.order_totals");
+        // A pattern selects the table, the function and the procedure of one name alike.
+        assertThat(objects(DumpOptions.builder().schemas(SCHEMAS).includes("app\\.(order.*|recalculate)").excludes("app\\.(order_totals|orderLabels)").build()))
+            .containsExactly("app.order_items", "app.orders", "app.orders", "app.recalculate", "app.recalculate", "app.order_labels");
     }
 
     @Test
@@ -203,21 +373,26 @@ abstract class MySqlDriftSuite
     @Test
     void theHeaderModesDecideWhichViewsGetAHeader() throws Exception
     {
-        assertThat(headedViews(ViewColumnHeader.Mode.ALWAYS)).containsExactly("app.active_orders", "app.event_names", "app.item_lines", "app.item_prices", "app.order_totals", "app_reporting.busy_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
-        assertThat(headedViews(ViewColumnHeader.Mode.WHEN_NEEDED)).containsExactly("app.order_totals", "app_reporting.monthly_sales", "app_reporting.sales_totals");
+        assertThat(headedViews(ViewColumnHeader.Mode.ALWAYS)).containsExactly("app.active_orders", "app.event_names", "app.item_lines", "app.item_prices", "app.order_labels", "app.order_totals", "app_reporting.busy_days", "app_reporting.labelled_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
+        assertThat(headedViews(ViewColumnHeader.Mode.WHEN_NEEDED)).containsExactly("app.order_labels", "app.order_totals", "app_reporting.labelled_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
         assertThat(headedViews(ViewColumnHeader.Mode.NEVER)).isEmpty();
 
         Path never = dump(DumpOptions.builder().schemas(SCHEMAS).viewColumnHeader(ViewColumnHeader.Mode.NEVER).build(), "never.sql");
         assertThatThrownBy(() -> dialect.reader().read(List.of(never)))
             .isInstanceOf(MySqlDdlException.class)
-            .hasMessageContaining("the column types of view app.order_totals cannot be inferred")
+            .hasMessageContaining("the column types of view app.order_labels cannot be inferred")
             .hasMessageContaining(ViewColumnHeader.MARKER);
         // Without the views the reader cannot type, a snapshot without headers reads.
-        Path neverWithoutComputedViews = dump(DumpOptions.builder().schemas(SCHEMAS).viewColumnHeader(ViewColumnHeader.Mode.NEVER).excludes("app\\.order_totals", "app_reporting\\.(monthly_sales|sales_totals)").build(), "never-2.sql");
+        Path neverWithoutComputedViews = dump(DumpOptions.builder().schemas(SCHEMAS).viewColumnHeader(ViewColumnHeader.Mode.NEVER).excludes("app\\.(order_totals|order_labels)", "app_reporting\\.(labelled_days|monthly_sales|sales_totals)").build(), "never-2.sql");
         assertThat(dialect.reader().read(List.of(neverWithoutComputedViews)).informationSchema().getViews()).hasSize(5);
     }
 
     private void assertModelsEqual(Path snapshot) throws IOException
+    {
+        assertModelsEqual(snapshot, liveModel);
+    }
+
+    void assertModelsEqual(Path snapshot, InformationSchema liveModel) throws IOException
     {
         InformationSchema readerModel = dialect.reader().read(List.of(snapshot)).informationSchema();
         ModelDiff diff = ModelDiff.compare(readerModel, liveModel);
@@ -230,6 +405,17 @@ abstract class MySqlDriftSuite
             }
             throw new AssertionError("The reader's model of " + snapshot.getFileName() + " differs from jOOQ's live model in " + diff.differentParts() + sides);
         }
+    }
+
+    /** The statement as a JDBC connection takes it: without its terminator or its DELIMITER block. */
+    static String sql(SnapshotStatement statement)
+    {
+        String text = statement.text().strip();
+        if (!text.startsWith("DELIMITER ")) {
+            return text.substring(0, text.length() - 1);
+        }
+        List<String> lines = text.lines().toList();
+        return String.join("\n", lines.subList(1, lines.size() - 2));
     }
 
     private List<String> objects(DumpOptions options) throws Exception
@@ -253,7 +439,7 @@ abstract class MySqlDriftSuite
             .toList();
     }
 
-    private Path dump(DumpOptions options, String fileName) throws Exception
+    Path dump(DumpOptions options, String fileName) throws Exception
     {
         Path file = dir.resolve("snapshots").resolve(fileName);
         try (Connection connection = root()) {
@@ -263,7 +449,7 @@ abstract class MySqlDriftSuite
     }
 
     /** jOOQ's XMLGenerator on the live MySQLDatabase with neutral settings, the ENUM literals put back: the live side of the model comparison. */
-    private InformationSchema liveModel(Path target) throws Exception
+    InformationSchema liveModel(Path target, List<String> schemas) throws Exception
     {
         GenerationTool.generate(new Configuration()
             .withLogging(Logging.WARN)
@@ -271,7 +457,7 @@ abstract class MySqlDriftSuite
             .withJdbc(jdbc())
             .withGenerator(new Generator()
                 .withName("org.jooq.codegen.XMLGenerator")
-                .withDatabase(new Database().withName(dialect.liveDatabaseClass()).withUnsignedTypes(true).withIncludes(".*").withSchemata(schemata()))
+                .withDatabase(new Database().withName(dialect.liveDatabaseClass()).withUnsignedTypes(true).withIncludes(".*").withSchemata(schemata(schemas)))
                 .withTarget(new Target().withPackageName("snapshot").withDirectory(target.toString()))));
         Path xml;
         try (Stream<Path> files = Files.walk(target)) {
@@ -293,15 +479,15 @@ abstract class MySqlDriftSuite
             .withGenerator(new Generator()
                 .withDatabase(database
                     .withIncludes(".*")
-                    .withSchemata(schemata())
+                    .withSchemata(schemata(SCHEMAS))
                     .withForcedTypes(new ForcedType().withName("BOOLEAN").withIncludeTypes("(?i:tinyint\\(1\\))")))
                 .withGenerate(new Generate().withGeneratedAnnotation(false))
                 .withTarget(new Target().withPackageName("com.example.jooq").withDirectory(target.toString())));
     }
 
-    private static List<SchemaMappingType> schemata()
+    private static List<SchemaMappingType> schemata(List<String> schemas)
     {
-        return SCHEMAS.stream().map(schema -> new SchemaMappingType().withInputSchema(schema)).toList();
+        return schemas.stream().map(schema -> new SchemaMappingType().withInputSchema(schema)).toList();
     }
 
     private Jdbc jdbc()
@@ -309,7 +495,7 @@ abstract class MySqlDriftSuite
         return new Jdbc().withDriver(dialect.jdbcDriverClass()).withUrl(container.getJdbcUrl()).withUser("root").withPassword(container.getPassword());
     }
 
-    private Connection root() throws SQLException
+    Connection root() throws SQLException
     {
         return testcontainers.privilegedConnection(container);
     }

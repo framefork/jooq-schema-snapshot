@@ -14,6 +14,7 @@ import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
+import org.framefork.jooq.schema.snapshot.DumpMode;
 import org.framefork.jooq.schema.snapshot.DumpOptions;
 import org.framefork.jooq.schema.snapshot.SchemaDumper;
 import org.framefork.jooq.schema.snapshot.SnapshotFile;
@@ -24,18 +25,24 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * Dumps a live MySQL 8.4+ schema into the snapshot {@link MySqlDdlReader} reads: the {@code SHOW CREATE TABLE} of every table of the schemas, then
- * the {@code SHOW CREATE VIEW} of every view, laid out by {@link SnapshotFile}, with the object's name qualified by its schema.
+ * its functions and procedures, then the {@code SHOW CREATE VIEW} of every view, laid out by {@link SnapshotFile}, with the object's name qualified
+ * by its schema.
  *
  * <p>Each statement is normalized so it depends only on the schema: {@code AUTO_INCREMENT=n} and {@code DEFINER=…} are removed. A view's select is
  * the one {@code information_schema.VIEWS} stores, which qualifies every table with its schema, where {@code SHOW CREATE VIEW} leaves out the view's
  * own schema; jOOQ reads the former. Views get a {@link ViewColumnHeader} with the column types MySQL derived for them, as
  * {@link DumpOptions#viewColumnHeader()} says. The output is deterministic: the same schema gives the same bytes.
  *
+ * <p>A routine's statement is built from {@code information_schema}. With the mode {@link DumpMode#SIGNATURES}, its body is a stub that fails when the
+ * routine is called; with {@link DumpMode#FULL}, it is the routine's own, which loads as it did only in the SQL mode the routine was created with.
+ *
  * <p>Dialect options: {@value #STRIP_TABLE_OPTIONS} ({@code true} or {@code false}, the default) leaves {@code ENGINE=}, {@code DEFAULT CHARSET=},
  * {@code COLLATE=} and {@code ROW_FORMAT=} out of every {@code CREATE TABLE}, for teams whose servers differ in those defaults. jOOQ's generated code
  * does not use them.
  *
  * <p>The connection needs to see every view definition of the schemas: {@code SELECT} and {@code SHOW VIEW} on them, which a root connection has.
+ * {@code EXECUTE} on the schemas lets it see their routines; the dump has none, and does not fail, when the connection sees none. The global
+ * privilege {@code SHOW_ROUTINE} lets it see their bodies, for the mode {@link DumpMode#FULL}.
  * It uses {@code java.sql} only; the caller brings the JDBC driver.
  */
 public final class MySqlSchemaDumper implements SchemaDumper
@@ -79,6 +86,7 @@ public final class MySqlSchemaDumper implements SchemaDumper
                 result.add(SnapshotObject.table(object.schema(), object.name(), stripTableOptions ? stripTableOptions(statement) : statement));
             }
         }
+        result.addAll(MySqlRoutineDumper.dump(connection, schemas, options));
         return SnapshotFile.join(result);
     }
 
@@ -223,8 +231,8 @@ public final class MySqlSchemaDumper implements SchemaDumper
     }
 
     /**
-     * The qualified names ({@code schema.name}) of the tables and views of the schemas, the objects {@link #dump} dumps when no include or exclude
-     * pattern applies, from {@code information_schema.TABLES} only.
+     * The qualified names ({@code schema.name}) of the tables, views and routines of the schemas, the objects {@link #dump} dumps when no include or
+     * exclude pattern applies, from {@code information_schema.TABLES} and {@code ROUTINES} only. It does not depend on the dump modes.
      */
     public static SortedSet<String> objectNames(Connection connection, List<String> schemas) throws SQLException
     {
@@ -232,6 +240,9 @@ public final class MySqlSchemaDumper implements SchemaDumper
         for (String schema : schemas) {
             for (DumpedObject object : objects(connection, schema)) {
                 names.add(object.schema() + "." + object.name());
+            }
+            for (String routine : MySqlRoutineDumper.names(connection, schema)) {
+                names.add(schema + "." + routine);
             }
         }
         return names;
