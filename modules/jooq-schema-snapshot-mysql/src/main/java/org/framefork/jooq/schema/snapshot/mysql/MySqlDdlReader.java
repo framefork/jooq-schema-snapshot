@@ -471,14 +471,16 @@ public final class MySqlDdlReader
 
     private static void parseView(ParsedTable table, String statement, List<String> header, List<Integer> headerLines)
     {
-        int as = statement.indexOf(" AS ");
-        if (as < 0) {
-            throw new MySqlDdlException(table.location() + ": a CREATE VIEW without AS");
+        ViewHead head;
+        try {
+            head = viewHead(statement);
+        } catch (IllegalArgumentException e) {
+            throw new MySqlDdlException(table.location() + ": " + e.getMessage(), e);
         }
-        String select = statement.substring(as + " AS ".length());
+        String select = statement.substring(head.selectStart());
         // information_schema.VIEWS.VIEW_DEFINITION is the select; MySQLDatabase prefixes it with `create view <name> as`.
         table.viewDefinition = "create view `" + table.name + "` as " + select;
-        List<String> aliases = selectAliases(select);
+        List<String> names = head.columns() != null ? head.columns() : selectAliases(select);
 
         if (!header.isEmpty()) {
             for (int i = 0; i < header.size(); i++) {
@@ -489,11 +491,11 @@ public final class MySqlDdlReader
                 }
             }
             List<String> declared = table.columns.stream().map(column -> column.name).toList();
-            if (aliases == null) {
+            if (names == null) {
                 throw new MySqlDdlException(table.location() + ": cannot read the column aliases of the view's select to check the " + ViewColumnHeader.MARKER.strip() + " header against");
             }
-            if (!declared.equals(aliases)) {
-                throw new MySqlDdlException(table.location() + ": the " + ViewColumnHeader.MARKER.strip() + " header declares " + declared + ", but the view selects " + aliases);
+            if (!declared.equals(names)) {
+                throw new MySqlDdlException(table.location() + ": the " + ViewColumnHeader.MARKER.strip() + " header declares " + declared + ", but the view's columns are " + names);
             }
             return;
         }
@@ -501,10 +503,51 @@ public final class MySqlDdlReader
         PlainProjection projection = plainProjection(select);
         if (projection != null) {
             table.viewSource = projection.source();
-            table.viewSourceColumns = projection.columns();
+            table.viewSourceColumns = head.columns() == null ? projection.columns() : renamed(table, projection.columns(), head.columns());
             return;
         }
         throw new MySqlDdlException(missingHeader(table, "it is not a plain projection of one table"));
+    }
+
+    /** The (source column, name) pairs of a plain projection in a view with a column list. */
+    private static List<String[]> renamed(ParsedTable table, List<String[]> columns, List<String> names)
+    {
+        if (columns.size() != names.size()) {
+            throw new MySqlDdlException(table.location() + ": the view names " + names.size() + " columns, but selects " + columns.size());
+        }
+        List<String[]> result = new ArrayList<>();
+        for (int i = 0; i < names.size(); i++) {
+            result.add(new String[] {columns.get(i)[0], names.get(i)});
+        }
+        return result;
+    }
+
+    /**
+     * What stands in front of a view's select, in {@code CREATE … VIEW `v` (`x`,`y`) AS select …}.
+     *
+     * @param columns the view's column list, which names its columns instead of the select's aliases, or null when it has none
+     * @param selectStart where the select starts in the statement
+     */
+    record ViewHead(@Nullable List<String> columns, int selectStart)
+    {
+    }
+
+    /** The {@link ViewHead} of a {@code CREATE VIEW} statement as {@code SHOW CREATE VIEW} prints it. */
+    static ViewHead viewHead(String createView)
+    {
+        MySqlLexer lexer = new MySqlLexer(createView);
+        while (!lexer.done() && !lexer.peekIs("VIEW")) {
+            lexer.next();
+        }
+        lexer.expect("VIEW");
+        lexer.identifier();
+        if (lexer.peek().equals(".")) {
+            lexer.next();
+            lexer.identifier();
+        }
+        List<String> columns = lexer.peek().equals("(") ? identifierList(lexer) : null;
+        lexer.expect("AS");
+        return new ViewHead(columns, lexer.position());
     }
 
     /**

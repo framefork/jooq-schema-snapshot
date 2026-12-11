@@ -115,7 +115,7 @@ public final class MySqlSchemaDumper implements SchemaDumper
     }
 
     /**
-     * {@code CREATE TABLE `t`} and {@code VIEW `v` AS} as {@code SHOW CREATE} prints them, with the schema added to the name. {@code SHOW CREATE VIEW}
+     * {@code CREATE TABLE `t`} and {@code VIEW `v` AS} or {@code VIEW `v` (`x`,`y`) AS} as {@code SHOW CREATE} prints them, with the schema added to the name. {@code SHOW CREATE VIEW}
      * adds it by itself to a view outside the connection's current database.
      */
     static String qualify(String statement, DumpedObject object)
@@ -123,16 +123,21 @@ public final class MySqlSchemaDumper implements SchemaDumper
         String unqualified = MySqlViewColumnHeader.quoteIdentifier(object.name());
         String qualified = MySqlViewColumnHeader.quoteIdentifier(object.schema()) + "." + unqualified;
         String prefix = object.view() ? " VIEW " : "CREATE TABLE ";
-        String suffix = object.view() ? " AS " : " (";
         int at = statement.indexOf(prefix);
         int name = at + prefix.length();
-        if (at >= 0 && statement.startsWith(qualified + suffix, name)) {
+        if (at >= 0 && startsWithName(statement, name, qualified, object.view())) {
             return statement;
         }
-        if (at >= 0 && statement.startsWith(unqualified + suffix, name)) {
+        if (at >= 0 && startsWithName(statement, name, unqualified, object.view())) {
             return statement.substring(0, name) + qualified + statement.substring(name + unqualified.length());
         }
         throw new IllegalArgumentException("Not a SHOW CREATE statement of " + object.schema() + "." + object.name() + ": " + statement);
+    }
+
+    /** Whether {@code identifier} stands at {@code at}, followed by a table's elements, or by a view's select or column list. */
+    private static boolean startsWithName(String statement, int at, String identifier, boolean view)
+    {
+        return statement.startsWith(identifier + " (", at) || (view && statement.startsWith(identifier + " AS ", at));
     }
 
     /** {@code SHOW CREATE} output without what depends on the data or on who created the object. */
@@ -144,11 +149,7 @@ public final class MySqlSchemaDumper implements SchemaDumper
     /** The {@code SHOW CREATE VIEW} statement with its select replaced by {@code definition}. */
     static String withViewDefinition(String showCreateView, String definition)
     {
-        int as = showCreateView.indexOf(" AS ");
-        if (as < 0) {
-            throw new IllegalArgumentException("Not a SHOW CREATE VIEW statement: " + showCreateView);
-        }
-        return showCreateView.substring(0, as + " AS ".length()) + definition;
+        return showCreateView.substring(0, MySqlDdlReader.viewHead(showCreateView).selectStart()) + definition;
     }
 
     /**

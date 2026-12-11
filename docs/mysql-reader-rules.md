@@ -65,7 +65,8 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 ## Views
 
 - A view's definition is `` create view `<name>` as <select> ``, the select as `information_schema.VIEWS` stores it, which qualifies every table with its schema. `SHOW CREATE VIEW` leaves out the view's own schema, so the dumper puts the `information_schema.VIEWS` text after `AS`.
-- A view's column types are not in its DDL. The reader takes them from the view column header when there is one, and fails when the header's column names differ from the select's top-level aliases.
+- A view's column types are not in its DDL. The reader takes them from the view column header when there is one, and fails when the header's column names differ from the view's.
+- A view's column names are the ones in its column list (`` CREATE VIEW `app`.`v` (`x`,`y`) AS … ``), else the top-level aliases of its select. MySQL stores the column list apart from the select, so it is not in the view's definition.
 - Without a header, a plain projection of one table (`` select `app`.`orders`.`id` AS `id`, … from `app`.`orders` ``) takes the types of its table's columns, which must be among the files read. Three MySQL quirks apply: a view column over an `AUTO_INCREMENT` column reports `DEFAULT 0` and is no identity, a view column over a generated column is no generated column, and a view column reports the comment of the table column it selects.
 - Any other view without a header fails, and the message names the header lines to add and the `information_schema.COLUMNS` query that gives them.
 - The header payload is MySQL's own column definition, built from `information_schema.COLUMNS` (`COLUMN_TYPE`, `IS_NULLABLE`, `COLUMN_DEFAULT`, `COLUMN_COMMENT`), so the reader reads it with the same column parser as a table's columns.

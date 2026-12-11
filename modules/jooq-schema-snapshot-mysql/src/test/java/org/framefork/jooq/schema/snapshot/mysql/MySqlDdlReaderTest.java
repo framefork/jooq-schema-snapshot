@@ -19,6 +19,7 @@ import org.jooq.util.xml.jaxb.ReferentialConstraint;
 import org.jooq.util.xml.jaxb.TableConstraint;
 import org.jooq.util.xml.jaxb.TableConstraintType;
 import org.jooq.util.xml.jaxb.TableType;
+import org.jooq.util.xml.jaxb.View;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -385,6 +386,42 @@ class MySqlDdlReaderTest
 
         assertThat(info.getColumns()).extracting(Column::getColumnName, Column::isIsIdentity).containsExactlyInAnyOrder(
             tuple("my_row_id", null), tuple("name", null), tuple("id", true));
+    }
+
+    @Test
+    void theColumnListOfAViewNamesItsColumns() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `id` bigint unsigned NOT NULL,
+              `name` varchar(50) NOT NULL
+            ) ENGINE=InnoDB;
+            """);
+        write("s.plain.sql", """
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`plain` (`x`,`y`) AS select `s`.`t`.`name` AS `name`,`s`.`t`.`id` AS `id` from `s`.`t`;
+            """);
+        write("s.counted.sql", """
+            -- @column `n` bigint NOT NULL DEFAULT '0'
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`counted` (`n`) AS select count(0) AS `count(0)` from `s`.`t`;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(info.getColumns()).filteredOn(c -> !c.getTableName().equals("t")).extracting(Column::getTableName, Column::getColumnName, Column::getDataType).containsExactly(
+            tuple("counted", "n", "bigint"), tuple("plain", "x", "varchar"), tuple("plain", "y", "bigintunsigned"));
+        // information_schema.VIEWS, where jOOQ reads the definition, has no column list.
+        assertThat(info.getViews()).extracting(View::getViewDefinition).contains("create view `counted` as select count(0) AS `count(0)` from `s`.`t`");
+    }
+
+    @Test
+    void aHeaderThatDoesNotMatchTheColumnListFails() throws IOException
+    {
+        write("s.v.sql", """
+            -- @column `count(0)` bigint NOT NULL DEFAULT '0'
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` (`n`) AS select count(0) AS `count(0)` from `s`.`t`;
+            """);
+
+        assertThatThrownBy(this::read).isInstanceOf(MySqlDdlException.class).hasMessageContaining("[count(0)]").hasMessageContaining("[n]");
     }
 
     @Test

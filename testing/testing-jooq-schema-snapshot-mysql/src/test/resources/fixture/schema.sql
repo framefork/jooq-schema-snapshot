@@ -60,6 +60,8 @@ CREATE VIEW `app`.`active_orders` AS SELECT `app`.`orders`.`id` AS `id`, `app`.`
 
 CREATE VIEW `app`.`item_lines` AS SELECT `app`.`order_items`.`id` AS `id`, `app`.`order_items`.`sku` AS `sku`, `app`.`order_items`.`total` AS `total` FROM `app`.`order_items`;
 
+CREATE VIEW `app`.`item_prices` (`item`, `price`) AS SELECT `app`.`order_items`.`id`, `app`.`order_items`.`unit_price` FROM `app`.`order_items`;
+
 CREATE VIEW `app`.`order_totals` AS SELECT `o`.`id` AS `order_id`, count(`i`.`id`) AS `items`, sum(`i`.`total`) AS `total`, cast(`o`.`created_at` AS date) AS `ordered_on`
 FROM `app`.`orders` `o` LEFT JOIN `app`.`order_items` `i` ON `i`.`order_id` = `o`.`id` GROUP BY `o`.`id`;
 
@@ -73,6 +75,8 @@ CREATE TABLE `app_reporting`.`daily_sales` (
 CREATE VIEW `app_reporting`.`busy_days` AS SELECT `app_reporting`.`daily_sales`.`day` AS `day`, `app_reporting`.`daily_sales`.`orders` AS `orders` FROM `app_reporting`.`daily_sales`;
 
 CREATE VIEW `app_reporting`.`monthly_sales` AS SELECT extract(YEAR_MONTH FROM `day`) AS `month`, sum(`amount`) AS `amount` FROM `app_reporting`.`daily_sales` GROUP BY extract(YEAR_MONTH FROM `day`);
+
+CREATE VIEW `app_reporting`.`sales_totals` (`days`, `amount`) AS SELECT count(0), sum(`amount`) FROM `app_reporting`.`daily_sales`;
 
 -- MySQL gives a table without a primary key the invisible AUTO_INCREMENT column my_row_id.
 SET SESSION sql_generate_invisible_primary_key = ON;
