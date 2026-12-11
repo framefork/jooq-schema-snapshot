@@ -55,9 +55,9 @@ public final class MySqlSchemaDumper implements SchemaDumper
     public static final String STRIP_TABLE_OPTIONS = "mysql.stripTableOptions";
 
     private static final Set<String> DIALECT_OPTIONS = Set.of(STRIP_TABLE_OPTIONS);
-    private static final Pattern AUTO_INCREMENT = Pattern.compile(" AUTO_INCREMENT=\\d+");
     /** The definer of a view, in front of which only the algorithm stands. */
     private static final Pattern DEFINER = Pattern.compile("^(CREATE(?: ALGORITHM=\\w+)?) DEFINER=`(?:[^`]|``)*`@`(?:[^`]|``)*`");
+    private static final Set<String> AUTO_INCREMENT = Set.of("AUTO_INCREMENT=");
     private static final Set<String> STRIPPED_TABLE_OPTIONS = Set.of("ENGINE=", "DEFAULT CHARSET=", "COLLATE=", "ROW_FORMAT=");
 
     @Override
@@ -159,7 +159,7 @@ public final class MySqlSchemaDumper implements SchemaDumper
     /** {@code SHOW CREATE} output without what depends on the data or on who created the object. */
     static String normalize(String showCreate)
     {
-        return DEFINER.matcher(AUTO_INCREMENT.matcher(showCreate).replaceAll("")).replaceFirst("$1");
+        return showCreate.startsWith("CREATE TABLE ") ? withoutTableOptions(showCreate, AUTO_INCREMENT) : DEFINER.matcher(showCreate).replaceFirst("$1");
     }
 
     /** The {@code SHOW CREATE VIEW} statement with its select replaced by {@code definition}. */
@@ -174,17 +174,22 @@ public final class MySqlSchemaDumper implements SchemaDumper
      */
     static String stripTableOptions(String createTable)
     {
+        return withoutTableOptions(createTable, STRIPPED_TABLE_OPTIONS);
+    }
+
+    private static String withoutTableOptions(String createTable, Set<String> options)
+    {
         String[] lines = createTable.split("\n", -1);
         for (int i = 1; i < lines.length; i++) {
             if (lines[i].startsWith(")")) {
-                lines[i] = stripTableOptionsOfClosingLine(lines[i]);
+                lines[i] = withoutTableOptionsOfClosingLine(lines[i], options);
                 break;
             }
         }
         return String.join("\n", lines);
     }
 
-    private static String stripTableOptionsOfClosingLine(String line)
+    private static String withoutTableOptionsOfClosingLine(String line, Set<String> options)
     {
         MySqlLexer lexer = new MySqlLexer(line);
         StringBuilder result = new StringBuilder();
@@ -200,7 +205,7 @@ public final class MySqlSchemaDumper implements SchemaDumper
                 }
             }
             int equals = token.indexOf('=');
-            if (equals < 0 || !STRIPPED_TABLE_OPTIONS.contains(token.substring(0, equals + 1).toUpperCase(Locale.ROOT))) {
+            if (equals < 0 || !options.contains(token.substring(0, equals + 1).toUpperCase(Locale.ROOT))) {
                 continue;
             }
             if (equals == token.length() - 1) {

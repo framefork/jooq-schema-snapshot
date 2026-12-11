@@ -4,7 +4,7 @@
 CREATE TABLE `app`.`customers` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `email` varchar(255) COLLATE utf8mb4_bin NOT NULL COMMENT 'the login',
-  `credit` decimal(10,2) unsigned NOT NULL DEFAULT '0.00',
+  `credit` decimal(10,2) unsigned NOT NULL DEFAULT '0.00' COMMENT 'no AUTO_INCREMENT=5 here',
   `rating` double DEFAULT NULL,
   `flags` bit(3) NOT NULL DEFAULT b'0',
   `preferences` json DEFAULT (json_object(_utf8mb4'newsletter',false)),
