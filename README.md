@@ -47,7 +47,7 @@ Limits of the MySQL reader:
 
 - It reads the dumper's canonical form only: normalized `SHOW CREATE` output, one table element per line, and the dumper's own form of a routine. Plain `mysqldump` output is not supported.
 - A column type outside the list above fails with the file and line.
-- A view needs a view column header, unless the snapshot holds its SQL and it is a plain projection of one table that is in the snapshot.
+- A view needs a view column header, unless the snapshot holds its SQL and it is a plain projection of one table that is in the snapshot. A view without column types fails the build only when jOOQ would generate its class, see [Views without column types](#views-without-column-types).
 - An expression in a check constraint, a default or a generated column can read differently from how jOOQ reads it from the live database, when it holds a non-ASCII string, or a string in another character set than `utf8mb4`. The generated code then differs, and `verifyJooqSnapshot` reports it. To pass the check, leave the table out with the dump's `excludes`.
 - A function or procedure is in the snapshot as its signature, see [Functions and procedures](#functions-and-procedures). Triggers and events are not in it; jOOQ generates nothing from them.
 
@@ -193,7 +193,7 @@ With the view mode `signatures`, the default, every view gets a header. With `fu
 | --- | --- |
 | `always` (default) | every view |
 | `when-needed` | only views whose column types the reader cannot derive from the select alone, which keeps the file shorter |
-| `never` | no view; the reader then fails on a view it cannot type |
+| `never` | no view; the reader then [cannot type](#views-without-column-types) some of them |
 
 ### Views
 
@@ -207,7 +207,23 @@ By default the snapshot holds only the signature of a view: its column header, a
 
 The header mode `never` contradicts `signatures`. If you set only the header mode, the view mode is `full`; if you set both, the dump fails.
 
-With `none`, the drift check cannot compare a function or procedure that has the name of a view: jOOQ's exclude patterns leave out both, and `verifyJooqSnapshot` reports the routine as drift. Use another view mode then, or leave the routine out too, with `excludes`.
+With `none`, or with `generateViews = false`, the drift check cannot compare a function or procedure that has the name of a view: jOOQ's exclude patterns leave out both. With `none`, `verifyJooqSnapshot` reports the routine as drift. Use another view mode then, or leave the routine out too, with `excludes`. With `generateViews = false`, it skips the routine in the comparison of the generated Java.
+
+#### Views without column types
+
+A snapshot from another source than the dumper, or with the header mode `never`, can hold views whose column types the reader cannot tell. Such a view fails the generation only when jOOQ would generate its class. The message lists all of these views with their file and line. The ways out:
+
+- **Leave the view out:** name it in `<excludes>` of your [generator configuration](#generator-configuration). A programmatic jOOQ filter, or `<tables>` and `<records>` both off, does not count.
+- **Generate no views:** set `generateViews = false`. With jOOQ's own plugins, set the database property `includeViews` to `false` next to `scripts`. This works for every snapshot, and leaves the views in it. To keep them out of the dump, use the view mode `none`.
+
+  ```kotlin
+  jooqSchemaSnapshot {
+      generateViews = false
+  }
+  ```
+
+- **Add the column types:** write a column header above the view.
+- **Export the snapshot:** `exportJooqSnapshot` writes the headers from a database, unless the header mode is `never`.
 
 ### Functions and procedures
 
@@ -440,8 +456,9 @@ What the plugin sets on top of the file:
 | `<database><name>` | the dialect's snapshot `Database`, with `scripts` set to the snapshot | jOOQ's live `Database` (`MySQLDatabase`) | same |
 | `<jdbc>` | removed | the source database | same |
 | `<database><schemata>` | `schemas`, when the file names neither schemata nor an input schema | same, or the dumped schemas | the dumped schemas |
-| `<database><properties>` | the file's | the file's, plus `dump { dialectOptions }` | `dump { dialectOptions }` |
+| `<database><properties>` | the file's; plus `includeViews = false` with `generateViews = false` | the file's, plus `dump { dialectOptions }` | `dump { dialectOptions }` |
 | includes, excludes | the file's | the file's, plus the objects the dump's options left out | only the dumped objects |
+| views | the file's; none with `generateViews = false` | same | all the dump holds |
 | routines | the file's; none with `dump { routines = "none" }` | same | all; none with `dump { routines = "none" }` |
 | forced types, strategy, `<generate>` | the file's | the file's | none: unsigned types kept, nothing forced |
 | `<target>` | `packageName`, `outputDirectory`, `clean = true` | under `reader-check/java/live` | a temporary directory |
@@ -466,7 +483,7 @@ tasks.named<Checkstyle>("checkstyleMain") {
 
 | Task | Does | Docker | Cached |
 | --- | --- | --- | --- |
-| `generateJooqFromSnapshot` | Runs jOOQ's `JavaGenerator` on the dialect's snapshot `Database` over the committed snapshot. Its output is a source directory of `sourceSet`, so `compileJava` runs it. | no | yes, relocatable: the inputs are the snapshot, the codegen file, `dialect`, `schemas`, `packageName`, `dump { routines }`, the jOOQ version and the worker classpath |
+| `generateJooqFromSnapshot` | Runs jOOQ's `JavaGenerator` on the dialect's snapshot `Database` over the committed snapshot. Its output is a source directory of `sourceSet`, so `compileJava` runs it. | no | yes, relocatable: the inputs are the snapshot, the codegen file, `dialect`, `schemas`, `packageName`, `generateViews`, `dump { routines }`, the jOOQ version and the worker classpath |
 | `exportJooqSnapshot` | Opens the database source, runs the migrations, dumps with the `dump { }` options, and writes the snapshot through a `.<name>.partial` file moved over it, so a failed run leaves the old snapshot. | Testcontainers source only | never, and never up to date |
 | `verifyJooqSnapshot` | The drift check, below. | Testcontainers source only | with the Testcontainers source; never with the JDBC source |
 
@@ -586,7 +603,7 @@ With jOOQ's Maven plugin (untested), the artifact goes into the plugin's depende
 </plugin>
 ```
 
-The reader is a Java API as well, for tools of your own: `SnapshotDialects.find("mysql").reader().read(List.of(Path.of("src/main/jooq/schema.sql")))` returns jOOQ's information_schema model and the reader's warnings, and `MySqlDdlReader` has the same as static methods.
+The reader is a Java API as well, for tools of your own: `SnapshotDialects.find("mysql").reader().read(List.of(Path.of("src/main/jooq/schema.sql")))` returns jOOQ's information_schema model and the reader's warnings, and `MySqlDdlReader` has the same as static methods. Both fail on a view without column types. `readPartially` reports such views instead.
 
 ## Versioning and compatibility
 
@@ -621,10 +638,12 @@ Even before the export, the generated code can differ from 0.1.0's in places whe
 - an invisible auto-increment column is no identity, and an invisible generated column is no generated column;
 - an expression with backslashes, the default of a `binary` column and the length of a `utf16` text column are as MySQL reports them.
 
-**A snapshot written with `viewColumnHeader` set to `when-needed` or `never` can fail to read**, which fails the build. That happens when a view has no header and the reader cannot tell its column types from its SQL. Examples are a view with `UNION`, `EXCEPT`, `STRAIGHT_JOIN`, `HIGH_PRIORITY` or a scalar subquery.
+**A snapshot written with `viewColumnHeader` set to `when-needed` or `never` can lack the column types of a view**, which fails the build if jOOQ would generate the class of the view. That happens when a view has no header and the reader cannot tell its column types from its SQL. Examples are a view with `UNION`, `EXCEPT`, `STRAIGHT_JOIN`, `HIGH_PRIORITY` or a scalar subquery.
 
 - With `when-needed`, export the snapshot once. The new dump writes a header above such a view.
-- With `never`, set another mode, or leave the view out with the dump's `excludes`. Then export the snapshot.
+- With `never`, set another mode and export the snapshot, or [leave the view out of the generated code](#views-without-column-types).
+
+**A Flyway location that does not exist fails the export** and the verification. Correct the location, or set `properties.put("flyway.failOnMissingLocations", "false")` in the `flyway` block to ignore it.
 
 In the Java API, **`SnapshotObject.Kind` has new constants**: `SCHEMA`, `FUNCTION` and `PROCEDURE`. A `switch` expression over it without a `default` needs branches for them.
 

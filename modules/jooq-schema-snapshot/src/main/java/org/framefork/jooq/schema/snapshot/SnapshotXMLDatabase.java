@@ -7,12 +7,16 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import org.jooq.DSLContext;
 import org.jooq.FilePattern;
 import org.jooq.SQLDialect;
 import org.jooq.Source;
 import org.jooq.impl.DSL;
+import org.jooq.meta.TableDefinition;
 import org.jooq.meta.xml.FrameforkInMemoryXMLDatabase;
 import org.jooq.tools.JooqLogger;
 import org.jooq.util.xml.jaxb.InformationSchema;
@@ -23,7 +27,9 @@ import org.jooq.util.xml.jaxb.InformationSchema;
  *
  * <p>The {@code scripts} property has the name and meaning of jOOQ's {@code DDLDatabase} property: a file, a directory (every {@code .sql} file directly
  * in it) or a pattern, resolved against jOOQ's basedir. The reader's warnings go to jOOQ's log at {@code INFO}; a reader error fails the generation
- * with the file and line, unless the generator's {@code onError} says otherwise. No {@code dialect} property is needed: {@link #dialect()} gives it.
+ * with the file and line, unless the generator's {@code onError} says otherwise. A view whose column types the reader cannot tell fails the generation
+ * only when jOOQ would generate it: its includes and excludes select it, and the property {@value #INCLUDE_VIEWS_PROPERTY} is not {@code false}. Nothing else counts as
+ * leaving the view out: no programmatic filter of jOOQ's, and no generator flags such as {@code tables} and {@code records}. No {@code dialect} property is needed: {@link #dialect()} gives it.
  */
 public abstract class SnapshotXMLDatabase extends FrameforkInMemoryXMLDatabase
 {
@@ -31,7 +37,13 @@ public abstract class SnapshotXMLDatabase extends FrameforkInMemoryXMLDatabase
     /** The property that names the snapshot files. */
     public static final String SCRIPTS_PROPERTY = "scripts";
 
+    /** The property that leaves every view out of the generated code when it is {@code false}. The default is {@code true}. */
+    public static final String INCLUDE_VIEWS_PROPERTY = "includeViews";
+
     private static final JooqLogger log = JooqLogger.getLogger(SnapshotXMLDatabase.class);
+
+    /** The views of the model without column types. Set when the model is loaded. */
+    private List<UntypedView> untypedViews = List.of();
 
     /** The reader of the dialect's snapshot SQL. */
     protected abstract SnapshotReader reader();
@@ -49,16 +61,56 @@ public abstract class SnapshotXMLDatabase extends FrameforkInMemoryXMLDatabase
     protected InformationSchema loadInformationSchema()
     {
         List<Path> files = scriptFiles();
-        SnapshotReadResult result;
+        PartialSnapshotReadResult read;
         try {
-            result = reader().read(files);
+            read = reader().readPartially(files, null);
         } catch (IOException e) {
             throw new UncheckedIOException("Cannot read the jOOQ schema snapshot " + files, e);
         }
-        for (String warning : result.warnings()) {
+        for (String warning : read.result().warnings()) {
             log.info("jOOQ schema snapshot", warning);
         }
-        return result.informationSchema();
+        untypedViews = read.untypedViews();
+        return read.result().informationSchema();
+    }
+
+    /**
+     * The tables and views, without the views when {@link #INCLUDE_VIEWS_PROPERTY} is {@code false}.
+     *
+     * @throws SnapshotException when jOOQ would generate a view without column types. jOOQ logs an exception from a place that reads the columns and
+     *     goes on with a view without columns.
+     */
+    @Override
+    protected List<TableDefinition> getTables0()
+    {
+        List<TableDefinition> tables = super.getTables0();
+        if (!includeViews()) {
+            return tables.stream().filter(table -> !table.isView() && !table.isMaterializedView()).toList();
+        }
+        if (untypedViews.isEmpty()) {
+            return tables;
+        }
+        // Without jOOQ's programmatic filters: JavaGenerator's filter of ambiguous class names remembers what it saw, and would drop every table when
+        // jOOQ filters this method's result.
+        Set<String> generated = new HashSet<>();
+        for (TableDefinition table : filterExcludeInclude(tables, getExcludes(), getIncludes(), List.of())) {
+            generated.add(table.getSchema().getInputName() + "." + table.getInputName());
+        }
+        List<UntypedView> wanted = untypedViews.stream().filter(view -> generated.contains(view.qualifiedName())).toList();
+        if (!wanted.isEmpty()) {
+            throw new SnapshotException(PartialSnapshotReadResult.message(wanted));
+        }
+        return tables;
+    }
+
+    private boolean includeViews()
+    {
+        String value = getProperties().getProperty(INCLUDE_VIEWS_PROPERTY, "true").strip();
+        return switch (value.toLowerCase(Locale.ROOT)) {
+            case "true" -> true;
+            case "false" -> false;
+            default -> throw new SnapshotException("The property '" + INCLUDE_VIEWS_PROPERTY + "' of " + getClass().getName() + " is " + value + "; set true or false");
+        };
     }
 
     /** The files and directories the {@code scripts} property names. */

@@ -102,8 +102,14 @@ final class ConsumerBuild
     /** Copies a test resource under {@code /consumer/} to the relative path. */
     ConsumerBuild copy(String resource, String relativePath)
     {
+        return write(relativePath, resource(resource));
+    }
+
+    /** The content of a test resource under {@code /consumer/}. */
+    static String resource(String resource)
+    {
         try (InputStream in = Objects.requireNonNull(ConsumerBuild.class.getResourceAsStream("/consumer/" + resource), resource)) {
-            return write(relativePath, new String(in.readAllBytes(), StandardCharsets.UTF_8));
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }

@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.List;
+import org.jspecify.annotations.Nullable;
 
 /** Reads a dialect's snapshot SQL into jOOQ's information_schema model, without a database. */
 public interface SnapshotReader
@@ -15,6 +16,18 @@ public interface SnapshotReader
      * @throws SnapshotException when the files hold something the reader cannot read faithfully; the message names the file and line
      */
     SnapshotReadResult read(Collection<Path> filesOrDirectories) throws IOException;
+
+    /**
+     * Reads the files as {@link #read} does, but reports a view whose column types it cannot tell in place of failing on it. Everything else that
+     * {@link #read} fails on fails here too. The default calls {@link #read}, so it reports no such view.
+     *
+     * @param defaultSchema the schema of an object for which the files give none, or {@code null} to fail on such an object. The default method
+     *     ignores it.
+     */
+    default PartialSnapshotReadResult readPartially(Collection<Path> filesOrDirectories, @Nullable String defaultSchema) throws IOException
+    {
+        return new PartialSnapshotReadResult(read(filesOrDirectories), List.of());
+    }
 
     /**
      * Splits one file into its statements without parsing them beyond the object name. The stale-snapshot check names changed objects with it.

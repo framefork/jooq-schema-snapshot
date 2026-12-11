@@ -6,6 +6,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Collection;
 import java.util.List;
+import org.framefork.jooq.schema.snapshot.PartialSnapshotReadResult;
 import org.framefork.jooq.schema.snapshot.SchemaDumper;
 import org.framefork.jooq.schema.snapshot.SnapshotDialect;
 import org.framefork.jooq.schema.snapshot.SnapshotReadResult;
@@ -29,8 +30,15 @@ public class ModelDriftDialect implements SnapshotDialect {
     public SnapshotReader reader() {
         SnapshotReader delegate = mysql.reader();
         return new SnapshotReader() {
-            public SnapshotReadResult read(Collection<Path> files) throws IOException {
-                SnapshotReadResult result = delegate.read(files);
+            public SnapshotReadResult read(Collection<Path> files) throws IOException { return withoutTheComment(delegate.read(files)); }
+
+            public PartialSnapshotReadResult readPartially(Collection<Path> files, String defaultSchema) throws IOException {
+                PartialSnapshotReadResult result = delegate.readPartially(files, defaultSchema);
+                withoutTheComment(result.result());
+                return result;
+            }
+
+            private SnapshotReadResult withoutTheComment(SnapshotReadResult result) {
                 result.informationSchema().getTables().stream().filter(table -> table.getTableName().equals("orders")).forEach(table -> table.setComment(null));
                 return result;
             }

@@ -169,6 +169,72 @@ class GenerateFromSnapshotTest
     @Test
     void jooqsOwnCodegenPluginGeneratesWithTheSnapshotDatabase()
     {
+        ConsumerBuild build = jooqPluginConsumer(dir);
+
+        BuildResult result = build.build("compileJava");
+
+        assertThat(result.task(":jooqCodegen").getOutcome()).isEqualTo(TaskOutcome.SUCCESS);
+        assertThat(result.task(":compileJava").getOutcome()).isEqualTo(TaskOutcome.SUCCESS);
+        assertThat(build.exists("build/generated-sources/jooq/com/example/app/jooq/enums/OrdersStatus.java")).isTrue();
+        assertThat(build.exists("build/generated-sources/jooq/com/example/app/jooq/tables/CustomerTotals.java")).isTrue();
+    }
+
+    @Test
+    void aViewWithoutColumnTypesFailsTheGenerationOnlyWhenItsClassIsWanted()
+    {
+        ConsumerBuild build = consumer(dir, ConsumerBuild.JOOQ_VERSION).write("src/main/jooq/schema.sql", withUntypedViews());
+
+        BuildResult wanted = build.buildAndFail("generateJooqFromSnapshot");
+        assertThat(wanted.getOutput()).contains("  app.busy (schema.sql:20): it is not a plain projection of one table\n", "  app.busy_too (schema.sql:22): its source app.busy is a view\n",
+            "jooqSchemaSnapshot { generateViews = false }");
+
+        String codegen = build.read("src/main/jooq/codegen.xml");
+        build.write("src/main/jooq/codegen.xml", codegen.replace("<includes>.*</includes>", "<includes>.*</includes><excludes>app\\.busy.*</excludes>"));
+        assertThat(build.build("compileJava").task(":compileJava").getOutcome()).isEqualTo(TaskOutcome.SUCCESS);
+        assertThat(build.exists(GENERATED + "tables/PaidOrders.java")).isTrue();
+
+        build.write("src/main/jooq/codegen.xml", codegen);
+        build.write("build.gradle.kts", build.read("build.gradle.kts").replace("dialect = \"mysql\"", "dialect = \"mysql\"\n    generateViews = false"));
+        assertThat(build.build("compileJava").task(":generateJooqFromSnapshot").getOutcome()).isEqualTo(TaskOutcome.SUCCESS);
+        assertThat(build.exists(GENERATED + "tables/Orders.java")).isTrue();
+        assertThat(build.exists(GENERATED + "tables/PaidOrders.java")).isFalse();
+    }
+
+    @Test
+    void jooqsOwnCodegenPluginFailsOnAViewWithoutColumnTypesOnlyWhenItsClassIsWanted()
+    {
+        ConsumerBuild build = jooqPluginConsumer(dir).write("src/main/jooq/schema.sql", withUntypedViews());
+        String script = build.read("build.gradle.kts");
+
+        BuildResult wanted = build.buildAndFail("jooqCodegen");
+        assertThat(wanted.getOutput()).contains("  app.busy (schema.sql:20): it is not a plain projection of one table\n", "  app.busy_too (schema.sql:22): its source app.busy is a view\n");
+
+        build.write("build.gradle.kts", script.replace("inputSchema = \"app\"", "inputSchema = \"app\"\n excludes = \"busy.*\""));
+        build.build("jooqCodegen");
+        assertThat(build.exists("build/generated-sources/jooq/com/example/app/jooq/tables/PaidOrders.java")).isTrue();
+
+        build.write("build.gradle.kts", script.replace("properties {\n", "properties {\n property { key = \"includeViews\"; value = \"false\" }\n"));
+        build.build("jooqCodegen");
+        assertThat(build.exists("build/generated-sources/jooq/com/example/app/jooq/tables/Orders.java")).isTrue();
+        assertThat(build.exists("build/generated-sources/jooq/com/example/app/jooq/tables/PaidOrders.java")).isFalse();
+    }
+
+    /** The fixture snapshot with a view the reader cannot type, and a view over it. */
+    private static String withUntypedViews()
+    {
+        String[] parts = ConsumerBuild.resource("schema.sql").split("\n-- @column", 2);
+        return parts[0] + """
+
+            CREATE VIEW `app`.`busy` AS select count(0) AS `n` from `app`.`orders`;
+
+            CREATE VIEW `app`.`busy_too` AS select `app`.`busy`.`n` AS `n` from `app`.`busy`;
+
+            -- @column""" + parts[1];
+    }
+
+    /** A consumer of jOOQ's own Gradle plugin. */
+    private static ConsumerBuild jooqPluginConsumer(Path dir)
+    {
         // The route without this plugin, as the README shows it: jOOQ's Gradle plugin, the dialect artifact, the scripts property. jOOQ's plugin
         // loads its jooqCodegen configuration in a child class loader of its own, where FrameforkInMemoryXMLDatabase cannot reach the package-private
         // field of XMLDatabase in the parent (IllegalAccessError: a split package works only within one class loader). So the dialect artifact goes
@@ -221,13 +287,7 @@ class GenerateFromSnapshotTest
                 java.srcDir(tasks.named("jooqCodegen"))
             }
             """.formatted(ConsumerBuild.JOOQ_VERSION, ConsumerBuild.repositories(), ConsumerBuild.PLUGIN_VERSION));
-
-        BuildResult result = build.build("compileJava");
-
-        assertThat(result.task(":jooqCodegen").getOutcome()).isEqualTo(TaskOutcome.SUCCESS);
-        assertThat(result.task(":compileJava").getOutcome()).isEqualTo(TaskOutcome.SUCCESS);
-        assertThat(build.exists("build/generated-sources/jooq/com/example/app/jooq/enums/OrdersStatus.java")).isTrue();
-        assertThat(build.exists("build/generated-sources/jooq/com/example/app/jooq/tables/CustomerTotals.java")).isTrue();
+        return build;
     }
 
     private static ConsumerBuild consumer(Path dir, String jooqVersion)

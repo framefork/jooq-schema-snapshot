@@ -13,6 +13,8 @@ import org.gradle.api.GradleException;
 import org.gradle.api.logging.Logger;
 import org.gradle.api.logging.Logging;
 import org.jooq.codegen.GenerationTool;
+import org.jooq.meta.jaxb.Configuration;
+import org.jspecify.annotations.Nullable;
 
 /** {@code generateJooqFromSnapshot} in the worker: jOOQ's {@code JavaGenerator} on the dialect's snapshot {@code Database}. */
 final class SnapshotGeneration
@@ -34,14 +36,15 @@ final class SnapshotGeneration
         Path snapshot = parameters.getSnapshotFile().get().getAsFile().toPath();
         File codegenConfiguration = parameters.getCodegenConfiguration().getAsFile().getOrNull();
         CodegenConfigurations configurations = new CodegenConfigurations(dialect, codegenConfiguration != null ? codegenConfiguration.toPath() : null,
-            parameters.getBasedir().get().getAsFile().toPath(), DumpMode.fromId(parameters.getRoutines().get()), Map.of());
+            parameters.getBasedir().get().getAsFile().toPath(), DumpMode.fromId(parameters.getRoutines().get()), Map.of(), parameters.getGenerateViews().get());
 
         // Read once up front: a reader error then names the snapshot's file and line without jOOQ's wrapping, and the warnings reach Gradle's log
         // even though the generator logs only warnings of its own.
         long started = System.nanoTime();
         SnapshotReadResult read;
         try {
-            read = dialect.reader().read(List.of(snapshot));
+            // A view without column types fails the generation below, and only when jOOQ generates it.
+            read = dialect.reader().readPartially(List.of(snapshot), null).result();
         } catch (SnapshotException e) {
             throw new GradleException("Cannot read the jOOQ schema snapshot: " + e.getMessage(), e);
         }
@@ -50,8 +53,31 @@ final class SnapshotGeneration
         }
 
         Path output = parameters.getOutputDirectory().get().getAsFile().toPath();
-        GenerationTool.generate(configurations.snapshotJava(snapshot, parameters.getSchemas().get(), parameters.getPackageName().get(), output));
+        Configuration configuration = configurations.snapshotJava(snapshot, parameters.getSchemas().get(), null, parameters.getPackageName().get(), output);
+        try {
+            GenerationTool.generate(configuration);
+        } catch (Exception e) {
+            throw readable(e);
+        }
         log.info("[jooq-schema-snapshot] generated the jOOQ classes from {} in {} ms", snapshot.getFileName(), Workers.millisSince(started));
+    }
+
+    /** The exception that jOOQ wraps in its own, or the given one when that does not come from the snapshot. */
+    private static Exception readable(Exception failure)
+    {
+        SnapshotException cause = snapshotFailure(failure);
+        return cause != null ? new GradleException(String.valueOf(cause.getMessage()), failure) : failure;
+    }
+
+    /** The failure of the snapshot that jOOQ wraps in its own exceptions, or {@code null} when the failure is another one. */
+    static @Nullable SnapshotException snapshotFailure(Exception failure)
+    {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof SnapshotException snapshotFailure) {
+                return snapshotFailure;
+            }
+        }
+        return null;
     }
 
 }

@@ -8,8 +8,10 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import org.framefork.jooq.schema.snapshot.PartialSnapshotReadResult;
 import org.framefork.jooq.schema.snapshot.SnapshotReadResult;
 import org.framefork.jooq.schema.snapshot.SnapshotStatement;
+import org.framefork.jooq.schema.snapshot.UntypedView;
 import org.framefork.jooq.schema.snapshot.ViewColumnHeader;
 import org.jooq.util.xml.jaxb.Column;
 import org.jooq.util.xml.jaxb.ForeignKeyRule;
@@ -656,6 +658,35 @@ class MySqlDdlReaderTest
             .hasMessageContaining("s.v.sql")
             .hasMessageContaining(ViewColumnHeader.MARKER)
             .hasMessageContaining("TABLE_SCHEMA = 's' AND TABLE_NAME = 'v'");
+    }
+
+    @Test
+    void aPartialReadReportsEveryViewItCannotTypeAndNothingElseOfWhatItFailsOn() throws IOException
+    {
+        write("schema.sql", """
+            CREATE VIEW `s`.`a` AS select `s`.`z`.`n` AS `n` from `s`.`z`;
+
+            -- @column `n` int NOT NULL
+            CREATE VIEW `s`.`b` AS select `s`.`z`.`n` AS `n` from `s`.`z`;
+
+            CREATE VIEW `s`.`c` AS select `s`.`t`.`n` AS `n` from `s`.`t`;
+
+            CREATE VIEW `s`.`z` AS select 1 AS `n`;
+            """);
+
+        PartialSnapshotReadResult read = MySqlDdlReader.readPartially(List.of(dir));
+
+        assertThat(read.untypedViews()).containsExactly(
+            new UntypedView("s", "a", "schema.sql:1", "its source s.z is a view"),
+            new UntypedView("s", "c", "schema.sql:6", "its source table s.t is not among the files"),
+            new UntypedView("s", "z", "schema.sql:8", "it is not a plain projection of one table"));
+        InformationSchema info = read.result().informationSchema();
+        assertThat(info.getTables()).extracting(t -> t.getTableName()).containsExactly("a", "b", "c", "z");
+        assertThat(info.getColumns()).extracting(Column::getTableName).containsExactly("b");
+        assertThatThrownBy(this::read).isInstanceOf(MySqlDdlException.class).hasMessageStartingWith("schema.sql:1: the column types of view s.a cannot be inferred, its source s.z is a view. Add one line");
+
+        write("broken.sql", "CREATE TABLE `s`.`t` (\n  `m` int NOT NULL\n) ENGINE=InnoDB;\n");
+        assertThatThrownBy(() -> MySqlDdlReader.readPartially(List.of(dir))).isInstanceOf(MySqlDdlException.class).hasMessageContaining("schema.sql:6: the view selects n, which s.t does not define");
     }
 
     @Test

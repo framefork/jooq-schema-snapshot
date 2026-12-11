@@ -32,6 +32,7 @@ public abstract class GenerateJooqFromSnapshot extends DefaultTask
     public GenerateJooqFromSnapshot()
     {
         getRoutines().convention(AbstractJooqSnapshotDatabaseTask.DEFAULT_DUMP_MODE);
+        getGenerateViews().convention(true);
     }
 
     @Input
@@ -52,6 +53,10 @@ public abstract class GenerateJooqFromSnapshot extends DefaultTask
     /** How much of the routines the snapshot holds, {@code dump { routines }}. With {@code none}, the generated code has none either. */
     @Input
     public abstract Property<String> getRoutines();
+
+    /** Whether views get generated classes, {@code jooqSchemaSnapshot { generateViews }}. */
+    @Input
+    public abstract Property<Boolean> getGenerateViews();
 
     @Input
     public abstract Property<String> getPackageName();
@@ -88,6 +93,7 @@ public abstract class GenerateJooqFromSnapshot extends DefaultTask
             parameters.getCodegenConfiguration().set(getCodegenConfiguration());
             parameters.getSchemas().set(getSchemas());
             parameters.getRoutines().set(getRoutines());
+            parameters.getGenerateViews().set(getGenerateViews());
             parameters.getPackageName().set(getPackageName());
             parameters.getJooqVersion().set(getJooqVersion());
             parameters.getJooqGroup().set(getJooqGroup());

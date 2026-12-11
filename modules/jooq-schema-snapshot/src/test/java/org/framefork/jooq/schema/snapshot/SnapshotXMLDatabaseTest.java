@@ -10,6 +10,10 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.framefork.jooq.schema.snapshot.check.SourceTreeDiff;
 import org.jooq.SQLDialect;
+import org.jooq.util.xml.jaxb.InformationSchema;
+import org.jooq.util.xml.jaxb.Table;
+import org.jooq.util.xml.jaxb.TableType;
+import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -86,6 +90,55 @@ class SnapshotXMLDatabaseTest
             .hasMessage("schema.sql:1: the fake reader fails on FAIL");
     }
 
+    @Test
+    void aReaderThatCannotTellTheTypesOfAViewFailsTheGeneration()
+    {
+        assertThatThrownBy(() -> JooqGeneration.generate(tempDir, UntypedViewDatabase.class.getName(), tempDir.resolve("generated"), "scripts", "src/main/jooq/schema.sql"))
+            .rootCause()
+            .isInstanceOf(SnapshotException.class)
+            .hasMessageStartingWith("jOOQ would generate classes of views whose column types the schema snapshot does not tell:\n  app.recent (schema.sql:3): it is new\nDo one of these:\n");
+    }
+
+    @Test
+    void aViewWithoutColumnTypesDoesNotKeepTheTablesFromBeingGeneratedWhenThereAreNoViews() throws Exception
+    {
+        Path generated = tempDir.resolve("generated");
+        JooqGeneration.generate(tempDir, UntypedViewDatabase.class.getName(), generated, "scripts", "src/main/jooq/schema.sql", "includeViews", "false");
+
+        assertThat(generated.resolve("com/example/jooq/tables/Orders.java")).exists();
+        assertThat(generated.resolve("com/example/jooq/tables/Recent.java")).doesNotExist();
+    }
+
+    @Test
+    void theDefaultPartialReadIsTheFullRead() throws Exception
+    {
+        PartialSnapshotReadResult read = new FakeReader().readPartially(List.of(tempDir), "app");
+
+        assertThat(read.untypedViews()).isEmpty();
+        assertThat(read.result().warnings()).containsExactly("a warning");
+    }
+
+    /** {@link FakeSnapshotDatabase} with the view {@code app.recent}, whose column types its reader cannot tell. */
+    public static class UntypedViewDatabase extends FakeSnapshotDatabase
+    {
+
+        @Override
+        protected SnapshotReader reader()
+        {
+            return new FakeReader()
+            {
+                @Override
+                public PartialSnapshotReadResult readPartially(Collection<Path> filesOrDirectories, @Nullable String defaultSchema)
+                {
+                    InformationSchema model = TestModels.orders();
+                    model.getTables().add(new Table().withTableSchema("app").withTableName("recent").withTableType(TableType.VIEW));
+                    return new PartialSnapshotReadResult(new SnapshotReadResult(model, List.of()), List.of(new UntypedView("app", "recent", "schema.sql:3", "it is new")));
+                }
+            };
+        }
+
+    }
+
     /** A dialect database whose reader returns {@link TestModels#orders()} for any file, unless the file starts with FAIL. */
     public static class FakeSnapshotDatabase extends SnapshotXMLDatabase
     {
@@ -104,7 +157,7 @@ class SnapshotXMLDatabaseTest
 
     }
 
-    static final class FakeReader implements SnapshotReader
+    static class FakeReader implements SnapshotReader
     {
 
         static final List<List<Path>> READ = new CopyOnWriteArrayList<>();
