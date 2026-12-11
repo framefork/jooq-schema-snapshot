@@ -67,7 +67,7 @@ class SnapshotFileTest
     void joinsWithHeadersTerminatorsABlankLineBetweenObjectsAndALineBreakAtTheEnd()
     {
         String joined = SnapshotFile.join(List.of(
-            SnapshotObject.view("app", "order_totals", List.of("-- @jooq-column `id` int NOT NULL", "-- @jooq-column `total` int DEFAULT NULL"),
+            SnapshotObject.view("app", "order_totals", List.of("-- @column `id` int NOT NULL", "-- @column `total` int DEFAULT NULL"),
                 "CREATE VIEW `app`.`order_totals` AS select 1"),
             SnapshotObject.table("app", "orders", "CREATE TABLE `app`.`orders` (\n  `id` int NOT NULL\n)")));
 
@@ -76,8 +76,8 @@ class SnapshotFileTest
               `id` int NOT NULL
             );
 
-            -- @jooq-column `id` int NOT NULL
-            -- @jooq-column `total` int DEFAULT NULL
+            -- @column `id` int NOT NULL
+            -- @column `total` int DEFAULT NULL
             CREATE VIEW `app`.`order_totals` AS select 1;
             """);
     }
@@ -124,7 +124,7 @@ class SnapshotFileTest
         assertThatThrownBy(() -> SnapshotObject.table("app", "orders", "CREATE TABLE a;"))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("must not end with ';'");
-        assertThatThrownBy(() -> SnapshotObject.view("app", "v", List.of("-- @jooq-column `a` int\n-- @jooq-column `b` int"), "CREATE VIEW v"))
+        assertThatThrownBy(() -> SnapshotObject.view("app", "v", List.of("-- @column `a` int\n-- @column `b` int"), "CREATE VIEW v"))
             .isInstanceOf(IllegalArgumentException.class)
             .hasMessageContaining("spans more than one line");
     }

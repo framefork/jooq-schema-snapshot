@@ -23,7 +23,7 @@ import java.util.Set;
  * <pre>
  * CREATE TABLE `app`.`orders` (…) ENGINE=InnoDB;
  *
- * -- @jooq-column `id` bigint unsigned NOT NULL
+ * -- @column `id` bigint unsigned NOT NULL
  * CREATE … VIEW `app`.`order_totals` AS select …;
  * </pre>
  */

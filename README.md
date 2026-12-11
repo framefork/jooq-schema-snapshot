@@ -181,12 +181,12 @@ The dumper normalizes what would otherwise depend on the data or on who created 
 No SQL dialect states a view's column types in `CREATE VIEW`: the database derives them from the select. So the dumper writes them above the view, one comment line per column, in the view's column order:
 
 ```sql
--- @jooq-column `id` bigint unsigned NOT NULL
--- @jooq-column `total` decimal(12,2) DEFAULT NULL
+-- @column `id` bigint unsigned NOT NULL
+-- @column `total` decimal(12,2) DEFAULT NULL
 CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `app`.`order_totals` AS select …;
 ```
 
-The marker `-- @jooq-column ` is the same for every dialect; the payload after it is the dialect's own column-definition syntax. Because the header is a plain comment, the file stays valid SQL that any client loads unchanged.
+The marker `-- @column ` is the same for every dialect; the payload after it is the dialect's own column-definition syntax. Because the header is a plain comment, the file stays valid SQL that any client loads unchanged.
 
 The dumper's view header mode decides which views get a header:
 

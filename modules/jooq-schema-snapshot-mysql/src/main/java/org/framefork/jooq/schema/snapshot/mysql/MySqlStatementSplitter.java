@@ -25,9 +25,6 @@ final class MySqlStatementSplitter
     {
     }
 
-    /** The view column header marker of the library's first, unpublished versions. */
-    private static final String OLD_MARKER = "-- @column ";
-
     private static final Pattern USE = Pattern.compile("^USE (`(?:[^`]|``)+`)$");
 
     static List<RawStatement> split(String fileName, String content)
@@ -58,10 +55,6 @@ final class MySqlStatementSplitter
                     header.add(ViewColumnHeader.payload(line));
                     headerLines.add(i + 1);
                     continue;
-                }
-                if (line.startsWith(OLD_MARKER)) {
-                    throw new MySqlDdlException(fileName + ":" + (i + 1) + ": a view column header line with the old marker '" + OLD_MARKER.strip()
-                        + "'; the marker is now '" + ViewColumnHeader.MARKER.strip() + "', so export the snapshot again");
                 }
                 if (line.startsWith("--")) {
                     continue;

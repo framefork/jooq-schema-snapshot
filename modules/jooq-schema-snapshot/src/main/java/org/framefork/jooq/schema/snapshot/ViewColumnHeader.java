@@ -11,8 +11,8 @@ import java.util.Locale;
  * <p>For example, in the MySQL dialect's syntax:
  *
  * <pre>
- * -- @jooq-column `id` bigint unsigned NOT NULL
- * -- @jooq-column `total` decimal(12,2) DEFAULT NULL
+ * -- @column `id` bigint unsigned NOT NULL
+ * -- @column `total` decimal(12,2) DEFAULT NULL
  * CREATE … VIEW `app`.`order_totals` AS select …;
  * </pre>
  *
@@ -23,7 +23,7 @@ public final class ViewColumnHeader
 {
 
     /** The line prefix that marks a view column declaration. */
-    public static final String MARKER = "-- @jooq-column ";
+    public static final String MARKER = "-- @column ";
 
     private ViewColumnHeader()
     {

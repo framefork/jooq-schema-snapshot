@@ -13,7 +13,7 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 
 - A file holds any number of statements. A statement ends with `;` at the end of a line.
 - An object's schema comes from its qualified name (`` CREATE TABLE `app`.`orders` ``), else from the last `` USE `app`; `` in the file, else from a file name `<schema>.<object>.sql`. The dumper always qualifies names, so each statement stands alone.
-- Comment lines above a statement are kept with it. Lines starting with the view column header marker (`-- @jooq-column `) belong to the `CREATE VIEW` below them; above anything else they fail. A line with the marker of the library's unpublished first versions (`-- @column `) fails and asks for a fresh export.
+- Comment lines above a statement are kept with it. Lines starting with the view column header marker (`-- @column `) belong to the `CREATE VIEW` below them; above anything else they fail.
 - CRLF line ends read like LF, for checkouts with `core.autocrlf`.
 - Version comments such as `/*!80000 INVISIBLE */` are unwrapped.
 - Anything the reader does not recognize fails with a `MySqlDdlException` naming the file and line, so a new construct fails the build instead of generating something wrong.

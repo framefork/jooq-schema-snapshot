@@ -142,7 +142,7 @@ class MySqlDdlReaderTest
             CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select `s`.`t`.`id` AS `id`,`s`.`t`.`note` AS `note` from `s`.`t`;
             """);
         write("s.w.sql", """
-            -- @jooq-column `id` int NOT NULL DEFAULT '0' COMMENT 'x '
+            -- @column `id` int NOT NULL DEFAULT '0' COMMENT 'x '
             CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `w` AS select `s`.`t`.`id` AS `id` from `s`.`t`;
             """);
 
@@ -284,9 +284,9 @@ class MySqlDdlReaderTest
     void aViewWithAHeaderTakesItsColumnTypesFromTheHeader() throws IOException
     {
         write("s.v.sql", """
-            -- @jooq-column `id` bigint unsigned NOT NULL DEFAULT '0'
-            -- @jooq-column `date` datetime DEFAULT NULL
-            -- @jooq-column `amount` decimal(15,5) DEFAULT NULL
+            -- @column `id` bigint unsigned NOT NULL DEFAULT '0'
+            -- @column `date` datetime DEFAULT NULL
+            -- @column `amount` decimal(15,5) DEFAULT NULL
             CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select `r`.`id` AS `id`,cast(`r`.`day` as datetime) AS `date`,cast(`r`.`value` as decimal(15,5)) AS `amount` from `s`.`measurements` `r` where (`r`.`batch` = (select max(`x`.`batch`) from `s`.`measurements` `x`));
             """);
 
@@ -303,11 +303,31 @@ class MySqlDdlReaderTest
     }
 
     @Test
+    void ordinaryCommentsAroundAHeaderAreNoColumns() throws IOException
+    {
+        write("s.v.sql", """
+            -- the newest batch of measurements
+            -- @columns are declared below
+            --@column `ignored` int NOT NULL
+            -- @column `id` bigint unsigned NOT NULL DEFAULT '0'
+            -- @column `date` datetime DEFAULT NULL
+            -- maintained by hand
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select `r`.`id` AS `id`,cast(`r`.`day` as datetime) AS `date` from `s`.`measurements` `r`;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(info.getColumns()).extracting(Column::getColumnName).containsExactly("id", "date");
+        assertColumn(info, "id", "bigintunsigned", 0, 20, 0);
+        assertColumn(info, "date", "datetime", 0, 0, 0);
+    }
+
+    @Test
     void aHeaderThatDoesNotMatchTheSelectFails() throws IOException
     {
         write("s.v.sql", """
-            -- @jooq-column `id` bigint unsigned NOT NULL
-            -- @jooq-column `renamed` datetime DEFAULT NULL
+            -- @column `id` bigint unsigned NOT NULL
+            -- @column `renamed` datetime DEFAULT NULL
             CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select `r`.`id` AS `id`,cast(`r`.`day` as datetime) AS `date` from `s`.`measurements` `r`;
             """);
 
@@ -368,18 +388,6 @@ class MySqlDdlReaderTest
     {
         assertThat(MySqlDdlReader.tableComment(") ENGINE=InnoDB CONNECTION='mysql://host/db COMMENT=fake' COMMENT='the real one'")).isEqualTo("the real one");
         assertThat(MySqlDdlReader.tableComment(") ENGINE=InnoDB CONNECTION='COMMENT=fake'")).isEmpty();
-    }
-
-    @Test
-    void aHeaderWithTheOldMarkerFailsAskingForAFreshExport() throws IOException
-    {
-        write("s.v.sql", """
-            -- @column `id` int NOT NULL
-            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select 1 AS `id`;
-            """);
-
-        assertThatThrownBy(this::read).isInstanceOf(MySqlDdlException.class)
-            .hasMessage("s.v.sql:1: a view column header line with the old marker '-- @column'; the marker is now '-- @jooq-column', so export the snapshot again");
     }
 
     @Test
@@ -467,7 +475,7 @@ class MySqlDdlReaderTest
               CONSTRAINT `fk_child_parent` FOREIGN KEY (`parent_id`) REFERENCES `a`.`parent` (`id`)
             ) ENGINE=InnoDB;
 
-            -- @jooq-column `id` int NOT NULL
+            -- @column `id` int NOT NULL
             CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `a`.`v` AS select `p`.`id` AS `id` from `a`.`parent` `p`;
             """);
 
@@ -513,7 +521,7 @@ class MySqlDdlReaderTest
     void crlfLineEndsReadLikeLf() throws IOException
     {
         write("schema.sql", """
-            -- @jooq-column `id` int NOT NULL
+            -- @column `id` int NOT NULL
             CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` AS select `t`.`id` AS `id` from `s`.`t`;
 
             CREATE TABLE `s`.`t` (
@@ -546,12 +554,12 @@ class MySqlDdlReaderTest
               `id` int NOT NULL COMMENT 'ends with;'
             ) ENGINE=InnoDB;
 
-            -- @jooq-column `id` int NOT NULL
+            -- @column `id` int NOT NULL
             CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` AS select `t`.`id` AS `id` from `s`.`t`;
             """);
 
         assertThat(statements).extracting(SnapshotStatement::qualifiedName, SnapshotStatement::line).containsExactly(tuple("s.t", 1), tuple("s.v", 5));
-        assertThat(statements.get(1).text()).startsWith("-- @jooq-column `id` int NOT NULL\nCREATE ALGORITHM").endsWith("`s`.`t`;");
+        assertThat(statements.get(1).text()).startsWith("-- @column `id` int NOT NULL\nCREATE ALGORITHM").endsWith("`s`.`t`;");
     }
 
     @Test

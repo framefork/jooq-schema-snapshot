@@ -10,9 +10,9 @@ class ViewColumnHeaderTest
 {
 
     @Test
-    void theMarkerIsNamespaced()
+    void theMarkerIsTheSameForEveryDialect()
     {
-        assertThat(ViewColumnHeader.MARKER).isEqualTo("-- @jooq-column ");
+        assertThat(ViewColumnHeader.MARKER).isEqualTo("-- @column ");
     }
 
     @Test
@@ -20,7 +20,7 @@ class ViewColumnHeaderTest
     {
         String line = ViewColumnHeader.line("`id` bigint unsigned NOT NULL");
 
-        assertThat(line).isEqualTo("-- @jooq-column `id` bigint unsigned NOT NULL");
+        assertThat(line).isEqualTo("-- @column `id` bigint unsigned NOT NULL");
         assertThat(ViewColumnHeader.isHeaderLine(line)).isTrue();
         assertThat(ViewColumnHeader.payload(line)).isEqualTo("`id` bigint unsigned NOT NULL");
     }
@@ -29,8 +29,9 @@ class ViewColumnHeaderTest
     void otherCommentsAreNoHeaderLines()
     {
         assertThat(ViewColumnHeader.isHeaderLine("-- a comment")).isFalse();
-        assertThat(ViewColumnHeader.isHeaderLine("-- @column `id` int")).isFalse();
-        assertThat(ViewColumnHeader.isHeaderLine("-- @jooq-column")).isFalse();
+        assertThat(ViewColumnHeader.isHeaderLine("-- @columns `id` int")).isFalse();
+        assertThat(ViewColumnHeader.isHeaderLine("--@column `id` int")).isFalse();
+        assertThat(ViewColumnHeader.isHeaderLine("-- @column")).isFalse();
         assertThatThrownBy(() -> ViewColumnHeader.payload("-- a comment")).isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -45,8 +46,8 @@ class ViewColumnHeaderTest
     {
         ViewColumnHeader.Split split = ViewColumnHeader.split(List.of(
             "-- the totals per order",
-            "-- @jooq-column `id` bigint NOT NULL",
-            "-- @jooq-column `total` decimal(12,2) DEFAULT NULL",
+            "-- @column `id` bigint NOT NULL",
+            "-- @column `total` decimal(12,2) DEFAULT NULL",
             "-- maintained by hand"));
 
         assertThat(split.hasHeader()).isTrue();

@@ -8,8 +8,8 @@ import org.jspecify.annotations.Nullable;
  * {@code information_schema.COLUMNS}, so {@link MySqlDdlReader} reads it with the same column parser as a table's columns:
  *
  * <pre>
- * -- @jooq-column `id` bigint unsigned NOT NULL DEFAULT '0'
- * -- @jooq-column `date` datetime DEFAULT NULL
+ * -- @column `id` bigint unsigned NOT NULL DEFAULT '0'
+ * -- @column `date` datetime DEFAULT NULL
  * CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `app`.`v` AS select …
  * </pre>
  */
