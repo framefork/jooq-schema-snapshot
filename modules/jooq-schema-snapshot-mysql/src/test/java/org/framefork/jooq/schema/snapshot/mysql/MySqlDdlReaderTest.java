@@ -425,6 +425,25 @@ class MySqlDdlReaderTest
     }
 
     @Test
+    void anInvisibleGeneratedColumnIsNoGeneratedColumn() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `a` int NOT NULL,
+              `hidden` int GENERATED ALWAYS AS ((`a` * 2)) STORED /*!80023 INVISIBLE */,
+              `shown` int GENERATED ALWAYS AS ((`a` * 2)) STORED
+            ) ENGINE=InnoDB;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(column(info, "hidden").isIsGenerated()).isNull();
+        assertThat(column(info, "hidden").getGenerationExpression()).isNull();
+        assertThat(column(info, "hidden").getGenerationOption()).isNull();
+        assertThat(column(info, "shown").isIsGenerated()).isTrue();
+    }
+
+    @Test
     void aPlainProjectionOverAGeneratedColumnIsNoGeneratedColumn() throws IOException
     {
         write("s.t.sql", """

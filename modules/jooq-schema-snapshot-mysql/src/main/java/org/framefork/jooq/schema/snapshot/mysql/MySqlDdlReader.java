@@ -878,11 +878,11 @@ public final class MySqlDdlReader
                 // The user type MySQLDatabase gives an ENUM column; MySqlSnapshotDatabase declares the enum under it.
                 column.withUdtSchema(table.schema).withUdtName(table.name + "_" + c.name);
             }
-            // MySQLTableDefinition makes a column an identity only when EXTRA is exactly auto_increment, and MySQL adds INVISIBLE to it.
+            // MySQLTableDefinition compares EXTRA with exactly auto_increment, STORED GENERATED and VIRTUAL GENERATED, and MySQL adds INVISIBLE to it.
             if (c.autoIncrement && !c.invisible) {
                 column.withIsIdentity(true).withIdentityGeneration(IdentityGeneration.BY_DEFAULT);
             }
-            if (c.generated != null) {
+            if (c.generated != null && !c.invisible) {
                 column.withIsGenerated(true).withGenerationExpression(c.generated).withGenerationOption(c.generationOption);
             }
             return column;

@@ -51,10 +51,12 @@ CREATE TABLE `app`.`flyway_schema_history` (
 CREATE TABLE `app`.`events` (
   `seq` bigint unsigned NOT NULL AUTO_INCREMENT INVISIBLE,
   `name` varchar(50) NOT NULL,
+  `name_length` int GENERATED ALWAYS AS (char_length(`name`)) STORED INVISIBLE,
+  `name_lower` varchar(50) GENERATED ALWAYS AS (lower(`name`)) VIRTUAL INVISIBLE,
   PRIMARY KEY (`seq`)
 ) ENGINE=InnoDB;
 
-CREATE VIEW `app`.`event_names` AS SELECT `app`.`events`.`seq` AS `seq`, `app`.`events`.`name` AS `name` FROM `app`.`events`;
+CREATE VIEW `app`.`event_names` AS SELECT `app`.`events`.`seq` AS `seq`, `app`.`events`.`name` AS `name`, `app`.`events`.`name_length` AS `name_length` FROM `app`.`events`;
 
 CREATE VIEW `app`.`active_orders` AS SELECT `app`.`orders`.`id` AS `id`, `app`.`orders`.`status` AS `status`, `app`.`orders`.`express` AS `express`, `app`.`orders`.`note` AS `note` FROM `app`.`orders`;
 
