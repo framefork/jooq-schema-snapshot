@@ -1,5 +1,6 @@
 package org.framefork.jooq.schema.snapshot.gradle;
 
+import java.sql.DriverManager;
 import java.time.Duration;
 import javax.inject.Inject;
 import org.framefork.jooq.schema.snapshot.gradle.internal.DatabaseParameters;
@@ -187,6 +188,9 @@ public abstract class AbstractJooqSnapshotDatabaseTask extends DefaultTask
     /** A queue that runs the work with the tooling classpath in an isolated class loader. */
     protected WorkQueue workQueue()
     {
+        // The worker lists the registered JDBC drivers when it ends, and the first such call in a JVM loads those of the thread's context class loader.
+        // From here these are the drivers of the build script's classpath, which other build logic can rely on, and not those of the worker.
+        DriverManager.getDrivers();
         return getWorkerExecutor().classLoaderIsolation(spec -> spec.getClasspath().from(getToolingClasspath()));
     }
 

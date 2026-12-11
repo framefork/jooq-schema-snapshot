@@ -1,5 +1,6 @@
 package org.framefork.jooq.schema.snapshot.gradle.internal;
 
+import java.util.function.Consumer;
 import org.gradle.workers.WorkAction;
 
 /**
@@ -12,7 +13,18 @@ public abstract class GenerateFromSnapshotWorkAction implements WorkAction<Gener
     @Override
     public void execute()
     {
-        Workers.withContextClassLoader(getClass().getClassLoader(), () -> new SnapshotGeneration(getParameters()).run());
+        WorkerClassLoader.run(Task.class, GenerateParameters.class, getParameters());
+    }
+
+    static final class Task implements Consumer<GenerateParameters>
+    {
+
+        @Override
+        public void accept(GenerateParameters parameters)
+        {
+            Workers.withContextClassLoader(getClass().getClassLoader(), () -> new SnapshotGeneration(parameters).run());
+        }
+
     }
 
 }

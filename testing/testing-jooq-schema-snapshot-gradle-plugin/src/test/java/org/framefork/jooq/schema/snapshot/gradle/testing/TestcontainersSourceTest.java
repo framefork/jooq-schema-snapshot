@@ -144,6 +144,49 @@ class TestcontainersSourceTest
     }
 
     @Test
+    void aMigrationRunnerThatIsOnlyOnTheBuildScriptClasspathRuns()
+    {
+        ConsumerBuild build = flywayConsumer("mysql", "custom { runnerClass = \"com.example.NotesRunner\" }");
+        build.write("buildSrc/build.gradle.kts", """
+                plugins {
+                    `java-library`
+                }
+
+                repositories {
+                %s}
+
+                dependencies {
+                    compileOnly("org.framefork:jooq-schema-snapshot:%s")
+                }
+                """.formatted(ConsumerBuild.repositories(), ConsumerBuild.PLUGIN_VERSION))
+            .write("buildSrc/src/main/java/com/example/NotesRunner.java", """
+                package com.example;
+
+                import java.sql.Connection;
+                import java.sql.DriverManager;
+                import java.sql.Statement;
+                import java.util.Map;
+                import org.framefork.jooq.schema.snapshot.migration.MigrationRunner;
+                import org.framefork.jooq.schema.snapshot.migration.MigrationTarget;
+
+                public class NotesRunner implements MigrationRunner {
+                    @Override
+                    public void migrate(MigrationTarget target, Map<String, String> properties) throws Exception {
+                        try (Connection connection = DriverManager.getConnection(target.jdbcUrl(), target.username(), target.password()); Statement statement = connection.createStatement()) {
+                            statement.execute("CREATE TABLE notes (id bigint unsigned NOT NULL, PRIMARY KEY (id))");
+                        }
+                    }
+                }
+                """);
+
+        build.build("exportJooqSnapshot");
+        assertThat(build.read("src/main/jooq/schema.sql")).contains("CREATE TABLE `app`.`notes`", "CREATE TABLE `app`.`orders`");
+
+        // In the same daemon, which the first run's driver was registered in.
+        build.build("verifyJooqSnapshot");
+    }
+
+    @Test
     void withoutMigrationsAnEmptyDatabaseFailsTheDump()
     {
         ConsumerBuild build = new ConsumerBuild(dir).settings("").buildScript(ConsumerBuild.JOOQ_VERSION, """
