@@ -4,7 +4,6 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -44,10 +43,15 @@ import org.jspecify.annotations.Nullable;
  * <p>The dump also has the domains, composite types, tables and views whose definition the reader needs to know what a column or a function returns,
  * although they are left out or of another schema. A header line marks them.
  *
+ * <p>It leaves out what extensions own, unless the dialect option {@value #EXTENSION_OBJECTS_OPTION} is {@code true}.
+ *
  * <p>It uses {@code java.sql} only; the caller brings the JDBC driver.
  */
 public final class PostgresSchemaDumper implements SchemaDumper
 {
+
+    /** The dialect option that has the dump hold what extensions own, with the value {@code true}. */
+    public static final String EXTENSION_OBJECTS_OPTION = PostgresExtensionObjects.OPTION;
 
     /** Above a table: a foreign key that PostgreSQL made of one into a partitioned table, one per partition, and that no DDL creates. */
     static final String CONSTRAINT_HEADER = "@constraint";
@@ -61,7 +65,7 @@ public final class PostgresSchemaDumper implements SchemaDumper
     /** Above a view that has no columns, since a view without {@link #COLUMN_HEADER} looks like one whose columns were left out of the dump. */
     static final String NO_COLUMNS_HEADER = "@no-columns";
 
-    private static final Set<String> DIALECT_OPTIONS = Set.of();
+    private static final Set<String> DIALECT_OPTIONS = Set.of(PostgresExtensionObjects.OPTION);
 
     private static final String SCHEMAS = """
         SELECT nspname, quote_ident(nspname) AS quoted, obj_description(oid, 'pg_namespace') AS comment
@@ -71,7 +75,7 @@ public final class PostgresSchemaDumper implements SchemaDumper
 
     /** Without the sequences of identity columns, whose sequence depends on the column. */
     private static final String SEQUENCES = """
-        SELECT n.nspname, c.relname, quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS quoted, obj_description(c.oid, 'pg_class') AS comment,
+        SELECT c.oid, n.nspname, c.relname, quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS quoted, obj_description(c.oid, 'pg_class') AS comment,
             format_type(s.seqtypid, NULL) AS type, s.seqstart, s.seqincrement, s.seqmin, s.seqmax, s.seqcycle
         FROM pg_sequence s
         JOIN pg_class c ON c.oid = s.seqrelid
@@ -162,7 +166,7 @@ public final class PostgresSchemaDumper implements SchemaDumper
         """;
 
     private static final String DEFAULTS = """
-        SELECT n.nspname, c.relname, c.relkind, a.attname, pg_get_expr(d.adbin, d.adrelid) AS expression
+        SELECT c.oid, n.nspname, c.relname, c.relkind, a.attname, pg_get_expr(d.adbin, d.adrelid) AS expression
         FROM pg_attrdef d
         JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
         JOIN pg_class c ON c.oid = d.adrelid
@@ -207,9 +211,10 @@ public final class PostgresSchemaDumper implements SchemaDumper
         options.requireKnownDialectOptions(PostgresSnapshotDialect.ID, DIALECT_OPTIONS);
         List<String> schemas = options.schemas().isEmpty() ? defaultSchemas(connection) : options.schemas();
         PostgresCatalog catalog = new PostgresCatalog(connection);
-        List<Table> tables = new ArrayList<>(tables(catalog, schemas, options));
-        List<PostgresTypeDumper.Type> types = new ArrayList<>(PostgresTypeDumper.types(catalog, schemas, options));
-        List<PostgresRoutineDumper.Routine> routines = PostgresRoutineDumper.routines(catalog, schemas, options);
+        PostgresExtensionObjects leftOut = PostgresExtensionObjects.leftOut(catalog, options);
+        List<Table> tables = new ArrayList<>(tables(catalog, schemas, options, leftOut));
+        List<PostgresTypeDumper.Type> types = new ArrayList<>(PostgresTypeDumper.types(catalog, schemas, options, leftOut));
+        List<PostgresRoutineDumper.Routine> routines = PostgresRoutineDumper.routines(catalog, schemas, options, leftOut);
         // The reader needs the columns of the rows that a function returns, also of what is not dumped otherwise.
         Set<Long> rowRelations = routines.stream().map(PostgresRoutineDumper.Routine::rowRelation).collect(Collectors.toSet());
         Stream.concat(tables.stream().map(Table::oid), types.stream().map(PostgresTypeDumper.Type::relation)).forEach(rowRelations::remove);
@@ -227,9 +232,9 @@ public final class PostgresSchemaDumper implements SchemaDumper
         List<SnapshotObject> objects = new ArrayList<>();
         objects.addAll(schemas(catalog, schemas));
         objects.addAll(PostgresTypeDumper.objects(catalog, types, columns));
-        objects.addAll(PostgresTypeDumper.domains(catalog, schemas, options, columnTypes));
-        objects.addAll(PostgresTypeDumper.ranges(catalog, schemas, options));
-        objects.addAll(sequences(catalog, schemas, options));
+        objects.addAll(PostgresTypeDumper.domains(catalog, schemas, options, leftOut, columnTypes));
+        objects.addAll(PostgresTypeDumper.ranges(catalog, schemas, options, leftOut));
+        objects.addAll(sequences(catalog, schemas, options, leftOut));
         objects.addAll(tableObjects(catalog, tables.stream().filter(table -> !table.isView()).toList(), columns));
         objects.addAll(PostgresRoutineDumper.objects(catalog, routines, options));
         objects.addAll(viewObjects(catalog, options, tables.stream().filter(Table::isView).toList(), columns));
@@ -248,9 +253,9 @@ public final class PostgresSchemaDumper implements SchemaDumper
     }
 
     /**
-     * The qualified names ({@code schema.name}) of the tables, views, sequences, enums, composite types, range types, domains and routines of the schemas, the
-     * objects {@link #dump} dumps when no include or exclude pattern and no dump mode leaves one out, without reading their definitions. Overloaded routines
-     * have one name.
+     * The qualified names ({@code schema.name}) of everything in the schemas that {@link #dump} can dump: tables, views, sequences, enums, composite types,
+     * range types, domains and routines. They do not depend on patterns, dump modes or the option for extensions, and no definition is read. Overloaded
+     * routines have one name.
      */
     public static SortedSet<String> objectNames(Connection connection, List<String> schemas) throws SQLException
     {
@@ -272,34 +277,51 @@ public final class PostgresSchemaDumper implements SchemaDumper
         });
     }
 
-    private static List<SnapshotObject> sequences(PostgresCatalog catalog, List<String> schemas, DumpOptions options) throws SQLException
+    private static List<SnapshotObject> sequences(PostgresCatalog catalog, List<String> schemas, DumpOptions options, PostgresExtensionObjects leftOut) throws SQLException
     {
-        Set<PostgresName> hidden = sequencesHiddenByTablesLeftOut(catalog, schemas, options);
-        List<SnapshotObject> sequences = catalog.inSchemas(SEQUENCES, schemas, row -> {
-            String statement = "CREATE SEQUENCE " + row.getString("quoted") + " AS " + row.getString("type")
-                + " START " + row.getLong("seqstart") + " INCREMENT " + row.getLong("seqincrement")
-                + " MINVALUE " + row.getLong("seqmin") + " MAXVALUE " + row.getLong("seqmax") + (row.getBoolean("seqcycle") ? " CYCLE" : "")
-                + comment("SEQUENCE", row.getString("quoted"), row.getString("comment"));
-            return SnapshotObject.of(SnapshotObject.Kind.SEQUENCE, row.getString("nspname"), row.getString("relname"), statement);
-        });
-        return sequences.stream()
-            .filter(sequence -> options.selects(sequence.schema(), sequence.name()) && !hidden.contains(new PostgresName(sequence.schema(), sequence.name())))
-            .toList();
+        Set<PostgresName> hidden = sequencesHiddenByTablesLeftOut(catalog, schemas, options, leftOut);
+        return catalog.inSchemas(SEQUENCES, schemas, PostgresSchemaDumper::sequence).stream()
+            .filter(sequence -> options.selects(sequence.name().schema(), sequence.name().name()) && !leftOut.relations().contains(sequence.oid()) && !hidden.contains(sequence.name()))
+            .map(sequence -> SnapshotObject.of(SnapshotObject.Kind.SEQUENCE, sequence.name().schema(), sequence.name().name(), sequence.statement())).toList();
+    }
+
+    private record Sequence(long oid, PostgresName name, String statement)
+    {
+    }
+
+    private static Sequence sequence(ResultSet row) throws SQLException
+    {
+        String statement = "CREATE SEQUENCE " + row.getString("quoted") + " AS " + row.getString("type")
+            + " START " + row.getLong("seqstart") + " INCREMENT " + row.getLong("seqincrement")
+            + " MINVALUE " + row.getLong("seqmin") + " MAXVALUE " + row.getLong("seqmax") + (row.getBoolean("seqcycle") ? " CYCLE" : "")
+            + comment("SEQUENCE", row.getString("quoted"), row.getString("comment"));
+        return new Sequence(row.getLong("oid"), new PostgresName(row.getString("nspname"), row.getString("relname")), statement);
     }
 
     /**
      * jOOQ hides the sequence of a serial column because of the column's default (see {@link SerialSequence}), also when its configuration excludes the
      * column's table. The reader cannot see that in a file without the table, so the sequence goes with the table.
      */
-    private static Set<PostgresName> sequencesHiddenByTablesLeftOut(PostgresCatalog catalog, List<String> schemas, DumpOptions options) throws SQLException
+    private static Set<PostgresName> sequencesHiddenByTablesLeftOut(PostgresCatalog catalog, List<String> schemas, DumpOptions options, PostgresExtensionObjects leftOut)
+        throws SQLException
     {
-        Set<PostgresName> hidden = new HashSet<>();
-        catalog.inSchemas(DEFAULTS, schemas, row -> {
-            PostgresName table = new PostgresName(row.getString("nspname"), row.getString("relname"));
-            return selects(options, table.schema(), table.name(), row.getString("relkind"))
-                || SerialSequence.hiddenBy(table, row.getString("attname"), row.getString("expression")).map(hidden::add).orElse(false);
-        });
-        return hidden;
+        return catalog.inSchemas(DEFAULTS, schemas, PostgresSchemaDumper::columnDefault).stream()
+            .filter(column -> !selects(options, leftOut, column.relation(), column.table().schema(), column.table().name(), column.kind()))
+            .flatMap(column -> SerialSequence.hiddenBy(column.table(), column.name(), column.expression()).stream()).collect(Collectors.toSet());
+    }
+
+    /**
+     * A column with a default.
+     *
+     * @param relation the OID of its table
+     */
+    private record ColumnDefault(long relation, PostgresName table, String kind, String name, String expression)
+    {
+    }
+
+    private static ColumnDefault columnDefault(ResultSet row) throws SQLException
+    {
+        return new ColumnDefault(row.getLong("oid"), new PostgresName(row.getString("nspname"), row.getString("relname")), row.getString("relkind"), row.getString("attname"), row.getString("expression"));
     }
 
     /**
@@ -355,9 +377,9 @@ public final class PostgresSchemaDumper implements SchemaDumper
     {
     }
 
-    private static List<Table> tables(PostgresCatalog catalog, List<String> schemas, DumpOptions options) throws SQLException
+    private static List<Table> tables(PostgresCatalog catalog, List<String> schemas, DumpOptions options, PostgresExtensionObjects leftOut) throws SQLException
     {
-        return catalog.inSchemas(TABLES, schemas, PostgresSchemaDumper::table).stream().filter(table -> selects(options, table.schema(), table.name(), table.kind())).toList();
+        return catalog.inSchemas(TABLES, schemas, PostgresSchemaDumper::table).stream().filter(table -> selects(options, leftOut, table.oid(), table.schema(), table.name(), table.kind())).toList();
     }
 
     private static Table table(ResultSet row) throws SQLException
@@ -367,9 +389,9 @@ public final class PostgresSchemaDumper implements SchemaDumper
     }
 
     /** Whether the dump holds the table or view. */
-    private static boolean selects(DumpOptions options, String schema, String name, String kind)
+    private static boolean selects(DumpOptions options, PostgresExtensionObjects leftOut, long oid, String schema, String name, String kind)
     {
-        return options.selects(schema, name) && !(isView(kind) && options.views() == DumpMode.NONE);
+        return options.selects(schema, name) && !leftOut.relations().contains(oid) && !(isView(kind) && options.views() == DumpMode.NONE);
     }
 
     private static boolean isView(String kind)

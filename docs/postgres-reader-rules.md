@@ -26,7 +26,7 @@ Comment lines above a statement say what no DDL can:
 - `-- @references <foreign key> <index>`: the index a foreign key uses, when several unique indexes cover its columns. The choice depends on the order in which they were created.
 - `-- @not-generated`: jOOQ generates nothing for the statement's object, which is of a schema that is not dumped, or left out by an exclude pattern or a dump mode. It is in the file because the reader needs its definition: a domain that a column or another domain is of, or the table, view or composite type that a function returns rows of. A table then has only its columns, and a view a placeholder. Above a range type, it says that jOOQ reads only the functions of its multirange type.
 - `-- @column <name> <type>`: a column of the view below, one line per column in their order. A view without columns has `-- @no-columns` instead. The reader fails on a view with neither, so `viewColumnHeader = "never"` makes a file that it does not read, unless there are no views.
-- `-- @overload <n>`: jOOQ's number of a routine that shares its name with others. Functions, procedures and aggregates are numbered together, in the order of their OIDs as text, so by the age of the functions, and differently on another server. Trigger functions count here.
+- `-- @overload <n>`: jOOQ's number of a routine that shares its name with others. Functions, procedures and aggregates are numbered together, in the order of their OIDs as text, so by the age of the functions, and differently on another server. Trigger functions count here, except an extension's that are left out.
 - `-- @table`: of several functions of one name that return rows, jOOQ generates this one as a table.
 - `-- @returns <type>`: what the aggregate below returns, which `CREATE AGGREGATE` does not say.
 - `-- @array-type <type> <name>`: the name of the array type of `<type>`, when it is not `_<type>`. PostgreSQL picks another one when that name is taken or too long, and jOOQ shows it. It is above every object with a column or parameter of such arrays.
@@ -113,6 +113,16 @@ jOOQ leaves out an index
 - With `routines = "none"`, the range types are left out too.
 - Of several comments of one name, such as those of overloaded functions, jOOQ takes the last one, in no order. Both sides of the drift check take the one whose text sorts last by its bytes. jOOQ's own class can generate another one.
 
+## Extensions
+
+- What an extension owns is left out: routines, tables, views, sequences, enums, domains, composite and range types. With the dump option `postgres.extensionObjects = "true"`, it is dumped like everything else.
+- `pg_depend` says what an extension owns, by OID. So a user's function with the name of an extension's stays.
+- The live side of the drift check leaves the same out, in `PostgresLiveDatabase`. The option comes to it as a database property of jOOQ. jOOQ keeps the OID of a routine in a private field only, so the class reads that field, and fails with a message when a version of jOOQ does not have it.
+- jOOQ generates the first one of the functions and the table of one name. The extension's are left out before that, so a user's function or table is generated also where jOOQ's own class would generate the extension's.
+- The comments of an extension's objects are left out too, since jOOQ finds objects by name. So is, in every case, the comment of a base type, such as `cube`: jOOQ generates it for a function of the same name, and the dump has no base types to hold it.
+- The overloads of an extension count in the numbers: a user's `similarity(integer, integer)` is `Similarity2` without a `Similarity1`. Its trigger functions do not count.
+- A column, parameter or function of a type that an extension owns reads like one of a type that a pattern leaves out, with `-- @not-generated` where the reader needs the definition.
+
 ## Known gaps
 
 - A view with a column whose name has a line break: the dump fails, and names the view. Exclude it, or set `views = "none"`.
@@ -122,8 +132,11 @@ jOOQ leaves out an index
 - A function that returns rows and whose name is 53 to 57 bytes long: whether jOOQ reads it as a table depends on the length of its OID.
 - The functions of a range type are numbered as if they were created in OID order without a digit more in between.
 - The comment of a multirange type.
+- A range type that was added to an extension (`ALTER EXTENSION … ADD TYPE`): its functions do not become the extension's, so jOOQ generates them from the live database, and the dump leaves them out with the type.
+- With `tableValuedFunctionsAsRoutines = false`, a user's function with the name of an extension's that returns rows, and with `includeTriggerRoutines`, one with the name of an extension's trigger function. jOOQ numbers them differently with these settings, and the dump does not say so.
+- A user's function that shares its name with both a user's trigger function and a function of an extension, when its number is 1: jOOQ numbers it, the reader does not.
 - A role without privileges on some objects, such as one without `EXECUTE` on a function: jOOQ does not read these from the live database, and the dump holds them.
-- With `views = "none"`, a function that has the name of a view: the drift check excludes the view from the live side by its name, and the function with it. The dump holds the function. When the function returns rows, every other function with a parameter, a column or a result of the view's type differs too, because jOOQ takes the function's table for the view.
+- With `views = "none"`, a function that has the name of a view, also of an extension's view: the drift check excludes the view from the live side by its name, and the function with it. The dump holds the function. When the function returns rows, every other function with a parameter, a column or a result of the view's type differs too, because jOOQ takes the function's table for the view.
 - The comment of an index or constraint that has the name of a domain or composite type: jOOQ takes it for the comment of that.
 - An index with the name of a `NOT NULL` constraint: jOOQ leaves it out, and the reader, whose file does not hold these names, generates it. On PostgreSQL 18 the constraint can be of a column or a domain, on 17 of a domain only.
 - A domain over `oidvector` or `int2vector`, and columns of `oidvector[]` and `int2vector[]`.

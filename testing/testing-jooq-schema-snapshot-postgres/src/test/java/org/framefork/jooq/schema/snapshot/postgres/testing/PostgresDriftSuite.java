@@ -15,6 +15,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Savepoint;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -38,6 +39,7 @@ import org.framefork.jooq.schema.snapshot.check.ModelDiff;
 import org.framefork.jooq.schema.snapshot.check.SourceTreeDiff;
 import org.framefork.jooq.schema.snapshot.postgres.PostgresDdlException;
 import org.framefork.jooq.schema.snapshot.postgres.PostgresTestcontainers;
+import org.framefork.jooq.schema.snapshot.postgres.RenamedFieldLiveDatabase;
 import org.framefork.jooq.schema.snapshot.testcontainers.DialectTestcontainers;
 import org.framefork.jooq.schema.snapshot.testcontainers.DialectTestcontainersLookup;
 import org.jooq.codegen.GenerationTool;
@@ -64,6 +66,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.testcontainers.containers.JdbcDatabaseContainer;
+import org.testcontainers.images.builder.ImageFromDockerfile;
+import org.testcontainers.images.builder.Transferable;
 import org.testcontainers.utility.DockerImageName;
 
 /**
@@ -100,7 +104,7 @@ abstract class PostgresDriftSuite
     /** The names of the fixture files. */
     List<String> fixtures()
     {
-        return List.of("columns", "constraints", "indexes", "names", "partitions", "routine-comments", "routines", "search-path", "search-path-routines", "sequences", "types", "views");
+        return List.of("columns", "constraints", "extension-names", "extensions", "indexes", "names", "partitions", "routine-comments", "routines", "search-path", "search-path-routines", "sequences", "types", "views");
     }
 
     /**
@@ -146,6 +150,9 @@ abstract class PostgresDriftSuite
         container = testcontainers.create(DockerImageName.parse(image()));
         container.withTmpFs(Map.of(testcontainers.dataDirectory(), "rw"));
         container.withLabel("purpose", "jooq-schema-snapshot-drift-suite");
+        for (String file : List.of("tiny.control", "tiny--1.0.sql")) {
+            container.withCopyToContainer(Transferable.of(resource("/extension/" + file)), "/usr/share/postgresql/" + image().replaceFirst("postgres:(\\d+).*", "$1") + "/extension/" + file);
+        }
         container.start();
         for (String fixture : fixtures()) {
             load(fixture, sql(fixture));
@@ -175,6 +182,21 @@ abstract class PostgresDriftSuite
         }
     }
 
+    @Test
+    void anImageWithTheDataInItStarts() throws Exception
+    {
+        ImageFromDockerfile baked = new ImageFromDockerfile().withDockerfileFromBuilder(builder -> builder.from(image())
+            .env(Map.of("PGDATA", "/var/lib/baked", "POSTGRES_USER", "test", "POSTGRES_PASSWORD", "test", "POSTGRES_DB", "test"))
+            .run("echo 'CREATE TABLE baked (id int)' > /docker-entrypoint-initdb.d/baked.sql && docker-ensure-initdb.sh").build());
+        try (JdbcDatabaseContainer<?> bakedContainer = testcontainers.create(DockerImageName.parse(baked.get()))) {
+            bakedContainer.withStartupTimeout(Duration.ofSeconds(30));
+            bakedContainer.start();
+            try (Connection connection = testcontainers.privilegedConnection(bakedContainer)) {
+                assertThat(dialect.dumper().dump(connection, DumpOptions.defaults())).contains("CREATE TABLE public.baked");
+            }
+        }
+    }
+
     @ParameterizedTest
     @MethodSource("fixtures")
     void everyCaseOfTheFixtureShowsInTheJavaGeneratedFromTheLiveDatabase(String fixture) throws Exception
@@ -195,10 +217,14 @@ abstract class PostgresDriftSuite
         assertThat(failed).isEmpty();
     }
 
-    /** Without routines, a dump does not hold the comment of a function, which jOOQ generates for a table or sequence of the same name without one. */
+    /**
+     * Without routines, a dump does not hold the comment of a function, which jOOQ generates for a table or sequence of the same name without one. Without
+     * views, the drift check leaves out a function with the name of a view, also of an extension's, and the dump holds it.
+     */
     Stream<Arguments> fixturesAndModes()
     {
-        return fixtures().stream().flatMap(fixture -> Modes.all().stream().filter(modes -> modes.hasRoutines() || !fixture.equals("routine-comments")).map(modes -> arguments(fixture, modes)));
+        return fixtures().stream().flatMap(fixture -> Modes.all().stream().filter(modes -> modes.hasRoutines() || !fixture.equals("routine-comments"))
+            .filter(modes -> modes.views() != DumpMode.NONE || !fixture.equals("extension-names")).map(modes -> arguments(fixture, modes)));
     }
 
     @ParameterizedTest
@@ -411,7 +437,7 @@ abstract class PostgresDriftSuite
         for (String fixture : fixtures()) {
             List<String> schemas = schemas(fixture);
             try (Connection connection = connection(fixture)) {
-                List<String> dumped = dialect.reader().statements("schema.sql", dump(fixture, Modes.FULL)).stream()
+                List<String> dumped = dialect.reader().statements("schema.sql", dump(fixture, withExtensions(fixture, Modes.FULL))).stream()
                     .filter(statement -> statement.schema() != null && schemas.contains(statement.schema())).map(SnapshotStatement::qualifiedName)
                     // The names of routines have the types of their arguments.
                     .map(name -> name.replaceFirst("\\([^()]*\\)$", "")).toList();
@@ -474,6 +500,63 @@ abstract class PostgresDriftSuite
             .doesNotContain("app.over(", "app.over_rows(", "app.customers(", "CREATE FUNCTION app.span(");
         assertExcluded("routines", "app\\.(spans|address|customer)|app_reporting\\.ids_multirange");
         assertExcluded("routines", "app_reporting\\.(ids|over)|app\\.(mixed|reported_multi)");
+    }
+
+    static Stream<Modes> modes()
+    {
+        return Modes.all().stream();
+    }
+
+    @ParameterizedTest
+    @MethodSource("modes")
+    void jooqReadsTheObjectsOfExtensionsWhenTheOptionSaysSo(Modes modes) throws Exception
+    {
+        String excludes = modes.views() == DumpMode.NONE ? viewNames("extensions") : null;
+        Generated fromLive = generateFromLiveDatabase("extensions", modes, schemas("extensions"), Files.createTempDirectory(dir, "live"),
+            database -> database.withExcludes(excludes).withProperties(new Property().withKey("postgres.extensionObjects").withValue("true")));
+
+        assertThat(differences(fromLive, modes, schemas("extensions"), dump("extensions", withExtensions("extensions", modes)))).isEmpty();
+        assertThat(SourceTreeDiff.compare(fromLive.java(), live("extensions", modes).java())).isNotEmpty();
+    }
+
+    @Test
+    void theObjectsOfExtensionsAreLeftOutByDefault() throws Exception
+    {
+        String dump = dump("extensions", Modes.FULL);
+
+        assertThat(dump("extensions", options("extensions", Modes.FULL).dialectOption("postgres.extensionObjects", "false").build())).isEqualTo(dump);
+        assertThat(dump).doesNotContain("show_trgm", "CREATE TABLE app.tiny_table (", "CREATE SEQUENCE app.tiny_", "CREATE TYPE app.tiny_state", "AS RANGE")
+            .contains("-- @not-generated\nCREATE DOMAIN app.tiny_amount", "-- @not-generated\nCREATE TABLE app.tiny_rowtype", "-- @not-generated\nCREATE TYPE app.tiny_pair");
+        assertThatThrownBy(() -> dump("extensions", options("extensions", Modes.FULL).dialectOption("postgres.extensionObjects", "yes").build()))
+            .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("either true or false");
+        assertThatThrownBy(() -> generateFromLiveDatabase("extensions", Modes.FULL, schemas("extensions"), Files.createTempDirectory(dir, "live"),
+            database -> database.withProperties(new Property().withKey("postgres.extensionObjects").withValue("yes")))).hasStackTraceContaining("either true or false");
+    }
+
+    @Test
+    void onlyADatabaseWithAnExtensionNeedsThePrivateFieldOfJooq() throws Exception
+    {
+        UnaryOperator<Database> renamed = database -> database.withName(RenamedFieldLiveDatabase.class.getName());
+
+        Generated routines = generateFromLiveDatabase("routines", Modes.SIGNATURES, schemas("routines"), Files.createTempDirectory(dir, "live"), renamed);
+        assertThat(SourceTreeDiff.compare(routines.java(), live("routines", Modes.SIGNATURES).java())).isEmpty();
+        assertThatThrownBy(() -> generateFromLiveDatabase("extensions", Modes.SIGNATURES, schemas("extensions"), Files.createTempDirectory(dir, "live"), renamed))
+            .hasStackTraceContaining("no OID in the field renamed of org.jooq.meta.postgres.Postgres");
+    }
+
+    /** jOOQ numbers the overloads again without the functions that return rows. The numbers of the extension's scalar overloads still count. */
+    @Test
+    void overloadsOfAnExtensionCountAlsoWithoutFunctionsThatReturnRows() throws Exception
+    {
+        UnaryOperator<Database> settings = database -> database.withTableValuedFunctionsAsRoutines(false);
+        Generated fromLive = generateFromLiveDatabase("extensions", Modes.FULL, schemas("extensions"), Files.createTempDirectory(dir, "live"), settings);
+
+        assertThat(differences(fromLive, generateFromSnapshot(dump("extensions", Modes.FULL), schemas("extensions"), Modes.FULL, settings), Modes.FULL)).isEmpty();
+    }
+
+    private static DumpOptions withExtensions(String fixture, Modes modes) throws IOException
+    {
+        return options(fixture, modes).dialectOption("postgres.extensionObjects", "true").build();
     }
 
     /** Nothing this class changes about jOOQ's own one shows in the generated code, but for what jOOQ reads in no order. */
@@ -731,7 +814,12 @@ abstract class PostgresDriftSuite
 
     private static String sql(String fixture) throws IOException
     {
-        try (InputStream in = PostgresDriftSuite.class.getResourceAsStream("/fixture/" + fixture + ".sql")) {
+        return resource("/fixture/" + fixture + ".sql");
+    }
+
+    private static String resource(String path) throws IOException
+    {
+        try (InputStream in = PostgresDriftSuite.class.getResourceAsStream(path)) {
             return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
     }

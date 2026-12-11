@@ -3,6 +3,7 @@ package org.framefork.jooq.schema.snapshot.postgres;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -47,36 +48,32 @@ final class PostgresRoutineDumper
     private static final Set<String> PLPGSQL_RESULTS = Set.of("void", "trigger", "event_trigger");
 
     /**
-     * The routines, without the constructor functions that PostgreSQL creates with a range type. The numbers count these too, and trigger functions, since
-     * {@link PostgresSnapshotDatabase} knows which ones jOOQ leaves out. {@code row_relation} is the table, view or composite type whose columns jOOQ reads
+     * All routines, also the constructor functions that PostgreSQL creates with a range type, with the order that jOOQ numbers them in and, as
+     * {@code table_position}, the order that it reads the ones returning rows in. {@code row_relation} is the table, view or composite type whose columns jOOQ reads
      * as the ones of a function that returns rows.
      */
     private static final String ROUTINES = """
-        SELECT r.*
-        FROM (
-            SELECT p.oid, n.nspname, p.proname, quote_ident(n.nspname) || '.' || quote_ident(p.proname) AS quoted, obj_description(p.oid, 'pg_proc') AS comment,
-                p.prokind, p.proretset, p.prorettype,
-                count(*) OVER same_name AS overloads, row_number() OVER (same_name ORDER BY nameconcatoid(p.proname, p.oid)) AS overload,
-                count(*) OVER same_table AS table_overloads, row_number() OVER (same_table ORDER BY pg_get_function_arguments(p.oid)) AS table_overload,
-                CASE WHEN p.proretset AND NOT coalesce(p.proargmodes && '{o,t}', false) AND c.relkind IN ('r', 'p', 'f', 'v', 'c') THEN c.oid ELSE 0 END AS row_relation,
-                quote_ident(sn.nspname) || '.' || quote_ident(s.proname) AS sfunc, a.aggtranstype,
-                quote_ident(fn.nspname) || '.' || quote_ident(f.proname) AS finalfunc, a.agginitval
-            FROM pg_proc p
-            JOIN pg_namespace n ON n.oid = p.pronamespace
-            JOIN pg_type t ON t.oid = p.prorettype
-            LEFT JOIN pg_class c ON c.oid = t.typrelid
-            LEFT JOIN pg_aggregate a ON a.aggfnoid = p.oid
-            LEFT JOIN pg_proc s ON s.oid = a.aggtransfn
-            LEFT JOIN pg_namespace sn ON sn.oid = s.pronamespace
-            LEFT JOIN pg_proc f ON f.oid = a.aggfinalfn
-            LEFT JOIN pg_namespace fn ON fn.oid = f.pronamespace
-            WHERE n.nspname = ANY (?)
-            WINDOW same_name AS (PARTITION BY p.pronamespace, p.proname), same_table AS (PARTITION BY p.pronamespace, p.proname, p.proretset)
-        ) r
-        WHERE NOT EXISTS (
-            SELECT FROM pg_depend d
-            WHERE d.classid = 'pg_proc'::regclass AND d.objid = r.oid AND d.refclassid = 'pg_type'::regclass AND d.deptype = 'i'
-        )
+        SELECT p.oid, n.nspname, p.proname, quote_ident(n.nspname) || '.' || quote_ident(p.proname) AS quoted, obj_description(p.oid, 'pg_proc') AS comment,
+            p.prokind, p.proretset, p.prorettype,
+            row_number() OVER (ORDER BY nameconcatoid(p.proname, p.oid)) AS position, row_number() OVER (ORDER BY pg_get_function_arguments(p.oid)) AS table_position,
+            EXISTS (
+                SELECT FROM pg_depend d
+                WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.refclassid = 'pg_type'::regclass AND d.deptype = 'i'
+            ) AS of_range_type,
+            p.prorettype = 'trigger'::regtype AS is_trigger,
+            CASE WHEN p.proretset AND NOT coalesce(p.proargmodes && '{o,t}', false) AND c.relkind IN ('r', 'p', 'f', 'v', 'c') THEN c.oid ELSE 0 END AS row_relation,
+            quote_ident(sn.nspname) || '.' || quote_ident(s.proname) AS sfunc, a.aggtranstype,
+            quote_ident(fn.nspname) || '.' || quote_ident(f.proname) AS finalfunc, a.agginitval
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        JOIN pg_type t ON t.oid = p.prorettype
+        LEFT JOIN pg_class c ON c.oid = t.typrelid
+        LEFT JOIN pg_aggregate a ON a.aggfnoid = p.oid
+        LEFT JOIN pg_proc s ON s.oid = a.aggtransfn
+        LEFT JOIN pg_namespace sn ON sn.oid = s.pronamespace
+        LEFT JOIN pg_proc f ON f.oid = a.aggfinalfn
+        LEFT JOIN pg_namespace fn ON fn.oid = f.pronamespace
+        WHERE n.nspname = ANY (?)
         """;
 
     private static final String PARAMETERS = """
@@ -104,6 +101,11 @@ final class PostgresRoutineDumper
         long rowRelation, @Nullable Aggregate aggregate)
     {
 
+        Routine withHeaders(List<String> other)
+        {
+            return new Routine(oid, schema, name, quoted, comment, kind, returnsSet, returnType, other, rowRelation, aggregate);
+        }
+
         String type()
         {
             return switch (kind) {
@@ -111,6 +113,22 @@ final class PostgresRoutineDumper
                 case "p" -> "PROCEDURE";
                 default -> "FUNCTION";
             };
+        }
+    }
+
+    /**
+     * A routine as the query finds it.
+     *
+     * @param position its place in jOOQ's order, in which it numbers the routines of one name
+     * @param tablePosition its place in jOOQ's order of functions that return rows
+     * @param ofRangeType whether PostgreSQL created it with a range type
+     */
+    private record Found(Routine routine, int position, int tablePosition, boolean ofRangeType, boolean trigger)
+    {
+
+        PostgresName name()
+        {
+            return new PostgresName(routine.schema(), routine.name());
         }
     }
 
@@ -128,29 +146,47 @@ final class PostgresRoutineDumper
         }
     }
 
-    /** The routines the options select. */
-    static List<Routine> routines(PostgresCatalog catalog, List<String> schemas, DumpOptions options) throws SQLException
+    /**
+     * The routines the options select. They have jOOQ's numbers, which count the routines that are not dumped too: the ones of range types and of extensions.
+     * Only a trigger function of an extension does not count, since jOOQ reads none by default, and the reader would not know of it. The numbers count
+     * the other trigger functions, which {@link PostgresSnapshotDatabase} takes out of them again.
+     */
+    static List<Routine> routines(PostgresCatalog catalog, List<String> schemas, DumpOptions options, PostgresExtensionObjects leftOut) throws SQLException
     {
         if (options.routines() == DumpMode.NONE) {
             return List.of();
         }
-        return catalog.inSchemas(ROUTINES, schemas, PostgresRoutineDumper::routine).stream().filter(routine -> options.selects(routine.schema(), routine.name())).toList();
+        List<Found> counted = catalog.inSchemas(ROUTINES, schemas, PostgresRoutineDumper::found).stream()
+            .filter(found -> !(found.trigger() && leftOut.routines().contains(found.routine().oid())))
+            .sorted(Comparator.comparingInt(Found::position)).toList();
+        List<Found> dumped = counted.stream()
+            .filter(found -> !found.ofRangeType() && !leftOut.routines().contains(found.routine().oid()) && options.selects(found.routine().schema(), found.routine().name())).toList();
+        Map<PostgresName, List<Found>> overloads = counted.stream().collect(Collectors.groupingBy(Found::name));
+        Map<PostgresName, List<Found>> tables = dumped.stream().filter(found -> found.routine().returnsSet()).sorted(Comparator.comparingInt(Found::tablePosition))
+            .collect(Collectors.groupingBy(Found::name));
+        List<Routine> result = new ArrayList<>();
+        for (Found found : dumped) {
+            List<String> headers = new ArrayList<>();
+            List<Found> ofName = Objects.requireNonNull(overloads.get(found.name()), "the routine itself");
+            if (ofName.size() > 1) {
+                headers.add("-- " + OVERLOAD_HEADER + " " + (ofName.indexOf(found) + 1));
+            }
+            List<Found> tablesOfName = tables.getOrDefault(found.name(), List.of());
+            if (tablesOfName.size() > 1 && tablesOfName.getFirst().equals(found)) {
+                headers.add("-- " + TABLE_HEADER);
+            }
+            result.add(found.routine().withHeaders(headers));
+        }
+        return result;
     }
 
-    private static Routine routine(ResultSet row) throws SQLException
+    private static Found found(ResultSet row) throws SQLException
     {
         String stateFunction = row.getString("sfunc");
-        boolean returnsSet = row.getBoolean("proretset");
-        List<String> headers = new ArrayList<>();
-        if (row.getInt("overloads") > 1) {
-            headers.add("-- " + OVERLOAD_HEADER + " " + row.getInt("overload"));
-        }
-        if (returnsSet && row.getInt("table_overloads") > 1 && row.getInt("table_overload") == 1) {
-            headers.add("-- " + TABLE_HEADER);
-        }
-        return new Routine(row.getLong("oid"), row.getString("nspname"), row.getString("proname"), row.getString("quoted"), row.getString("comment"), row.getString("prokind"),
-            returnsSet, row.getLong("prorettype"), headers, row.getLong("row_relation"),
+        Routine routine = new Routine(row.getLong("oid"), row.getString("nspname"), row.getString("proname"), row.getString("quoted"), row.getString("comment"), row.getString("prokind"),
+            row.getBoolean("proretset"), row.getLong("prorettype"), List.of(), row.getLong("row_relation"),
             stateFunction == null ? null : new Aggregate(stateFunction, row.getLong("aggtranstype"), row.getString("finalfunc"), row.getString("agginitval")));
+        return new Found(routine, row.getInt("position"), row.getInt("table_position"), row.getBoolean("of_range_type"), row.getBoolean("is_trigger"));
     }
 
     static List<SnapshotObject> objects(PostgresCatalog catalog, List<Routine> routines, DumpOptions options) throws SQLException

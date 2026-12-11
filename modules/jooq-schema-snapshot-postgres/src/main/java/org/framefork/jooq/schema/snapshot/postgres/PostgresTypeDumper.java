@@ -45,7 +45,7 @@ final class PostgresTypeDumper
 
     /** The range types, whose multirange types can be in another schema. */
     private static final String RANGES = """
-        SELECT n.nspname, t.typname, quote_ident(n.nspname) || '.' || quote_ident(t.typname) AS quoted, obj_description(t.oid, 'pg_type') AS comment, r.rngsubtype,
+        SELECT t.oid, n.nspname, t.typname, quote_ident(n.nspname) || '.' || quote_ident(t.typname) AS quoted, obj_description(t.oid, 'pg_type') AS comment, r.rngsubtype,
             m.typname AS multirange_name, quote_ident(mn.nspname) || '.' || quote_ident(m.typname) AS quoted_multirange,
             CASE WHEN a.typname <> '_' || t.typname THEN quote_ident(a.typname) END AS array_type
         FROM pg_range r
@@ -136,9 +136,10 @@ final class PostgresTypeDumper
     }
 
     /** The enums and composite types the options select. */
-    static List<Type> types(PostgresCatalog catalog, List<String> schemas, DumpOptions options) throws SQLException
+    static List<Type> types(PostgresCatalog catalog, List<String> schemas, DumpOptions options, PostgresExtensionObjects leftOut) throws SQLException
     {
-        return catalog.inSchemas(TYPES, schemas, row -> type(row, row.getString("comment"), true)).stream().filter(type -> options.selects(type.schema(), type.name())).toList();
+        return catalog.inSchemas(TYPES, schemas, row -> type(row, row.getString("comment"), true)).stream()
+            .filter(type -> options.selects(type.schema(), type.name()) && !leftOut.types().contains(type.oid())).toList();
     }
 
     /** The composite types among these relations, of which the reader needs only the attributes. */
@@ -153,7 +154,7 @@ final class PostgresTypeDumper
             row.getLong("typrelid"), generated);
     }
 
-    private record Range(String schema, String name, String quoted, @Nullable String comment, long subtype, String multirangeName, String quotedMultirange,
+    private record Range(long oid, String schema, String name, String quoted, @Nullable String comment, long subtype, String multirangeName, String quotedMultirange,
         @Nullable String arrayType)
     {
     }
@@ -162,12 +163,12 @@ final class PostgresTypeDumper
      * The range types, of which jOOQ reads only the functions that PostgreSQL creates with them, so none in a dump without routines. A range type of which
      * jOOQ reads only the functions of the multirange type is not generated, and one the other way round does not say its multirange type.
      */
-    static List<SnapshotObject> ranges(PostgresCatalog catalog, List<String> schemas, DumpOptions options) throws SQLException
+    static List<SnapshotObject> ranges(PostgresCatalog catalog, List<String> schemas, DumpOptions options, PostgresExtensionObjects leftOut) throws SQLException
     {
         if (options.routines() == DumpMode.NONE) {
             return List.of();
         }
-        List<Range> ranges = catalog.inSchemas(RANGES, schemas, row -> new Range(row.getString("nspname"), row.getString("typname"), row.getString("quoted"), row.getString("comment"),
+        List<Range> ranges = catalog.inSchemas(RANGES, schemas, row -> new Range(row.getLong("oid"), row.getString("nspname"), row.getString("typname"), row.getString("quoted"), row.getString("comment"),
             row.getLong("rngsubtype"), row.getString("multirange_name"), row.getString("quoted_multirange"), row.getString("array_type")));
         Map<Long, TypeName> subtypes = typeNames(catalog, ranges.stream().map(Range::subtype).toList());
         List<SnapshotObject> result = new ArrayList<>();
@@ -175,7 +176,7 @@ final class PostgresTypeDumper
             boolean generated = options.selects(range.schema(), range.name());
             // PostgreSQL creates the functions of the multirange type in the schema of the range type.
             boolean multirangeGenerated = options.selects(range.schema(), range.multirangeName());
-            if (!generated && !multirangeGenerated) {
+            if (leftOut.types().contains(range.oid()) || (!generated && !multirangeGenerated)) {
                 continue;
             }
             TypeName subtype = Objects.requireNonNull(subtypes.get(range.subtype()), "the subtype of a range type");
@@ -228,14 +229,15 @@ final class PostgresTypeDumper
      *
      * @param usedTypes the OIDs of the types of the dumped columns
      */
-    static List<SnapshotObject> domains(PostgresCatalog catalog, List<String> schemas, DumpOptions options, Collection<Long> usedTypes) throws SQLException
+    static List<SnapshotObject> domains(PostgresCatalog catalog, List<String> schemas, DumpOptions options, PostgresExtensionObjects leftOut, Collection<Long> usedTypes)
+        throws SQLException
     {
         Map<Long, Domain> all = new TreeMap<>();
         catalog.all(DOMAINS, PostgresTypeDumper::domain).forEach(domain -> all.put(domain.oid(), domain));
 
         Map<Long, Domain> dumped = new HashMap<>();
         Deque<Long> found = new ArrayDeque<>(usedTypes);
-        all.values().stream().filter(domain -> generated(domain, schemas, options)).map(Domain::oid).forEach(found::add);
+        all.values().stream().filter(domain -> generated(domain, schemas, options, leftOut)).map(Domain::oid).forEach(found::add);
         while (!found.isEmpty()) {
             Domain domain = all.get(found.remove());
             if (domain != null && dumped.putIfAbsent(domain.oid(), domain) == null) {
@@ -246,7 +248,7 @@ final class PostgresTypeDumper
         Map<Long, List<String>> checks = catalog.byOid(CHECKS, dumped.keySet(), row -> row.getString("definition"));
         List<SnapshotObject> result = new ArrayList<>();
         for (Domain domain : dumped.values()) {
-            result.add(object(domain, generated(domain, schemas, options), checks.getOrDefault(domain.oid(), List.of())));
+            result.add(object(domain, generated(domain, schemas, options, leftOut), checks.getOrDefault(domain.oid(), List.of())));
         }
         return result;
     }
@@ -258,9 +260,9 @@ final class PostgresTypeDumper
             row.getString("typdefault"), arrayTypeHeader(row.getString("qualified_type"), row.getString("array_type")));
     }
 
-    private static boolean generated(Domain domain, List<String> schemas, DumpOptions options)
+    private static boolean generated(Domain domain, List<String> schemas, DumpOptions options, PostgresExtensionObjects leftOut)
     {
-        return schemas.contains(domain.schema()) && options.selects(domain.schema(), domain.name());
+        return schemas.contains(domain.schema()) && options.selects(domain.schema(), domain.name()) && !leftOut.types().contains(domain.oid());
     }
 
     private static SnapshotObject object(Domain domain, boolean generated, List<String> checks)
