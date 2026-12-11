@@ -31,6 +31,17 @@ class MySqlSchemaDumperTest
     }
 
     @Test
+    void normalizingDropsEveryFormOfADefinerButNoTextThatLooksLikeOne()
+    {
+        String expected = "CREATE ALGORITHM=MERGE SQL SECURITY INVOKER VIEW `v` AS select ' DEFINER=`a`@`b`' AS `a`";
+        for (String definer : List.of("`we``ird`@`%`", "``@`localhost`", "`a`@``", "`a@b SQL SECURITY`@`10.0.0.%`", "`a VIEW `` x`@`%`")) {
+            assertThat(MySqlSchemaDumper.normalize(expected.replace("SQL SECURITY INVOKER", "DEFINER=" + definer + " SQL SECURITY INVOKER"))).as(definer).isEqualTo(expected);
+        }
+        String table = "CREATE TABLE `t` (\n  `id` int NOT NULL COMMENT 'x DEFINER=`a`@`b`'\n) ENGINE=InnoDB";
+        assertThat(MySqlSchemaDumper.normalize(table)).isEqualTo(table);
+    }
+
+    @Test
     void aViewTakesTheSchemaQualifiedSelectInformationSchemaStores()
     {
         assertThat(MySqlSchemaDumper.withViewDefinition(

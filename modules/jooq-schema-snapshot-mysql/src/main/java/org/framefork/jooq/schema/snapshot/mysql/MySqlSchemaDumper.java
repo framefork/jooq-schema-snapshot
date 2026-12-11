@@ -56,7 +56,8 @@ public final class MySqlSchemaDumper implements SchemaDumper
 
     private static final Set<String> DIALECT_OPTIONS = Set.of(STRIP_TABLE_OPTIONS);
     private static final Pattern AUTO_INCREMENT = Pattern.compile(" AUTO_INCREMENT=\\d+");
-    private static final Pattern DEFINER = Pattern.compile(" DEFINER=`[^`]+`@`[^`]+`");
+    /** The definer of a view, in front of which only the algorithm stands. */
+    private static final Pattern DEFINER = Pattern.compile("^(CREATE(?: ALGORITHM=\\w+)?) DEFINER=`(?:[^`]|``)*`@`(?:[^`]|``)*`");
     private static final Set<String> STRIPPED_TABLE_OPTIONS = Set.of("ENGINE=", "DEFAULT CHARSET=", "COLLATE=", "ROW_FORMAT=");
 
     @Override
@@ -156,7 +157,7 @@ public final class MySqlSchemaDumper implements SchemaDumper
     /** {@code SHOW CREATE} output without what depends on the data or on who created the object. */
     static String normalize(String showCreate)
     {
-        return DEFINER.matcher(AUTO_INCREMENT.matcher(showCreate).replaceAll("")).replaceAll("");
+        return DEFINER.matcher(AUTO_INCREMENT.matcher(showCreate).replaceAll("")).replaceFirst("$1");
     }
 
     /** The {@code SHOW CREATE VIEW} statement with its select replaced by {@code definition}. */
