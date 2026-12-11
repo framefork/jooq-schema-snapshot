@@ -17,6 +17,9 @@ import org.junit.jupiter.api.Test;
 class DumpedObjectsTest
 {
 
+    /** The flags jOOQ compiles its patterns with by default. */
+    private static final int JOOQ_FLAGS = Pattern.COMMENTS | Pattern.CASE_INSENSITIVE;
+
     private static final Connection NO_CONNECTION = (Connection) Proxy.newProxyInstance(DumpedObjectsTest.class.getClassLoader(), new Class<?>[] {Connection.class},
         (proxy, method, arguments) -> {
             throw new UnsupportedOperationException(method.getName());
@@ -53,10 +56,18 @@ class DumpedObjectsTest
         assertThat(matched(DumpOptions.builder().schemas("app").views(DumpMode.NONE).excludes("app\\.orders").build())).containsExactly("app.order_totals", "app.orders");
     }
 
+    @Test
+    void aNameThatDiffersOnlyByCaseIsNotLeftOut() throws Exception
+    {
+        DumpOptions options = DumpOptions.builder().schemas("app").excludes("app\\.(Orders|weird\\.name)").build();
+
+        assertThat(matched(options)).containsExactly("app.Orders", "app.weird.name");
+    }
+
     private static List<String> matched(DumpOptions options) throws Exception
     {
-        Pattern pattern = Pattern.compile(String.valueOf(DumpedObjects.leftOut(dialect(), NO_CONNECTION, options)));
-        return List.of("app.add", "app.order_totals", "app.orders", "app.weird.name").stream().filter(name -> pattern.matcher(name).matches()).toList();
+        Pattern pattern = Pattern.compile(String.valueOf(DumpedObjects.leftOut(dialect(), NO_CONNECTION, options)), JOOQ_FLAGS);
+        return List.of("app.Orders", "app.add", "app.order_totals", "app.orders", "app.weird.name").stream().filter(name -> pattern.matcher(name).matches()).toList();
     }
 
     private static SnapshotDialect dialect()
@@ -67,7 +78,7 @@ class DumpedObjectsTest
             @Override
             public SortedSet<String> objectNames(Connection connection, List<String> schemas)
             {
-                return new TreeSet<>(List.of("app.add", "app.order_totals", "app.orders", "app.weird.name"));
+                return new TreeSet<>(List.of("app.Orders", "app.add", "app.order_totals", "app.orders", "app.weird.name"));
             }
 
             @Override
