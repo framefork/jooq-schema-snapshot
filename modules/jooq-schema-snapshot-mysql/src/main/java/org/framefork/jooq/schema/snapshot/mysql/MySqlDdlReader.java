@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -282,7 +283,7 @@ public final class MySqlDdlReader
     {
         MySqlLexer lexer = new MySqlLexer(line);
         if (line.startsWith("`")) {
-            table.columns.add(parseColumn(lexer));
+            table.columns.add(parseColumn(lexer, false));
         } else if (line.startsWith("PRIMARY KEY")) {
             lexer.expect("PRIMARY");
             lexer.expect("KEY");
@@ -366,7 +367,8 @@ public final class MySqlDdlReader
         return new ParsedForeignKey(name, columns, refSchema, refTable, refColumns, onDelete, onUpdate);
     }
 
-    private static ParsedColumn parseColumn(MySqlLexer lexer)
+    /** @param header whether the definition is a line of a {@link ViewColumnHeader}, which holds a default as information_schema reports it */
+    private static ParsedColumn parseColumn(MySqlLexer lexer, boolean header)
     {
         String name = lexer.identifier();
         String type = lexer.word().toLowerCase(Locale.ROOT);
@@ -408,7 +410,7 @@ public final class MySqlDdlReader
                     column.generated = informationSchemaExpression(lexer.parenthesised());
                     column.generationOption = lexer.word().toUpperCase(Locale.ROOT);
                 }
-                case "DEFAULT" -> column.defaultValue = parseDefault(lexer);
+                case "DEFAULT" -> column.defaultValue = type.endsWith("binary") && !header ? parseBinaryDefault(lexer) : parseDefault(lexer);
                 default -> throw lexer.fail("unexpected column attribute " + attribute);
             }
         }
@@ -438,6 +440,31 @@ public final class MySqlDdlReader
             return "b" + lexer.string();
         }
         return lexer.word();
+    }
+
+    /**
+     * The default of a {@code binary} or {@code varbinary} column. SHOW CREATE TABLE prints it as a string, or as {@code 0x00FF} when it is no UTF-8, and
+     * information_schema reports its bytes in hexadecimal, up to the first zero byte.
+     */
+    private static @Nullable String parseBinaryDefault(MySqlLexer lexer)
+    {
+        String next = lexer.peek();
+        byte[] bytes;
+        if (next.startsWith("'")) {
+            bytes = MySqlLexer.unquoteString(lexer.string()).getBytes(StandardCharsets.UTF_8);
+        } else if (next.startsWith("0x")) {
+            bytes = HexFormat.of().parseHex(lexer.word().substring(2));
+        } else {
+            return parseDefault(lexer);
+        }
+        if (bytes.length == 0) {
+            return "";
+        }
+        int length = 0;
+        while (length < bytes.length && bytes[length] != 0) {
+            length++;
+        }
+        return "0x" + HexFormat.of().withUpperCase().formatHex(bytes, 0, length);
     }
 
     private record KeyParts(List<String> columns, boolean functional, Set<String> descending)
@@ -505,7 +532,7 @@ public final class MySqlDdlReader
         if (!header.isEmpty()) {
             for (int i = 0; i < header.size(); i++) {
                 try {
-                    table.columns.add(parseColumn(new MySqlLexer(header.get(i))));
+                    table.columns.add(parseColumn(new MySqlLexer(header.get(i)), true));
                 } catch (IllegalArgumentException e) {
                     throw new MySqlDdlException(table.file + ":" + headerLines.get(i) + ": " + e.getMessage(), e);
                 }

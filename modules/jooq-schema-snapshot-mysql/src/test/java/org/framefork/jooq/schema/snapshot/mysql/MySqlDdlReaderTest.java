@@ -185,6 +185,32 @@ class MySqlDdlReaderTest
     }
 
     @Test
+    void binaryDefaultsAreReadAsHexadecimalUpToTheFirstZeroByte() throws IOException
+    {
+        write("s.sql", """
+            CREATE TABLE `s`.`t` (
+              `padded` binary(4) NOT NULL DEFAULT 'ab\\0\\0',
+              `text` varbinary(9) DEFAULT 'ž\\\\''\\n',
+              `hex` varbinary(9) DEFAULT 0xFF410042,
+              `zero` varbinary(9) DEFAULT 0x00FF,
+              `empty` varbinary(9) DEFAULT '',
+              `none` varbinary(9) DEFAULT NULL,
+              `expression` varbinary(9) DEFAULT (_utf8mb4'ab')
+            ) ENGINE=InnoDB;
+
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` AS select `s`.`t`.`padded` AS `copied` from `s`.`t`;
+
+            -- @column `typed` binary(4) NOT NULL DEFAULT '0x6162'
+            CREATE VIEW `s`.`w` AS select NULL AS `typed` from DUAL where false;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(info.getColumns()).extracting(Column::getColumnName, Column::getColumnDefault).containsExactly(tuple("padded", "0x6162"), tuple("text", "0xC5BE5C270A"),
+            tuple("hex", "0xFF41"), tuple("zero", "0x"), tuple("empty", ""), tuple("none", null), tuple("expression", "_utf8mb4\\'ab\\'"), tuple("copied", "0x6162"), tuple("typed", "0x6162"));
+    }
+
+    @Test
     void commentsAreReadAsInformationSchemaReportsThemAndEmptyWhereThereIsNone() throws IOException
     {
         write("s.t.sql", """

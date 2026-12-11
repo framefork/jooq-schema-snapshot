@@ -33,6 +33,7 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 - `AUTO_INCREMENT` is an identity column, generated `BY DEFAULT`, unless the column is `INVISIBLE`: `MySQLDatabase` reads no identity of an invisible column. MySQL's generated invisible primary key `my_row_id` is one.
 - Defaults are stored as `information_schema.COLUMNS.COLUMN_DEFAULT` stores them:
   - a quoted literal is its value, unquoted, for numbers too (`DEFAULT '0'` is `0`);
+  - a literal of a `binary` or `varbinary` column is its bytes in hexadecimal, up to the first zero byte (`DEFAULT 'ab'` is `0x6162`), unless it is empty;
   - `DEFAULT NULL` and no default are no default;
   - `CURRENT_TIMESTAMP(n)` and bit literals (`b'0'`) are kept verbatim;
   - an expression default `(json_object(_utf8mb4'a',json_array()))` is the text inside the parentheses, with every `'` escaped as `\'` and every `\` as `\\`.
