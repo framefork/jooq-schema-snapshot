@@ -698,6 +698,32 @@ class MySqlDdlReaderTest
     }
 
     @Test
+    void theDefinitionOfAViewThatStartsWithAParenthesisIsInUpperCase() throws IOException
+    {
+        write("s.v.sql", """
+            -- @column `x` bigint NOT NULL
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` (`x`) AS (select 1 AS `1` limit 1) union select 2 AS `2`;
+            """);
+
+        assertThat(read().getViews()).extracting(View::getViewDefinition).containsExactly("CREATE VIEW `v` AS (select 1 AS `1` limit 1) union select 2 AS `2`");
+    }
+
+    @Test
+    void selectAliasesAreTheOnesOfTheFirstSelect()
+    {
+        assertThat(MySqlDdlReader.selectAliases("with `x` as (select `a` AS `no` from `t` where (`b` = ')')), `y` (`q`) as (select 1 AS `1`) select `x`.`a` AS `a`,`y`.`q` AS `q` from (`x` join `y`)"))
+            .containsExactly("a", "q");
+        assertThat(MySqlDdlReader.selectAliases("with recursive `r` (`n`) as (select 1 AS `1` union all select (`r`.`n` + 1) AS `n+1` from `r`) select `r`.`n` AS `n` from `r`")).containsExactly("n");
+        assertThat(MySqlDdlReader.selectAliases("(select `t`.`a` AS `a`,(select 1 from `u`) AS `s` from `t` limit 1) union all select 3 AS `3`,4 AS `4` order by `a`")).containsExactly("a", "s");
+        assertThat(MySqlDdlReader.selectAliases("((select `t`.`a` AS `a` from `t` limit 1) union (select 3 AS `3`))")).containsExactly("a");
+        assertThat(MySqlDdlReader.selectAliases("select 1 AS `one`,'from' AS `text` union select 2 AS `2`,'x' AS `x`")).containsExactly("one", "text");
+        assertThat(MySqlDdlReader.selectAliases("select 1 AS `one` limit 1")).containsExactly("one");
+        assertThat(MySqlDdlReader.selectAliases("select NULL AS `one` from DUAL  where false")).containsExactly("one");
+        assertThat(MySqlDdlReader.selectAliases("values row(1,2)")).isNull();
+        assertThat(MySqlDdlReader.selectAliases("with `x` as select 1")).isNull();
+    }
+
+    @Test
     void selectAliasesAreTheTopLevelOnes()
     {
         assertThat(MySqlDdlReader.selectAliases("select `a`.`b` AS `x`,cast(`c` as decimal(10,2)) AS `y`,(select 1 AS `z` from `t`) AS `w` from `t` where `a` = ','"))

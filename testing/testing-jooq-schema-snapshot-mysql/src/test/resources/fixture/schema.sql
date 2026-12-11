@@ -84,6 +84,13 @@ CREATE VIEW `app`.`site_list` AS SELECT * FROM `app`.`sites`;
 CREATE VIEW `app`.`site_extremes` AS SELECT max(`features`) AS `features`, `opened`, any_value(`code`) AS `code`, any_value(`photo`) AS `photo`, any_value(`position`) AS `position`,
 any_value(`area`) AS `area`, st_union(any_value(`area`), any_value(`areas`)) AS `areas`, any_value(`kind`) AS `kind` FROM `app`.`sites` GROUP BY `opened`;
 
+CREATE VIEW `app`.`big_orders` AS WITH RECURSIVE `steps` (`n`) AS (SELECT 1 UNION ALL SELECT `n` + 1 FROM `steps` WHERE `n` < 3), `big` AS (SELECT `id` FROM `app`.`orders` WHERE `note` <> ')')
+SELECT `big`.`id`, `steps`.`n` FROM `big` JOIN `steps`;
+
+CREATE VIEW `app`.`first_ids` (`first`) AS (SELECT `id` FROM `app`.`orders` LIMIT 1) UNION ALL (SELECT `id` FROM `app`.`order_items` LIMIT 1);
+
+CREATE VIEW `app`.`numbers` AS SELECT 1 AS `one`, 'from' AS `text` UNION SELECT 2, 'x' LIMIT 1;
+
 CREATE VIEW `app`.`event_names` AS SELECT `app`.`events`.`seq` AS `seq`, `app`.`events`.`name` AS `name`, `app`.`events`.`name_length` AS `name_length` FROM `app`.`events`;
 
 CREATE VIEW `app`.`active_orders` AS SELECT `app`.`orders`.`id` AS `id`, `app`.`orders`.`status` AS `status`, `app`.`orders`.`express` AS `express`, `app`.`orders`.`note` AS `note` FROM `app`.`orders`;

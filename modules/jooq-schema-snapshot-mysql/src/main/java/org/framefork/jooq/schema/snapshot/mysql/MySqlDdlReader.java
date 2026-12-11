@@ -493,8 +493,9 @@ public final class MySqlDdlReader
         List<String> names = head.columns() != null ? head.columns() : selectAliases(select);
         table.view = true;
         if (names == null || !select.equals(MySqlViewPlaceholder.select(names))) {
-            // information_schema.VIEWS.VIEW_DEFINITION is the select; MySQLDatabase prefixes it with `create view <name> as`.
-            table.viewDefinition = "create view `" + table.name + "` as " + select;
+            // information_schema.VIEWS.VIEW_DEFINITION is the select; MySQLDatabase prefixes it with `create view <name> as`, in upper case when the
+            // select starts with no lower-case letter, such as with a parenthesis.
+            table.viewDefinition = Character.isLowerCase(select.charAt(0)) ? "create view `" + table.name + "` as " + select : "CREATE VIEW `" + table.name + "` AS " + select;
         }
 
         if (!header.isEmpty()) {
@@ -603,32 +604,40 @@ public final class MySqlDdlReader
             + "WHERE TABLE_SCHEMA = '" + table.schema + "' AND TABLE_NAME = '" + table.name + "' ORDER BY ORDINAL_POSITION reports them";
     }
 
-    /** The top-level {@code AS `alias`} of every item of the select list, or null when an item has none. */
+    /**
+     * The aliases of a view's select, the {@code AS `alias`} at the end of every item of its select list, or null when an item has none. A view that
+     * combines several selects takes the names of the first one, which MySQL can print in parentheses, and a {@code with} clause comes before it.
+     */
     static @Nullable List<String> selectAliases(String select)
     {
         MySqlLexer lexer = new MySqlLexer(select);
+        try {
+            skipWithClause(lexer);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        while (lexer.peek().equals("(")) {
+            lexer.next();
+        }
         if (!lexer.peekIs("select")) {
             return null;
         }
         lexer.next();
         List<String> aliases = new ArrayList<>();
         int depth = 0;
-        String previous = null;
-        String last = null;
+        String previous = "";
+        String last = "";
         while (true) {
             String token = lexer.next();
-            boolean end = token.isEmpty() || (depth == 0 && (token.equals(",") || token.equalsIgnoreCase("from")));
-            if (end) {
-                if (last == null || !"AS".equalsIgnoreCase(previous) || !last.startsWith("`")) {
-                    return null;
-                }
+            // Nothing but an item's end has an alias outside of parentheses.
+            boolean alias = depth == 0 && previous.equalsIgnoreCase("AS") && last.startsWith("`");
+            if (alias) {
                 aliases.add(MySqlLexer.unquoteIdentifier(last));
                 if (!token.equals(",")) {
                     return aliases;
                 }
-                previous = null;
-                last = null;
-                continue;
+            } else if (token.isEmpty() || (depth == 0 && (token.equals(",") || token.equals(")") || token.equalsIgnoreCase("from")))) {
+                return null;
             }
             if (token.equals("(")) {
                 depth++;
@@ -637,6 +646,30 @@ public final class MySqlDdlReader
             }
             previous = last;
             last = token;
+        }
+    }
+
+    /** Reads past {@code with recursive `a` (`x`) as (…), `b` as (…)}, when the select starts with it. */
+    private static void skipWithClause(MySqlLexer lexer)
+    {
+        if (!lexer.peekIs("with")) {
+            return;
+        }
+        lexer.next();
+        if (lexer.peekIs("recursive")) {
+            lexer.next();
+        }
+        while (true) {
+            lexer.identifier();
+            if (lexer.peek().equals("(")) {
+                lexer.parenthesised();
+            }
+            lexer.expect("as");
+            lexer.parenthesised();
+            if (!lexer.peek().equals(",")) {
+                return;
+            }
+            lexer.next();
         }
     }
 
