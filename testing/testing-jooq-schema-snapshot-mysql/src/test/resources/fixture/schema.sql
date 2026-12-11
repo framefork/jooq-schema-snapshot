@@ -48,6 +48,14 @@ CREATE TABLE `app`.`flyway_schema_history` (
   PRIMARY KEY (`installed_rank`)
 ) ENGINE=InnoDB;
 
+CREATE TABLE `app`.`events` (
+  `seq` bigint unsigned NOT NULL AUTO_INCREMENT INVISIBLE,
+  `name` varchar(50) NOT NULL,
+  PRIMARY KEY (`seq`)
+) ENGINE=InnoDB;
+
+CREATE VIEW `app`.`event_names` AS SELECT `app`.`events`.`seq` AS `seq`, `app`.`events`.`name` AS `name` FROM `app`.`events`;
+
 CREATE VIEW `app`.`active_orders` AS SELECT `app`.`orders`.`id` AS `id`, `app`.`orders`.`status` AS `status`, `app`.`orders`.`express` AS `express`, `app`.`orders`.`note` AS `note` FROM `app`.`orders`;
 
 CREATE VIEW `app`.`item_lines` AS SELECT `app`.`order_items`.`id` AS `id`, `app`.`order_items`.`sku` AS `sku`, `app`.`order_items`.`total` AS `total` FROM `app`.`order_items`;
@@ -65,3 +73,12 @@ CREATE TABLE `app_reporting`.`daily_sales` (
 CREATE VIEW `app_reporting`.`busy_days` AS SELECT `app_reporting`.`daily_sales`.`day` AS `day`, `app_reporting`.`daily_sales`.`orders` AS `orders` FROM `app_reporting`.`daily_sales`;
 
 CREATE VIEW `app_reporting`.`monthly_sales` AS SELECT extract(YEAR_MONTH FROM `day`) AS `month`, sum(`amount`) AS `amount` FROM `app_reporting`.`daily_sales` GROUP BY extract(YEAR_MONTH FROM `day`);
+
+-- MySQL gives a table without a primary key the invisible AUTO_INCREMENT column my_row_id.
+SET SESSION sql_generate_invisible_primary_key = ON;
+
+CREATE TABLE `app_reporting`.`notes` (
+  `note` varchar(100) NOT NULL
+) ENGINE=InnoDB;
+
+SET SESSION sql_generate_invisible_primary_key = OFF;

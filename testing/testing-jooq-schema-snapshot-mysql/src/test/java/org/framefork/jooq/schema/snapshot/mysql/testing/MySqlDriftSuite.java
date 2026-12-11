@@ -161,7 +161,7 @@ abstract class MySqlDriftSuite
         String dumped = Files.readString(snapshot);
         List<SnapshotStatement> statements = dialect.reader().statements("schema.sql", dumped);
         assertThat(statements).extracting(SnapshotStatement::qualifiedName).containsExactly(
-            "app.customers", "app.flyway_schema_history", "app.order_items", "app.orders", "app_reporting.daily_sales", "app.active_orders", "app.item_lines", "app.order_totals",
+            "app.customers", "app.events", "app.flyway_schema_history", "app.order_items", "app.orders", "app_reporting.daily_sales", "app_reporting.notes", "app.active_orders", "app.event_names", "app.item_lines", "app.order_totals",
             "app_reporting.busy_days", "app_reporting.monthly_sales");
 
         try (Connection connection = root(); Statement statement = connection.createStatement()) {
@@ -184,10 +184,10 @@ abstract class MySqlDriftSuite
     void theDumpOptionsSelectSchemasAndObjects() throws Exception
     {
         assertThat(objects(DumpOptions.builder().build())).as("the connection's database")
-            .containsExactly("app.customers", "app.flyway_schema_history", "app.order_items", "app.orders", "app.active_orders", "app.item_lines", "app.order_totals");
-        assertThat(objects(DumpOptions.builder().schemas("app_reporting").build())).containsExactly("app_reporting.daily_sales", "app_reporting.busy_days", "app_reporting.monthly_sales");
+            .containsExactly("app.customers", "app.events", "app.flyway_schema_history", "app.order_items", "app.orders", "app.active_orders", "app.event_names", "app.item_lines", "app.order_totals");
+        assertThat(objects(DumpOptions.builder().schemas("app_reporting").build())).containsExactly("app_reporting.daily_sales", "app_reporting.notes", "app_reporting.busy_days", "app_reporting.monthly_sales");
         assertThat(objects(DumpOptions.builder().schemas(SCHEMAS).excludes("app\\.flyway_schema_history", "app_reporting\\..*").build()))
-            .containsExactly("app.customers", "app.order_items", "app.orders", "app.active_orders", "app.item_lines", "app.order_totals");
+            .containsExactly("app.customers", "app.events", "app.order_items", "app.orders", "app.active_orders", "app.event_names", "app.item_lines", "app.order_totals");
         assertThat(objects(DumpOptions.builder().schemas(SCHEMAS).includes("app\\.order.*").excludes("app\\.order_totals").build()))
             .containsExactly("app.order_items", "app.orders");
     }
@@ -203,7 +203,7 @@ abstract class MySqlDriftSuite
     @Test
     void theHeaderModesDecideWhichViewsGetAHeader() throws Exception
     {
-        assertThat(headedViews(ViewColumnHeader.Mode.ALWAYS)).containsExactly("app.active_orders", "app.item_lines", "app.order_totals", "app_reporting.busy_days", "app_reporting.monthly_sales");
+        assertThat(headedViews(ViewColumnHeader.Mode.ALWAYS)).containsExactly("app.active_orders", "app.event_names", "app.item_lines", "app.order_totals", "app_reporting.busy_days", "app_reporting.monthly_sales");
         assertThat(headedViews(ViewColumnHeader.Mode.WHEN_NEEDED)).containsExactly("app.order_totals", "app_reporting.monthly_sales");
         assertThat(headedViews(ViewColumnHeader.Mode.NEVER)).isEmpty();
 
@@ -214,7 +214,7 @@ abstract class MySqlDriftSuite
             .hasMessageContaining(ViewColumnHeader.MARKER);
         // Without the views the reader cannot type, a snapshot without headers reads.
         Path neverWithoutComputedViews = dump(DumpOptions.builder().schemas(SCHEMAS).viewColumnHeader(ViewColumnHeader.Mode.NEVER).excludes("app\\.order_totals", "app_reporting\\.monthly_sales").build(), "never-2.sql");
-        assertThat(dialect.reader().read(List.of(neverWithoutComputedViews)).informationSchema().getViews()).hasSize(3);
+        assertThat(dialect.reader().read(List.of(neverWithoutComputedViews)).informationSchema().getViews()).hasSize(4);
     }
 
     private void assertModelsEqual(Path snapshot) throws IOException

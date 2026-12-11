@@ -363,6 +363,31 @@ class MySqlDdlReaderTest
     }
 
     @Test
+    void anInvisibleAutoIncrementColumnIsNoIdentity() throws IOException
+    {
+        // The column MySQL generates for a table without a primary key, and an index whose INVISIBLE says nothing about its column.
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `my_row_id` bigint unsigned NOT NULL AUTO_INCREMENT /*!80023 INVISIBLE */,
+              `name` varchar(50) NOT NULL,
+              PRIMARY KEY (`my_row_id`)
+            ) ENGINE=InnoDB;
+            """);
+        write("s.u.sql", """
+            CREATE TABLE `u` (
+              `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+              PRIMARY KEY (`id`),
+              UNIQUE KEY `u_id` (`id`) /*!80000 INVISIBLE */
+            ) ENGINE=InnoDB;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(info.getColumns()).extracting(Column::getColumnName, Column::isIsIdentity).containsExactlyInAnyOrder(
+            tuple("my_row_id", null), tuple("name", null), tuple("id", true));
+    }
+
+    @Test
     void aPlainProjectionOverAGeneratedColumnIsNoGeneratedColumn() throws IOException
     {
         write("s.t.sql", """

@@ -136,6 +136,7 @@ public final class MySqlDdlReader
         boolean nullable = true;
         @Nullable String defaultValue;
         boolean autoIncrement;
+        boolean invisible;
         @Nullable String generated;
         @Nullable String generationOption;
         String comment = "";
@@ -363,8 +364,9 @@ public final class MySqlDdlReader
         while (!lexer.done()) {
             String attribute = lexer.word().toUpperCase(Locale.ROOT);
             switch (attribute) {
-                case "ZEROFILL", "INVISIBLE", "VISIBLE" -> {
+                case "ZEROFILL", "VISIBLE" -> {
                 }
+                case "INVISIBLE" -> column.invisible = true;
                 case "CHARACTER" -> {
                     lexer.expect("SET");
                     lexer.word();
@@ -833,7 +835,8 @@ public final class MySqlDdlReader
                 // The user type MySQLDatabase gives an ENUM column; MySqlSnapshotDatabase declares the enum under it.
                 column.withUdtSchema(table.schema).withUdtName(table.name + "_" + c.name);
             }
-            if (c.autoIncrement) {
+            // MySQLTableDefinition makes a column an identity only when EXTRA is exactly auto_increment, and MySQL adds INVISIBLE to it.
+            if (c.autoIncrement && !c.invisible) {
                 column.withIsIdentity(true).withIdentityGeneration(IdentityGeneration.BY_DEFAULT);
             }
             if (c.generated != null) {
