@@ -913,12 +913,12 @@ public final class MySqlDdlReader
                 }
                 case "double" -> {
                     dataType = "double";
-                    precision = n == null ? 22 : n;
+                    precision = n == null ? MySqlViewFloats.DOUBLE_PRECISION : n;
                     scale = decimals(c);
                 }
                 case "float" -> {
                     dataType = "float";
-                    precision = n == null ? 12 : n;
+                    precision = n == null ? MySqlViewFloats.FLOAT_PRECISION : n;
                     scale = decimals(c);
                 }
                 case "bit" -> {

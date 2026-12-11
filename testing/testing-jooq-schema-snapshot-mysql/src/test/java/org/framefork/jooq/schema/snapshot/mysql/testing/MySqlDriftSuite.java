@@ -161,7 +161,7 @@ abstract class MySqlDriftSuite
         assertThat(Files.readString(signatures)).contains("CREATE VIEW `app`.`order_totals` AS select NULL AS `order_id`, NULL AS `items`, NULL AS `total`, NULL AS `ordered_on` from DUAL where false;\n")
             .doesNotContain("count(", "sum(", "SQL SECURITY DEFINER VIEW");
         assertThat(dialect.reader().statements("schema.sql", Files.readString(signatures)).stream().filter(statement -> statement.text().contains("CREATE VIEW ")))
-            .hasSize(18).allMatch(statement -> ViewColumnHeader.isHeaderLine(statement.text()));
+            .hasSize(19).allMatch(statement -> ViewColumnHeader.isHeaderLine(statement.text()));
         assertModelsEqual(signatures, liveWithoutSources);
 
         String views = viewNames();
@@ -424,7 +424,7 @@ abstract class MySqlDriftSuite
             "app.Order_Label", "app.discount", "app.is_open", "app.orderLabels", "app.orders", "app.origin", "app.recalculate", "app.seen_at", "app.settings", "app.total_items",
             "app_reporting.day_label", "app_reporting.day_labels",
             "app.all_types", "app.ansi", "app.close_order", "app.close_orders", "app.it's a `proc`; žluť", "app.recalculate", "app_reporting.recalculate",
-            "app.active_orders", "app.big_orders", "app.counts", "app.event_marks", "app.event_names", "app.first_ids", "app.item_lines", "app.item_prices", "app.numbers", "app.odd_names", "app.order_labels", "app.order_totals", "app.site_extremes", "app.site_list",
+            "app.active_orders", "app.big_orders", "app.counts", "app.event_marks", "app.event_names", "app.first_ids", "app.item_lines", "app.item_prices", "app.measures", "app.numbers", "app.odd_names", "app.order_labels", "app.order_totals", "app.site_extremes", "app.site_list",
             "app_reporting.busy_days", "app_reporting.labelled_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
     }
 
@@ -436,7 +436,7 @@ abstract class MySqlDriftSuite
             "app_reporting.day_label", "app_reporting.day_labels", "app_reporting.recalculate",
             "app_reporting.busy_days", "app_reporting.labelled_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
         assertThat(objects(DumpOptions.builder().schemas(SCHEMAS).excludes("app\\.flyway_schema_history", "app_reporting\\..*").routines(DumpMode.NONE).build()))
-            .containsExactly("app.customers", "app.events", "app.order_items", "app.orders", "app.sites", "app.active_orders", "app.big_orders", "app.counts", "app.event_marks", "app.event_names", "app.first_ids", "app.item_lines", "app.item_prices", "app.numbers", "app.odd_names", "app.order_labels", "app.order_totals", "app.site_extremes", "app.site_list");
+            .containsExactly("app.customers", "app.events", "app.order_items", "app.orders", "app.sites", "app.active_orders", "app.big_orders", "app.counts", "app.event_marks", "app.event_names", "app.first_ids", "app.item_lines", "app.item_prices", "app.measures", "app.numbers", "app.odd_names", "app.order_labels", "app.order_totals", "app.site_extremes", "app.site_list");
         // A pattern selects the table, the function and the procedure of one name alike.
         assertThat(objects(DumpOptions.builder().schemas(SCHEMAS).includes("app\\.(order.*|recalculate)").excludes("app\\.(order_totals|orderLabels)").build()))
             .containsExactly("app.order_items", "app.orders", "app.orders", "app.recalculate", "app.recalculate", "app.order_labels");
@@ -453,8 +453,8 @@ abstract class MySqlDriftSuite
     @Test
     void theHeaderModesDecideWhichViewsGetAHeader() throws Exception
     {
-        assertThat(headedViews(ViewColumnHeader.Mode.ALWAYS)).containsExactly("app.active_orders", "app.big_orders", "app.counts", "app.event_marks", "app.event_names", "app.first_ids", "app.item_lines", "app.item_prices", "app.numbers", "app.odd_names", "app.order_labels", "app.order_totals", "app.site_extremes", "app.site_list", "app_reporting.busy_days", "app_reporting.labelled_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
-        assertThat(headedViews(ViewColumnHeader.Mode.WHEN_NEEDED)).containsExactly("app.big_orders", "app.counts", "app.event_marks", "app.first_ids", "app.numbers",
+        assertThat(headedViews(ViewColumnHeader.Mode.ALWAYS)).containsExactly("app.active_orders", "app.big_orders", "app.counts", "app.event_marks", "app.event_names", "app.first_ids", "app.item_lines", "app.item_prices", "app.measures", "app.numbers", "app.odd_names", "app.order_labels", "app.order_totals", "app.site_extremes", "app.site_list", "app_reporting.busy_days", "app_reporting.labelled_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
+        assertThat(headedViews(ViewColumnHeader.Mode.WHEN_NEEDED)).containsExactly("app.big_orders", "app.counts", "app.event_marks", "app.first_ids", "app.measures", "app.numbers",
             "app.order_labels", "app.order_totals", "app.site_extremes", "app_reporting.labelled_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
         assertThat(headedViews(ViewColumnHeader.Mode.NEVER)).isEmpty();
 
@@ -464,7 +464,7 @@ abstract class MySqlDriftSuite
             .hasMessageContaining("the column types of view app.big_orders cannot be inferred")
             .hasMessageContaining(ViewColumnHeader.MARKER);
         // Without the views the reader cannot type, a snapshot without headers reads.
-        Path neverWithoutComputedViews = dump(DumpOptions.builder().schemas(SCHEMAS).viewColumnHeader(ViewColumnHeader.Mode.NEVER).excludes("app\\.(big_orders|counts|first_ids|numbers|order_totals|order_labels|site_extremes)", "app_reporting\\.(labelled_days|monthly_sales|sales_totals)").build(), "never-2.sql");
+        Path neverWithoutComputedViews = dump(DumpOptions.builder().schemas(SCHEMAS).viewColumnHeader(ViewColumnHeader.Mode.NEVER).excludes("app\\.(big_orders|counts|first_ids|measures|numbers|order_totals|order_labels|site_extremes)", "app_reporting\\.(labelled_days|monthly_sales|sales_totals)").build(), "never-2.sql");
         assertThat(dialect.reader().read(List.of(neverWithoutComputedViews)).informationSchema().getViews()).hasSize(8);
     }
 

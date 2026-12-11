@@ -102,6 +102,8 @@ CREATE TABLE `app`.`sites` (
 
 CREATE VIEW `app`.`site_list` AS SELECT * FROM `app`.`sites`;
 
+CREATE VIEW `app`.`measures` AS SELECT sum(`depth`) AS `depth`, avg(`height`) AS `height`, max(`width`) AS `width`, ifnull(max(`depth`), 1) AS `deepest`, 1e3 AS `thousand` FROM `app`.`sites`;
+
 CREATE VIEW `app`.`site_extremes` AS SELECT max(`features`) AS `features`, `opened`, any_value(`code`) AS `code`, any_value(`photo`) AS `photo`, any_value(`position`) AS `position`,
 any_value(`area`) AS `area`, st_union(any_value(`area`), any_value(`areas`)) AS `areas`, any_value(`kind`) AS `kind` FROM `app`.`sites` GROUP BY `opened`;
 

@@ -75,13 +75,15 @@ public final class MySqlSnapshotDialect implements SnapshotDialect
 
     /**
      * Puts back the ENUM literals and user types jOOQ's XMLGenerator loses, see {@link MySqlEnumColumns}, the user types of other columns, see
-     * {@link MySqlUserTypes}, and the comment whitespace that reading its XML back loses, see {@link MySqlLiveComments}.
+     * {@link MySqlUserTypes}, and the comment whitespace that reading its XML back loses, see {@link MySqlLiveComments}. Gives the floating-point columns
+     * of views the precision the reader gives them, see {@link MySqlViewFloats}.
      */
     @Override
     public void completeLiveModel(InformationSchema liveModel, Connection connection) throws SQLException
     {
         MySqlEnumColumns.addLiterals(liveModel, connection);
         MySqlUserTypes.addTo(liveModel);
+        MySqlViewFloats.normalizePrecisions(liveModel, connection);
         MySqlLiveComments.restoreWhitespace(liveModel, connection);
     }
 
