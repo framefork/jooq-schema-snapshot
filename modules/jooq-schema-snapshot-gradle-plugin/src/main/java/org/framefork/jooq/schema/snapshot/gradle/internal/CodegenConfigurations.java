@@ -96,7 +96,7 @@ final class CodegenConfigurations
         database.setName(dialect.liveDatabaseClass());
         database.getProperties().removeIf(property -> SnapshotXMLDatabase.SCRIPTS_PROPERTY.equals(property.getKey()));
         addDialectOptions(database);
-        database.setExcludes(either(database.getExcludes(), notDumped));
+        database.setExcludes(either(notDumped, database.getExcludes()));
         return configuration;
     }
 
@@ -255,15 +255,16 @@ final class CodegenConfigurations
         }
     }
 
-    private static @Nullable String either(@Nullable String pattern, @Nullable String other)
+    /** A pattern that matches what either one matches. The consumer's stands last and in no group, because it can end in a comment, which would hide the group's end. */
+    private static @Nullable String either(@Nullable String own, @Nullable String consumers)
     {
-        if (isBlank(pattern)) {
-            return other;
+        if (isBlank(own)) {
+            return consumers;
         }
-        if (isBlank(other)) {
-            return pattern;
+        if (isBlank(consumers)) {
+            return own;
         }
-        return "(?:" + pattern + ")|(?:" + other + ")";
+        return "(?:" + own + ")|" + consumers;
     }
 
     private static boolean isBlank(@Nullable String value)

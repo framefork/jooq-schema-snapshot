@@ -8,11 +8,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Pattern;
 import org.framefork.jooq.schema.snapshot.DumpMode;
 import org.framefork.jooq.schema.snapshot.SchemaDumper;
 import org.framefork.jooq.schema.snapshot.SnapshotDialect;
 import org.framefork.jooq.schema.snapshot.SnapshotReader;
 import org.gradle.api.GradleException;
+import org.jooq.meta.Patterns;
 import org.jooq.meta.jaxb.Configuration;
 import org.jooq.meta.jaxb.Database;
 import org.jooq.meta.jaxb.Logging;
@@ -88,9 +90,31 @@ class CodegenConfigurationsTest
         Configuration liveJava = configurations.liveJava(List.of("other"), "\\Qapp.left_out\\E", "com.example.jooq", dir.resolve("live"));
         assertThat(liveJava.getGenerator().getDatabase().getName()).isEqualTo(LIVE_DATABASE);
         assertThat(liveJava.getGenerator().getDatabase().getProperties()).extracting(Property::getKey).containsExactly("other");
-        assertThat(liveJava.getGenerator().getDatabase().getExcludes()).isEqualTo("(?:flyway_schema_history)|(?:\\Qapp.left_out\\E)");
+        assertThat(liveJava.getGenerator().getDatabase().getExcludes()).isEqualTo("(?:\\Qapp.left_out\\E)|flyway_schema_history");
         assertThat(liveJava.getGenerator().getDatabase().getForcedTypes()).hasSize(1);
         assertThat(liveJava.getJdbc()).as("the caller hands over the connection").isNull();
+    }
+
+    @Test
+    void excludesMayEndInACommentAsJooqReadsThem() throws Exception
+    {
+        Path file = consumerFile("""
+            <configuration xmlns="http://www.jooq.org/xsd/jooq-codegen-3.21.0.xsd">
+              <generator>
+                <database>
+                  <excludes>
+                    flyway_.*  # Flyway's own
+                    | tmp_.*   # leftovers</excludes>
+                </database>
+              </generator>
+            </configuration>
+            """);
+
+        String excludes = configurations(file).liveJava(List.of("app"), "(?-i:\\Qapp.left_out\\E)", "com.example.jooq", dir.resolve("live")).getGenerator().getDatabase().getExcludes();
+
+        Pattern pattern = new Patterns().pattern(excludes);
+        assertThat(List.of("flyway_schema_history", "TMP_orders", "app.left_out")).allMatch(name -> pattern.matcher(name).matches());
+        assertThat(List.of("orders", "app.Left_Out", "app.left_outer")).noneMatch(name -> pattern.matcher(name).matches());
     }
 
     @Test
