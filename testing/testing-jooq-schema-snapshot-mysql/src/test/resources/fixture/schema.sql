@@ -65,6 +65,9 @@ CREATE TABLE `app`.`sites` (
   `id` int NOT NULL,
   `kind` enum('WAREHOUSE','it''s','a,b') DEFAULT NULL,
   `features` set('PARKING','it''s','24/7') NOT NULL DEFAULT 'PARKING,24/7' COMMENT 'what it has',
+  `memo` text CHARACTER SET utf16,
+  `essay` longtext CHARACTER SET utf32,
+  `label` tinytext CHARACTER SET ucs2 COLLATE ucs2_bin,
   `opened` year NOT NULL DEFAULT '2020',
   `closed` year DEFAULT NULL,
   `code` tinytext CHARACTER SET latin1,
@@ -113,7 +116,8 @@ CREATE VIEW `app`.`site_list` AS SELECT * FROM `app`.`sites`;
 CREATE VIEW `app`.`measures` AS SELECT sum(`depth`) AS `depth`, avg(`height`) AS `height`, max(`width`) AS `width`, ifnull(max(`depth`), 1) AS `deepest`, 1e3 AS `thousand` FROM `app`.`sites`;
 
 CREATE VIEW `app`.`site_extremes` AS SELECT max(`features`) AS `features`, `opened`, any_value(`code`) AS `code`, any_value(`photo`) AS `photo`, any_value(`position`) AS `position`,
-any_value(`area`) AS `area`, st_union(any_value(`area`), any_value(`areas`)) AS `areas`, any_value(`kind`) AS `kind` FROM `app`.`sites` GROUP BY `opened`;
+any_value(`area`) AS `area`, st_union(any_value(`area`), any_value(`areas`)) AS `areas`, any_value(`kind`) AS `kind`, any_value(`memo`) AS `memo`,
+any_value(`essay`) AS `essay` FROM `app`.`sites` GROUP BY `opened`;
 
 CREATE VIEW `app`.`big_orders` AS WITH RECURSIVE `steps` (`n`) AS (SELECT 1 UNION ALL SELECT `n` + 1 FROM `steps` WHERE `n` < 3), `big` AS (SELECT `id` FROM `app`.`orders` WHERE `note` <> ')')
 SELECT `big`.`id`, `steps`.`n` FROM `big` JOIN `steps`;
@@ -156,7 +160,9 @@ CREATE VIEW `app_reporting`.`sales_totals` (`days`, `amount`) AS SELECT count(0)
 SET SESSION sql_generate_invisible_primary_key = ON;
 
 CREATE TABLE `app_reporting`.`notes` (
-  `note` varchar(100) NOT NULL
-) ENGINE=InnoDB;
+  `note` varchar(100) NOT NULL,
+  `text` mediumtext,
+  `plain` text CHARACTER SET latin1
+) ENGINE=InnoDB DEFAULT CHARSET=utf16;
 
 SET SESSION sql_generate_invisible_primary_key = OFF;

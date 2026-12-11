@@ -211,6 +211,29 @@ class MySqlDdlReaderTest
     }
 
     @Test
+    void theLengthOfATextColumnIsInCharactersOfItsCharacterSet() throws IOException
+    {
+        write("s.sql", """
+            CREATE TABLE `s`.`t` (
+              `a` tinytext,
+              `b` text COLLATE utf16_bin,
+              `c` mediumtext CHARACTER SET utf32 COLLATE utf32_general_ci,
+              `d` longtext,
+              `e` longtext CHARACTER SET utf8mb4,
+              `f` text CHARACTER SET latin1,
+              `g` blob
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf16 COLLATE=utf16_bin;
+
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` AS select `s`.`t`.`a` AS `copied` from `s`.`t`;
+
+            -- @column `typed` longtext CHARACTER SET ucs2 DEFAULT NULL
+            CREATE VIEW `s`.`w` AS select NULL AS `typed` from DUAL where false;
+            """);
+
+        assertThat(read().getColumns()).extracting(Column::getCharacterMaximumLength).containsExactly(127, 32767, 4194303, 2147483647, -1, 65535, 65535, 127, 2147483647);
+    }
+
+    @Test
     void commentsAreReadAsInformationSchemaReportsThemAndEmptyWhereThereIsNone() throws IOException
     {
         write("s.t.sql", """

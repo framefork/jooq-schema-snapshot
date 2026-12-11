@@ -5,7 +5,7 @@ CREATE PROCEDURE `app`.`all_types`(a_tiny tinyint, a_tinyu tinyint unsigned, a_t
   a_med mediumint, a_medu mediumint unsigned, a_int integer, a_intu int unsigned, a_int5 int(5) zerofill, a_big bigint, a_bigu bigint unsigned,
   a_dec dec, a_dec12 decimal(12,4), a_decu decimal(10,2) unsigned zerofill, a_float float, a_float7 float(7,4), a_dbl double, a_dbl10 double(10,2), a_real real,
   a_bit bit, a_bit8 bit(8), a_char char(3), a_nchar nchar(3), a_vc varchar(50), a_vcl varchar(20) charset latin1 collate latin1_bin, a_bin binary(16), a_vb varbinary(30),
-  a_tt tinytext, a_text text, a_mt mediumtext, a_lt longtext, a_tb tinyblob, a_blob blob, a_mb mediumblob, a_lb longblob, a_json json,
+  a_tt tinytext, a_text text, a_mt mediumtext, a_lt longtext, a_text16 text charset utf16, a_lt32 longtext charset utf32, a_tb tinyblob, a_blob blob, a_mb mediumblob, a_lb longblob, a_json json,
   a_enum enum('a','b,c','it''s;
 )','č'), a_set set('x','yz\\'), a_date date, a_dt datetime, a_dt6 datetime(6), a_ts timestamp, a_ts3 timestamp(3), a_time time, a_time2 time(2), a_year year,
   a_geometry geometry, a_point point, a_line linestring, a_polygon polygon, a_mpoint multipoint, a_mline multilinestring, a_mpolygon multipolygon, a_geoms geometrycollection)

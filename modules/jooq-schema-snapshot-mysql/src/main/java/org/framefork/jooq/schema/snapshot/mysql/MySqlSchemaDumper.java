@@ -41,7 +41,7 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>Dialect options: {@value #STRIP_TABLE_OPTIONS} ({@code true} or {@code false}, the default) leaves {@code ENGINE=}, {@code DEFAULT CHARSET=},
  * {@code COLLATE=} and {@code ROW_FORMAT=} out of every {@code CREATE TABLE}, for teams whose servers differ in those defaults. jOOQ's generated code
- * does not use them.
+ * does not use them. A {@code DEFAULT CHARSET=} that decides the length of text columns, such as {@code utf16}, stays.
  *
  * <p>The connection needs to see the tables and views of the schemas: {@code SELECT} on them, and for the view mode {@link DumpMode#FULL} {@code SHOW VIEW}.
  * {@code EXECUTE} on the schemas lets it see their routines; the dump has none, and does not fail, when the connection sees none. The global
@@ -195,6 +195,9 @@ public final class MySqlSchemaDumper implements SchemaDumper
             String token = lexer.next();
             if (token.equalsIgnoreCase("DEFAULT") && lexer.peek().toUpperCase(Locale.ROOT).startsWith("CHARSET=")) {
                 token = "DEFAULT " + lexer.next();
+                if (MySqlTextTypes.affectsLength(token.substring("DEFAULT CHARSET=".length()))) {
+                    continue;
+                }
             }
             int equals = token.indexOf('=');
             if (equals < 0 || !STRIPPED_TABLE_OPTIONS.contains(token.substring(0, equals + 1).toUpperCase(Locale.ROOT))) {
@@ -324,13 +327,18 @@ public final class MySqlSchemaDumper implements SchemaDumper
     {
         Map<String, String> lines = new LinkedHashMap<>();
         try (PreparedStatement statement = connection.prepareStatement(
-            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION")) {
+            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_COMMENT, CHARACTER_SET_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION")) {
             statement.setString(1, schema);
             statement.setString(2, view);
             try (ResultSet rs = statement.executeQuery()) {
                 while (rs.next()) {
                     String name = requireValue(rs.getString(1), "COLUMN_NAME");
-                    lines.put(name, MySqlViewColumnHeader.line(name, requireValue(rs.getString(2), "COLUMN_TYPE"),
+                    String type = requireValue(rs.getString(2), "COLUMN_TYPE");
+                    String characterSet = rs.getString(6);
+                    if (type.endsWith("text") && MySqlTextTypes.affectsLength(characterSet)) {
+                        type += " CHARACTER SET " + characterSet;
+                    }
+                    lines.put(name, MySqlViewColumnHeader.line(name, type,
                         "YES".equals(rs.getString(3)), rs.getString(4), Objects.requireNonNullElse(rs.getString(5), "")));
                 }
             }

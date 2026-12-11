@@ -23,7 +23,8 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 
 - `data_type` is the base type, then `unsigned`, then the display width MySQL 8 still prints, all without spaces: `bigintunsigned`, `tinyint(1)`, `intunsigned`. `MySQLDatabase` reads it that way, and the `tinyint(1)` display width is what a `BOOLEAN` forced type matches.
 - `decimal(p,s) unsigned` reports plain `decimal`.
-- Precision and length are MySQL's fixed values: `tinyint` 3, `smallint` 5, `mediumint` 7, `int` 10, `bigint` 19 (20 unsigned), `double` 22, `float` 12 (p and s for `double(p,s)` and `float(p,s)`), `bit(n)` n, `decimal(p,s)` p and s (10 and 0 without arguments), `datetime(n)`, `timestamp(n)` and `time(n)` n, `char(n)`, `varchar(n)`, `binary(n)` and `varbinary(n)` n, `tinytext` and `tinyblob` 255, `text` and `blob` 65535, `mediumtext` and `mediumblob` 16777215, `longtext` and `longblob` -1, `vector(n)` 4 times n, an `enum` the length of its longest literal, and a `set` the length of all its literals with commas between them. Any other type has none.
+- Precision and length are MySQL's fixed values: `tinyint` 3, `smallint` 5, `mediumint` 7, `int` 10, `bigint` 19 (20 unsigned), `double` 22, `float` 12 (p and s for `double(p,s)` and `float(p,s)`), `bit(n)` n, `decimal(p,s)` p and s (10 and 0 without arguments), `datetime(n)`, `timestamp(n)` and `time(n)` n, `char(n)`, `varchar(n)`, `binary(n)` and `varbinary(n)` n, `tinytext` and `tinyblob` 255, `text` and `blob` 65535, `mediumtext` and `mediumblob` 16777215, `longtext` and `longblob` -1 (4294967295 as jOOQ's int), `vector(n)` 4 times n, an `enum` the length of its longest literal, and a `set` the length of all its literals with commas between them. Any other type has none.
+- The length of a text type is in characters: half of the above in the character sets `ucs2`, `utf16` and `utf16le`, and a quarter in `utf32`, also for `longtext`. The character set is the column's, else the table's. The dumper writes it into a view column header and a routine's signature, and `mysql.stripTableOptions` keeps it.
 - Supported types: the integer types, `decimal`, `double`, `float`, `bit`, `date`, `datetime`, `timestamp`, `time`, `char`, `varchar`, `binary`, `varbinary`, the text and blob types, `year`, `json`, `enum`, `set`, the spatial types and `vector`. Any other type fails.
 - jOOQ has no type of its own for `vector` and for the spatial types other than `geometry`. It generates an `Object` column with the user type `<schema>.<table>_<column>`, which `MySQLDatabase` gives every column. The reader gives the column that user type, and the drift check adds it to the live model (`MySqlUserTypes`), because `XMLGenerator` does not export it.
 
@@ -40,7 +41,7 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 - A generated column keeps its expression, escaped the same way, and its `VIRTUAL` or `STORED`. An `INVISIBLE` one is an ordinary column: `MySQLDatabase` does not read it as generated.
 - A column's `COMMENT '…'` is its comment; a column without one has the empty comment, as live.
 - Table and column comments are kept verbatim, spaces, tabs and line breaks included, in a table, in a view column that inherits its table column's comment, and in a view column header. `MySQLDatabase` reads them that way and the generated Java comes from them. jOOQ's XML export changes them: `XMLGenerator` writes tabs as spaces, an XML parser reads CRLF as LF, and `MiniJAXB.unmarshal` trims every string (`StringAdapter` calls `String.trim()`). So the drift check puts the whitespace back into its live model from `information_schema` (`MySqlLiveComments`) before it compares.
-- `CHARACTER SET`, `COLLATE`, `SRID`, `ON UPDATE` and `ZEROFILL` are read past; jOOQ does not use them.
+- `COLLATE`, `SRID`, `ON UPDATE` and `ZEROFILL` are read past; jOOQ does not use them. So is `CHARACTER SET`, except for the length of a text type.
 
 ## Enums
 
@@ -74,7 +75,7 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 - For a computed `float` or `double` column of a view, such as ``sum(`price`)``, MySQL reports a precision that depends on the expression, and the column type in the header does not hold it. The generated Java does not hold it either, so the drift check gives such a column in its live model the precision the reader does (`MySqlViewFloats`).
 - MySQL reports the default of a `bit` column through a view: 8.4 the table column's, 9.7 `b'0'` for a `NOT NULL` column and none for another. A reader without a server cannot tell, so in the header mode `when-needed` a view with a `bit` column gets a header. Without one, the reader takes the table column's default.
 - Any other view without a header fails, and the message names the header lines to add and the `information_schema.COLUMNS` query that gives them.
-- The header payload is MySQL's own column definition, built from `information_schema.COLUMNS` (`COLUMN_TYPE`, `IS_NULLABLE`, `COLUMN_DEFAULT`, `COLUMN_COMMENT`), so the reader reads it with the same column parser as a table's columns.
+- The header payload is MySQL's own column definition, built from `information_schema.COLUMNS` (`COLUMN_TYPE`, `IS_NULLABLE`, `COLUMN_DEFAULT`, `COLUMN_COMMENT`, and `CHARACTER_SET_NAME` where it decides a length), so the reader reads it with the same column parser as a table's columns.
 
 ## Functions and procedures
 
@@ -84,7 +85,7 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 - Routines are sorted by schema, then by name in MySQL's collation, which ignores case and accents and puts `_` behind the letters, then functions before procedures. The generated `Routines` class keeps that order.
 - `MySQLRoutineDefinition` removes every `@` from a parameter's name.
 - A parameter's type is not a column's. Its `data_type` has `unsigned` but no display width, so `tinyint(1)` is `tinyint`. An enum or a set is the bare type, and jOOQ generates a string from it. A date or time type has no precision. `float(p,s)` and `double(p,s)` have p and s.
-- The dumper adds the character set and collation to a type, unless they are the default of every schema in the dump. A type without them takes the default of the database that is current when the routine is created, so load the snapshot with one of its schemas as the current database. The reader reads past them.
+- The dumper adds the character set and collation to a type, unless they are the default of every schema in the dump and do not decide the length of a text type. A type without them takes the default of the database that is current when the routine is created, so load the snapshot with one of its schemas as the current database. The reader reads past them.
 
 ## Loading the snapshot into a server
 

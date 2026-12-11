@@ -340,7 +340,7 @@ abstract class MySqlDriftSuite
     {
         Path snapshot = dump(DumpOptions.builder().schemas(SCHEMAS).views(DumpMode.FULL).dialectOption(MySqlSchemaDumper.STRIP_TABLE_OPTIONS, "true").build(), "stripped.sql");
 
-        assertThat(Files.readString(snapshot)).doesNotContain("ENGINE=", "DEFAULT CHARSET=", "COLLATE=utf8mb4_0900_ai_ci").contains("COLLATE utf8mb4_bin");
+        assertThat(Files.readString(snapshot)).doesNotContain("ENGINE=", "DEFAULT CHARSET=utf8mb4", "COLLATE=utf8mb4_0900_ai_ci").contains("COLLATE utf8mb4_bin", "DEFAULT CHARSET=utf16");
         assertModelsEqual(snapshot);
     }
 

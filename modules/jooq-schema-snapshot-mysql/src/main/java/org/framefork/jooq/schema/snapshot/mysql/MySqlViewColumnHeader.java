@@ -25,6 +25,7 @@ public final class MySqlViewColumnHeader
      *
      * @param columnName {@code COLUMN_NAME}
      * @param columnType {@code COLUMN_TYPE}, such as {@code bigint unsigned} or {@code enum('A','B')}
+     *     with {@code CHARACTER SET} and the character set behind it where that decides the length of a text type, as {@code utf16} does
      * @param nullable {@code IS_NULLABLE = 'YES'}
      * @param columnDefault {@code COLUMN_DEFAULT}, the raw stored value, or {@code null}
      */

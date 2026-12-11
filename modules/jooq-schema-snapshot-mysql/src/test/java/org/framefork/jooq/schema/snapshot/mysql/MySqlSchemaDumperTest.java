@@ -121,6 +121,13 @@ class MySqlSchemaDumperTest
     }
 
     @Test
+    void strippingTableOptionsKeepsACharacterSetThatTheLengthOfATextColumnDependsOn()
+    {
+        assertThat(MySqlSchemaDumper.stripTableOptions("CREATE TABLE `app`.`t` (\n  `a` text\n) ENGINE=InnoDB DEFAULT CHARSET=utf16 COLLATE=utf16_bin"))
+            .isEqualTo("CREATE TABLE `app`.`t` (\n  `a` text\n) DEFAULT CHARSET=utf16");
+    }
+
+    @Test
     void theHeaderModeDecidesWhichViewsGetAHeader()
     {
         String plainProjection = "select `app`.`orders`.`id` AS `id`,`app`.`orders`.`status` AS `status` from `app`.`orders`";

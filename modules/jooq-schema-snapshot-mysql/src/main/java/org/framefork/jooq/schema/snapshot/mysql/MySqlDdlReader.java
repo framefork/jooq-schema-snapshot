@@ -140,6 +140,8 @@ public final class MySqlDdlReader
         final boolean unsigned;
         boolean nullable = true;
         @Nullable String defaultValue;
+        /** Null when the definition names none. */
+        @Nullable String characterSet;
         boolean autoIncrement;
         boolean invisible;
         @Nullable String generated;
@@ -255,8 +257,10 @@ public final class MySqlDdlReader
         for (int i = 1; i < lines.length; i++) {
             String line = lines[i].strip();
             if (line.startsWith(")")) {
-                // The table options and partitioning: nothing jOOQ reads but the table comment.
+                // The table options and partitioning: nothing jOOQ reads but the table comment, and the character set where it decides the length of text columns.
                 table.comment = tableComment(line);
+                String characterSet = tableCharacterSet(line);
+                table.columns.stream().filter(column -> column.characterSet == null).forEach(column -> column.characterSet = characterSet);
                 closed = true;
                 break;
             }
@@ -334,6 +338,19 @@ public final class MySqlDdlReader
         return "";
     }
 
+    /** The default character set among the table options of a {@code CREATE TABLE}'s closing line, or null when there is none. */
+    private static @Nullable String tableCharacterSet(String closingLine)
+    {
+        MySqlLexer lexer = new MySqlLexer(closingLine);
+        while (!lexer.done()) {
+            String token = lexer.next();
+            if (token.regionMatches(true, 0, "CHARSET=", 0, "CHARSET=".length())) {
+                return token.substring("CHARSET=".length());
+            }
+        }
+        return null;
+    }
+
     private static ParsedForeignKey parseForeignKey(ParsedTable table, MySqlLexer lexer)
     {
         lexer.expect("CONSTRAINT");
@@ -387,7 +404,7 @@ public final class MySqlDdlReader
                 case "INVISIBLE" -> column.invisible = true;
                 case "CHARACTER" -> {
                     lexer.expect("SET");
-                    lexer.word();
+                    column.characterSet = lexer.word();
                 }
                 case "COLLATE", "SRID" -> lexer.word();
                 case "NOT" -> {
@@ -800,6 +817,7 @@ public final class MySqlDdlReader
                     .orElseThrow(() -> new MySqlDdlException(view.location() + ": the view selects " + pair[0] + ", which " + source.qualifiedName() + " does not define"));
                 ParsedColumn column = new ParsedColumn(pair[1], sourceColumn.type, sourceColumn.args, sourceColumn.unsigned);
                 column.nullable = sourceColumn.nullable;
+                column.characterSet = sourceColumn.characterSet;
                 // A view column over an AUTO_INCREMENT column reports DEFAULT 0.
                 column.defaultValue = sourceColumn.autoIncrement ? "0" : sourceColumn.defaultValue;
                 if (column.type.endsWith("blob") || column.type.endsWith("text")) {
@@ -963,19 +981,23 @@ public final class MySqlDdlReader
                     dataType = c.type;
                     length = n;
                 }
-                case "tinytext", "tinyblob" -> {
+                case "tinytext", "text", "mediumtext", "longtext" -> {
+                    dataType = c.type;
+                    length = MySqlTextTypes.length(c.type, c.characterSet);
+                }
+                case "tinyblob" -> {
                     dataType = c.type;
                     length = 255;
                 }
-                case "text", "blob" -> {
+                case "blob" -> {
                     dataType = c.type;
                     length = 65535;
                 }
-                case "mediumtext", "mediumblob" -> {
+                case "mediumblob" -> {
                     dataType = c.type;
                     length = 16777215;
                 }
-                case "longtext", "longblob" -> {
+                case "longblob" -> {
                     dataType = c.type;
                     length = -1;
                 }
