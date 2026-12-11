@@ -909,15 +909,17 @@ public final class MySqlDdlReader
                 case "decimal" -> {
                     dataType = "decimal";
                     precision = n == null ? 10 : n;
-                    scale = c.args.size() > 1 ? Objects.requireNonNull(integerOrNull(c.args.get(1)), "decimal scale") : 0;
+                    scale = decimals(c);
                 }
                 case "double" -> {
                     dataType = "double";
-                    precision = 22;
+                    precision = n == null ? 22 : n;
+                    scale = decimals(c);
                 }
                 case "float" -> {
                     dataType = "float";
-                    precision = 12;
+                    precision = n == null ? 12 : n;
+                    scale = decimals(c);
                 }
                 case "bit" -> {
                     dataType = "bit";
@@ -988,6 +990,12 @@ public final class MySqlDdlReader
         private static String integerType(ParsedColumn c)
         {
             return c.type + (c.unsigned ? "unsigned" : "") + (c.args.isEmpty() ? "" : "(" + c.args.getFirst() + ")");
+        }
+
+        /** The second argument of the type, 0 without one. */
+        private static int decimals(ParsedColumn c)
+        {
+            return c.args.size() > 1 ? Objects.requireNonNull(integerOrNull(c.args.get(1)), "the decimals of " + c.name) : 0;
         }
 
         private static @Nullable Integer integerOrNull(String value)

@@ -42,6 +42,8 @@ class MySqlDdlReaderTest
               `price` decimal(10,2) unsigned NOT NULL,
               `ratio` double DEFAULT NULL,
               `bits` bit(3) DEFAULT NULL,
+              `width` float(7,4) DEFAULT NULL,
+              `height` double(10,2) unsigned DEFAULT NULL,
               `created_at` datetime(6) NOT NULL,
               `name` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL COMMENT 'it''s a name',
               `body` mediumtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
@@ -62,11 +64,13 @@ class MySqlDdlReaderTest
         assertColumn(info, "count", "intunsigned", 0, 10, 0);
         assertColumn(info, "price", "decimal", 0, 10, 2);
         assertColumn(info, "ratio", "double", 0, 22, 0);
+        assertColumn(info, "width", "float", 0, 7, 4);
+        assertColumn(info, "height", "double", 0, 10, 2);
         assertColumn(info, "bits", "bit", 0, 3, 0);
         assertColumn(info, "created_at", "datetime", 0, 6, 0);
         assertColumn(info, "name", "varchar", 255, 0, 0);
         assertColumn(info, "body", "mediumtext", 16777215, 0, 0);
-        assertThat(info.getColumns()).extracting(Column::getOrdinalPosition).containsExactly(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
+        assertThat(info.getColumns()).extracting(Column::getOrdinalPosition).containsExactly(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
     }
 
     @Test
