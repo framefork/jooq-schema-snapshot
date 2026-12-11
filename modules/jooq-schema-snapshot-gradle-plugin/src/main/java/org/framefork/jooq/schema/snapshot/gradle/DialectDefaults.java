@@ -13,9 +13,10 @@ import java.util.Optional;
  * @param jdbcDriver the JDBC driver, always needed
  * @param testcontainers what the Testcontainers source needs
  * @param flyway what {@code migrations { flyway { } }} needs
+ * @param springVendor the vendor id of the database in Spring Boot, which <code>{vendor}</code> stands for in {@code spring.flyway.locations}
  * @param sqlScriptsConnectionProperties the JDBC connection properties that let one script hold several statements
  */
-record DialectDefaults(String dialectArtifact, String jdbcDriver, List<String> testcontainers, List<String> flyway, Map<String, String> sqlScriptsConnectionProperties)
+record DialectDefaults(String dialectArtifact, String jdbcDriver, List<String> testcontainers, List<String> flyway, String springVendor, Map<String, String> sqlScriptsConnectionProperties)
 {
 
     static Optional<DialectDefaults> of(String dialectId, PluginProperties versions)
@@ -26,6 +27,7 @@ record DialectDefaults(String dialectArtifact, String jdbcDriver, List<String> t
                 "com.mysql:mysql-connector-j:" + versions.mysqlConnectorVersion(),
                 List.of("org.testcontainers:testcontainers-mysql:" + versions.testcontainersVersion()),
                 List.of("org.flywaydb:flyway-core:" + versions.flywayVersion(), "org.flywaydb:flyway-mysql:" + versions.flywayVersion()),
+                "mysql",
                 Map.of("allowMultiQueries", "true")));
         }
         return Optional.empty();

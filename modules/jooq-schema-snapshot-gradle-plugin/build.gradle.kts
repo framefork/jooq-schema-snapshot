@@ -11,16 +11,18 @@ project.description = "The Gradle plugin of jooq-schema-snapshot: dumps a databa
 
 dependencies {
     // Nothing of these is on the plugin's runtime classpath. The work actions run in an isolated class loader with the consumer's jOOQ, the dialect
-    // artifact (which brings this repository's core module), Flyway, Testcontainers and the JDBC driver, all resolved per build (jooqSchemaSnapshot*Classpath).
+    // artifact (which brings this repository's core module), Flyway, SnakeYAML, Testcontainers and the JDBC driver, all resolved per build (jooqSchemaSnapshot*Classpath).
     compileOnly(project(":jooq-schema-snapshot"))
     compileOnly(libs.jooq.codegen)
     compileOnly(libs.testcontainers.jdbc)
     compileOnly(libs.flyway.core)
+    compileOnly(libs.snakeyaml)
 
-    // The unit tests of the pure parts (jOOQ detection, codegen configuration merging) run on the floor versions; the TestKit suite in
+    // The unit tests of the pure parts (such as jOOQ detection and codegen configuration merging) run on the floor versions; the TestKit suite in
     // testing/testing-jooq-schema-snapshot-gradle-plugin covers the plugin end to end.
     testImplementation(project(":jooq-schema-snapshot"))
     testImplementation(libs.jooq.codegen)
+    testImplementation(libs.snakeyaml)
     testImplementation(libs.assertj.core)
 }
 
@@ -46,6 +48,7 @@ val pluginProperties = tasks.register<WriteProperties>("generatePluginProperties
     property("version", project.version.toString())
     property("flywayVersion", libs.versions.flyway.get())
     property("mysqlConnectorVersion", libs.versions.mysql.connector.j.get())
+    property("snakeyamlVersion", libs.versions.snakeyaml.get())
     property("testcontainersVersion", libs.versions.testcontainers.get())
 }
 

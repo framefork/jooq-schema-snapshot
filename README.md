@@ -369,17 +369,39 @@ dependencies {
 }
 ```
 
-- **Flyway**: the block runs as soon as it is there, even empty. Its `locations` default to `src/main/resources/db/migration`, and once you name one, only the named ones run. A location that does not exist fails the task, unless you set `properties.put("flyway.failOnMissingLocations", "false")`. Every property maps to Flyway's `flyway.*` configuration key, and `properties` takes any other key, so the plugin mirrors none of Flyway's API. Other unset properties are left to Flyway. The plugin adds `flyway-core` and the dialect's Flyway module to the worker classpath only when the block is configured.
+- **Flyway**: the block runs as soon as it is there, even empty, or once `flyway.locationsFromSpringConfig` is set. Its `locations` default to `src/main/resources/db/migration`, and once you name one, only the named ones run. A location that does not exist fails the task, unless you set `properties.put("flyway.failOnMissingLocations", "false")`. Every property maps to Flyway's `flyway.*` configuration key, and `properties` takes any other key, so the plugin mirrors none of Flyway's API. Other unset properties are left to Flyway. The plugin adds `flyway-core` and the dialect's Flyway module to the worker classpath only when the block is configured.
+- **Flyway locations from Spring Boot**: see [below](#flyway-locations-from-a-spring-boot-configuration-file).
 - **SQL scripts**: run when there is at least one script. Files, and the `.sql` files directly in the given directories, run ordered by file name, each file as one JDBC `execute`. MySQL connections allow several statements per file.
 - **Custom**: runs when `runnerClass` is set. A class implementing `org.framefork.jooq.schema.snapshot.migration.MigrationRunner` with a public no-arg constructor, from the `jooqSchemaSnapshotTooling` configuration. It gets the JDBC URL and credentials of the application user, the `schemas`, the project directory and its `properties`. A Liquibase runner, or the application's own migration code, plugs in here. Its `properties` are task inputs as strings only: a file they name, such as a changelog, is no input, so a change to it does not make a cached `verifyJooqSnapshot` run again.
 
-The worker classpath follows the build's versions through `jooqSchemaSnapshotTooling`: the plugin adds Flyway, the JDBC driver and Testcontainers at versions it is tested with, but only as preferred versions, so a platform wins:
+The worker classpath follows the build's versions through `jooqSchemaSnapshotTooling`: the plugin adds Flyway, SnakeYAML, the JDBC driver and Testcontainers at versions it is tested with, but only as preferred versions, so a platform wins:
 
 ```kotlin
 dependencies {
     jooqSchemaSnapshotTooling(platform("org.springframework.boot:spring-boot-dependencies:4.1.0"))
 }
 ```
+
+### Flyway locations from a Spring Boot configuration file
+
+An application that already names its locations in `spring.flyway.locations` does not have to repeat them:
+
+```kotlin
+jooqSchemaSnapshot {
+    migrations {
+        flyway {
+            locationsFromSpringConfig = file("src/main/resources/application.yml")
+            springResourceRoots.from(rootProject.file("db-module/src/main/resources")) // only when classpath: locations live elsewhere
+        }
+    }
+}
+```
+
+- **What is read**: the locations only, from this one `.yml`, `.yaml` or `.properties` file. Without the setting, Spring Boot's default applies, `classpath:db/migration`. The plugin does not read the other `spring.flyway.*` settings, files that `spring.config.import` names, profile files or environment variables. It skips a document with `spring.config.activate` (or the older `spring.profiles`), with a warning when that document sets locations.
+- **Where the directories are**: `classpath:`, or no prefix, means the resource directories of `sourceSet` plus `springResourceRoots`, and every one that has the path counts. When another project or a library has the path too, the plugin finds it there only if you add that resource directory to `springResourceRoots`. `filesystem:` is relative to the project directory. `{vendor}` becomes Spring's id of the database.
+- **What fails**: a location without a directory, a `${…}` placeholder, a wildcard, and any other prefix. The message names the location and the file.
+
+`locations` are added to the locations of the file. The plugin's own default location does not apply. Java-based migrations do not run. SnakeYAML is on the worker classpath only with this option.
 
 ## Generator configuration
 
@@ -455,7 +477,7 @@ tasks.named<Checkstyle>("checkstyleMain") {
 | `reportDirectory` | `build/jooq-schema-snapshot` | |
 | `exportCommand` | `./gradlew <path of exportJooqSnapshot>`, prefixed with `cd <directory> && ` when the Gradle root project is below the directory that holds the repository's `.git` | Quoted in the stale-snapshot message, so it runs from the repository root. |
 
-The plugin creates three configurations: `jooqSchemaSnapshotTooling` for what you add, and the resolvable worker classpaths `jooqSchemaSnapshotGenerateClasspath` and `jooqSchemaSnapshotDatabaseClasspath`. For the `mysql` dialect the plugin adds `org.framefork:jooq-schema-snapshot-mysql` at its own version, `jooq-codegen` at the detected version, the MySQL JDBC driver, and Testcontainers' MySQL module and Flyway only when the source and the migrations need them. For a dialect id it does not know, it adds only `jooq-codegen`, and `jooqSchemaSnapshotTooling` brings the rest. Every jOOQ module on the worker classpaths is pinned to the detected group and version with `strictly`, so neither the dialect artifact nor a platform can raise it; a conflicting requirement fails the resolution instead.
+The plugin creates three configurations: `jooqSchemaSnapshotTooling` for what you add, and the resolvable worker classpaths `jooqSchemaSnapshotGenerateClasspath` and `jooqSchemaSnapshotDatabaseClasspath`. For the `mysql` dialect the plugin adds `org.framefork:jooq-schema-snapshot-mysql` at its own version, `jooq-codegen` at the detected version, the MySQL JDBC driver, and Testcontainers' MySQL module and Flyway only when the source and the migrations need them, and SnakeYAML only with `locationsFromSpringConfig`. For a dialect id it does not know, it adds only `jooq-codegen`, and `jooqSchemaSnapshotTooling` brings the rest. Every jOOQ module on the worker classpaths is pinned to the detected group and version with `strictly`, so neither the dialect artifact nor a platform can raise it; a conflicting requirement fails the resolution instead.
 
 ## The drift check
 

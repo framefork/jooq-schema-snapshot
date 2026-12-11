@@ -1,5 +1,6 @@
 package org.framefork.jooq.schema.snapshot.gradle;
 
+import java.io.File;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -21,6 +22,7 @@ import org.gradle.api.attributes.LibraryElements;
 import org.gradle.api.attributes.Usage;
 import org.gradle.api.file.ConfigurableFileCollection;
 import org.gradle.api.file.Directory;
+import org.gradle.api.file.FileCollection;
 import org.gradle.api.model.ObjectFactory;
 import org.gradle.api.provider.Provider;
 import org.gradle.api.tasks.SourceSet;
@@ -30,7 +32,7 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * The {@code org.framefork.jooq-schema-snapshot} plugin: the {@code jooqSchemaSnapshot { }} extension, the tasks {@code exportJooqSnapshot},
- * {@code verifyJooqSnapshot} and {@code generateJooqFromSnapshot}, and the configurations of their worker classpaths.
+ * {@code verifyJooqSnapshot} and {@code generateJooqFromSnapshot}, the internal task {@value #SPRING_LOCATIONS_TASK}, and the configurations of their worker classpaths.
  *
  * <p>The plugin jar holds no jOOQ, no dialect and no database tooling. The tasks run their work in an isolated class loader of
  * {@value #GENERATE_CLASSPATH} or {@value #DATABASE_CLASSPATH}, which hold the consumer's jOOQ version (pinned, so the dialect artifact cannot pull
@@ -51,6 +53,7 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
     public static final String EXPORT_TASK = "exportJooqSnapshot";
     public static final String VERIFY_TASK = "verifyJooqSnapshot";
     public static final String GENERATE_TASK = "generateJooqFromSnapshot";
+    public static final String SPRING_LOCATIONS_TASK = "resolveSpringFlywayLocations";
 
     private static final String GENERATE_DEPENDENCIES = "jooqSchemaSnapshotGenerateDependencies";
     private static final String DATABASE_DEPENDENCIES = "jooqSchemaSnapshotDatabaseDependencies";
@@ -71,10 +74,21 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
 
         Classpaths classpaths = configureClasspaths(project, extension, versions);
 
+        TaskProvider<ResolveSpringFlywayLocations> springLocations = project.getTasks().register(SPRING_LOCATIONS_TASK, ResolveSpringFlywayLocations.class, task -> {
+            task.setDescription("Finds the directories of the Flyway locations that a Spring Boot configuration file sets.");
+            task.getSpringConfig().set(extension.getMigrations().getFlyway().getLocationsFromSpringConfig());
+            task.getResourceRoots().from(project.provider(() -> resourceDirectories(project, extension)), extension.getMigrations().getFlyway().getSpringResourceRoots());
+            task.getDialect().set(extension.getDialect());
+            task.getSpringVendor().set(extension.getDialect().map(id -> DialectDefaults.of(id, versions).map(DialectDefaults::springVendor).orElse(null)));
+            task.getToolingClasspath().from(classpaths.database());
+            task.getProjectDirectory().set(project.getLayout().getProjectDirectory());
+            task.getDirectoriesFile().set(project.getLayout().getBuildDirectory().file("tmp/" + SPRING_LOCATIONS_TASK + "/directories.txt"));
+        });
+
         TaskProvider<ExportJooqSnapshot> export = project.getTasks().register(EXPORT_TASK, ExportJooqSnapshot.class, task -> {
             task.setGroup("jooq");
             task.setDescription("Dumps the database schema, after the configured migrations, into the committed jOOQ schema snapshot.");
-            configureDatabaseTask(project, extension, versions, task);
+            configureDatabaseTask(project, extension, versions, springLocations, task);
             task.getToolingClasspath().from(classpaths.database());
             task.getSnapshotFile().set(extension.getSnapshotFile());
         });
@@ -83,7 +97,7 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
         TaskProvider<VerifyJooqSnapshot> verify = project.getTasks().register(VERIFY_TASK, VerifyJooqSnapshot.class, task -> {
             task.setGroup("verification");
             task.setDescription("Checks that the committed jOOQ schema snapshot matches the database schema, and that the snapshot reader reads it as jOOQ reads the database.");
-            configureDatabaseTask(project, extension, versions, task);
+            configureDatabaseTask(project, extension, versions, springLocations, task);
             task.getToolingClasspath().from(classpaths.database());
             task.getCommittedSnapshot().set(extension.getSnapshotFile());
             task.getCodegenConfiguration().set(extension.getCodegenConfiguration());
@@ -163,6 +177,14 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
         });
     }
 
+    /** The resource directories of the chosen source set, none when the project does not have it. */
+    private static FileCollection resourceDirectories(Project project, JooqSchemaSnapshotExtension extension)
+    {
+        SourceSetContainer sourceSets = project.getExtensions().findByType(SourceSetContainer.class);
+        SourceSet sourceSet = sourceSets != null ? sourceSets.findByName(extension.getSourceSet().get()) : null;
+        return sourceSet != null ? sourceSet.getResources().getSourceDirectories() : project.files();
+    }
+
     private record Classpaths(NamedDomainObjectProvider<ResolvableConfiguration> generate, NamedDomainObjectProvider<ResolvableConfiguration> database)
     {
     }
@@ -240,6 +262,9 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
 
     private static void addDatabaseDefaults(DependencySet dependencies, DependencyFactory dependencyFactory, JooqSchemaSnapshotExtension extension, PluginProperties versions)
     {
+        if (extension.getMigrations().springLocationsConfigured()) {
+            addPreferred(dependencies, dependencyFactory, "org.yaml:snakeyaml:" + versions.snakeyamlVersion());
+        }
         DialectDefaults defaults = DialectDefaults.of(extension.getDialect().get(), versions).orElse(null);
         if (defaults == null) {
             return;
@@ -282,7 +307,8 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
         });
     }
 
-    private static void configureDatabaseTask(Project project, JooqSchemaSnapshotExtension extension, PluginProperties versions, AbstractJooqSnapshotDatabaseTask task)
+    private static void configureDatabaseTask(Project project, JooqSchemaSnapshotExtension extension, PluginProperties versions, TaskProvider<ResolveSpringFlywayLocations> springLocations,
+        AbstractJooqSnapshotDatabaseTask task)
     {
         DatabaseSpec database = extension.getDatabase();
         TestcontainersSpec testcontainers = database.getTestcontainers();
@@ -319,9 +345,12 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
                 return project.files();
             }
             ConfigurableFileCollection locations = migrations.getFlyway().getLocations();
-            return locations.isEmpty() ? project.files(DEFAULT_FLYWAY_LOCATION) : locations;
+            return locations.isEmpty() && !migrations.springLocationsConfigured() ? project.files(DEFAULT_FLYWAY_LOCATION) : locations;
         }));
-        task.getFlywayProperties().set(project.provider(() -> migrations.flywayConfigured() ? flywayProperties(migrations.getFlyway()) : Map.of()));
+        // Not part of the collection above or of the extension's locations: those are queried at configuration time, when a task's output cannot be.
+        Provider<List<File>> springDirectories = springLocations.flatMap(ResolveSpringFlywayLocations::getDirectoriesFile).map(ResolveSpringFlywayLocations::directories);
+        task.getFlywayLocations().from(project.provider(() -> migrations.springLocationsConfigured() ? List.of(springDirectories) : List.of()));
+        task.getFlywayProperties().set(project.provider(() -> migrations.flywayConfigured() ? flywayProperties(migrations) : Map.of()));
         task.getSqlScripts().from(project.provider(() -> migrations.sqlScriptsConfigured() ? migrations.getSqlScripts().getScripts() : project.files()));
         task.getSqlScriptsConnectionProperties().set(extension.getDialect().map(id -> DialectDefaults.of(id, versions)
             .map(DialectDefaults::sqlScriptsConnectionProperties)
@@ -342,8 +371,9 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
     }
 
     /** The {@code flyway { }} block as Flyway's {@code flyway.*} configuration keys; the locations are passed separately, as files. */
-    private static Map<String, String> flywayProperties(MigrationsSpec.FlywaySpec flyway)
+    private static Map<String, String> flywayProperties(MigrationsSpec migrations)
     {
+        MigrationsSpec.FlywaySpec flyway = migrations.getFlyway();
         Map<String, String> properties = new LinkedHashMap<>();
         putIfPresent(properties, "flyway.table", flyway.getTable().getOrNull());
         putIfPresent(properties, "flyway.defaultSchema", flyway.getDefaultSchema().getOrNull());
@@ -356,6 +386,10 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
         putIfPresent(properties, "flyway.validateOnMigrate", flyway.getValidateOnMigrate().getOrNull());
         putIfPresent(properties, "flyway.baselineOnMigrate", flyway.getBaselineOnMigrate().getOrNull());
         properties.putAll(flyway.getProperties().getOrElse(Map.of()));
+        if (migrations.springLocationsConfigured() && properties.containsKey("flyway.locations")) {
+            throw new GradleException("jooqSchemaSnapshot { migrations { flyway { } } } sets locationsFromSpringConfig and also the property flyway.locations, which would replace the"
+                + " locations of the file. Remove one of them.");
+        }
         return properties;
     }
 
