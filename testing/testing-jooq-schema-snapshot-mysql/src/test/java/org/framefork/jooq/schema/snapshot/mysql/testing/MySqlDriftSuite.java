@@ -213,6 +213,32 @@ abstract class MySqlDriftSuite
     }
 
     @Test
+    void aFloatingPointColumnThatAnExpressionCreatedIsNoDriftAndAChangeOfOneIs(@TempDir Path target) throws Exception
+    {
+        try (Connection connection = root(); Statement statement = connection.createStatement()) {
+            statement.execute("CREATE DATABASE `floats`");
+            try {
+                statement.execute("CREATE TABLE `floats`.`copied` AS SELECT sum(`depth`) AS `a`, ifnull(max(`depth`), 1) AS `b`, 1e3 AS `c`, sum(`height`) AS `d`, max(`width`) AS `e` FROM `app`.`sites`");
+                Path snapshot = dump(DumpOptions.builder().schemas("floats").build(), "floats.sql");
+                assertModelsEqual(snapshot, liveModel(target.resolve("unchanged"), List.of("floats")));
+
+                InformationSchema readerModel = dialect.reader().read(List.of(snapshot)).informationSchema();
+                for (String change : List.of("`a` float", "`a` double(10,2)", "`b` double NOT NULL DEFAULT '0'", "`b` float(7,3) NOT NULL DEFAULT '0'", "`d` double", "`e` float")) {
+                    statement.execute("RENAME TABLE `floats`.`copied` TO `floats`.`kept`");
+                    statement.execute("CREATE TABLE `floats`.`copied` LIKE `floats`.`kept`");
+                    statement.execute("ALTER TABLE `floats`.`copied` MODIFY " + change);
+                    InformationSchema changed = liveModel(target.resolve("changed"), List.of("floats"), "kept");
+                    assertThat(ModelDiff.compare(readerModel, changed).differentParts()).as(change).containsExactly("floats.copied");
+                    statement.execute("DROP TABLE `floats`.`copied`");
+                    statement.execute("RENAME TABLE `floats`.`kept` TO `floats`.`copied`");
+                }
+            } finally {
+                statement.execute("DROP DATABASE `floats`");
+            }
+        }
+    }
+
+    @Test
     void theRoutineModeDecidesWhatTheDumpHoldsOfTheRoutines() throws Exception
     {
         String signatures = Files.readString(dump(DumpOptions.builder().schemas(SCHEMAS).build(), "signatures.sql"));

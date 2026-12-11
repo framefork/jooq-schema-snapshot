@@ -990,12 +990,12 @@ public final class MySqlDdlReader
                 }
                 case "double" -> {
                     dataType = "double";
-                    precision = n == null ? MySqlViewFloats.DOUBLE_PRECISION : n;
+                    precision = n == null ? MySqlFloats.DOUBLE_PRECISION : n;
                     scale = decimals(c);
                 }
                 case "float" -> {
                     dataType = "float";
-                    precision = n == null ? MySqlViewFloats.FLOAT_PRECISION : n;
+                    precision = n == null ? MySqlFloats.FLOAT_PRECISION : n;
                     scale = decimals(c);
                 }
                 case "bit" -> {
