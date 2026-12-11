@@ -55,9 +55,9 @@ import org.jspecify.annotations.Nullable;
  * <p>A file holds any number of statements, each ending with {@code ;} at the end of a line or standing in a {@code DELIMITER} block.
  * Each object's schema comes from its qualified name ({@code CREATE TABLE `s`.`t`}), else from the last {@code USE `s`;} in the file,
  * else from a file name {@code <schema>.<object>.sql}. Supported types of a column: the integer types,
- * {@code decimal}, {@code double}, {@code float}, {@code bit}, {@code date}, {@code datetime}, {@code timestamp}, {@code time},
- * {@code char}, {@code varchar}, {@code binary}, {@code varbinary}, {@code text}, {@code mediumtext}, {@code longtext},
- * {@code longblob}, {@code json} and {@code enum}.
+ * {@code decimal}, {@code double}, {@code float}, {@code bit}, {@code date}, {@code datetime}, {@code timestamp}, {@code time}, {@code year},
+ * {@code char}, {@code varchar}, {@code binary}, {@code varbinary}, the text and blob types, {@code json}, {@code enum}, {@code set}, the spatial
+ * types and {@code vector}.
  *
  * <p>What it encodes is MySQL's, not jOOQ's: what {@code information_schema} reports for what {@code SHOW CREATE} prints, and which of
  * it MySQLDatabase reads. Both can change with a MySQL or jOOQ release, so a build that can start the database should compare this
@@ -383,7 +383,7 @@ public final class MySqlDdlReader
                     lexer.expect("SET");
                     lexer.word();
                 }
-                case "COLLATE" -> lexer.word();
+                case "COLLATE", "SRID" -> lexer.word();
                 case "NOT" -> {
                     lexer.expect("NULL");
                     column.nullable = false;
@@ -717,6 +717,10 @@ public final class MySqlDdlReader
                 column.nullable = sourceColumn.nullable;
                 // A view column over an AUTO_INCREMENT column reports DEFAULT 0.
                 column.defaultValue = sourceColumn.autoIncrement ? "0" : sourceColumn.defaultValue;
+                if (column.type.endsWith("blob") || column.type.endsWith("text")) {
+                    // A view column over one of these reports no default.
+                    column.defaultValue = null;
+                }
                 // A view column over a generated column is no generated column: MySQL reports no generation expression for it.
                 // A view column reports the comment of the table column it selects.
                 column.comment = sourceColumn.comment;
@@ -872,12 +876,16 @@ public final class MySqlDdlReader
                     dataType = c.type;
                     length = n;
                 }
-                case "text" -> {
-                    dataType = "text";
+                case "tinytext", "tinyblob" -> {
+                    dataType = c.type;
+                    length = 255;
+                }
+                case "text", "blob" -> {
+                    dataType = c.type;
                     length = 65535;
                 }
-                case "mediumtext" -> {
-                    dataType = "mediumtext";
+                case "mediumtext", "mediumblob" -> {
+                    dataType = c.type;
                     length = 16777215;
                 }
                 case "longtext", "longblob" -> {
@@ -888,7 +896,17 @@ public final class MySqlDdlReader
                     dataType = "enum(" + String.join(",", c.args) + ")";
                     length = c.args.stream().mapToInt(literal -> MySqlLexer.unquoteString(literal).length()).max().orElse(0);
                 }
-                case "date", "json" -> dataType = c.type;
+                case "set" -> {
+                    // All the literals with commas between them.
+                    dataType = "set";
+                    length = c.args.stream().mapToInt(literal -> MySqlLexer.unquoteString(literal).length()).sum() + c.args.size() - 1;
+                }
+                case "vector" -> {
+                    // The length in bytes, 4 for each element.
+                    dataType = "vector";
+                    length = 4 * (n == null ? 2048 : n);
+                }
+                case "date", "year", "json", "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geomcollection" -> dataType = c.type;
                 default -> throw new MySqlDdlException(table.location() + ": column " + c.name + " has the type " + c.type + ", which the reader does not support");
             }
             Column column = new Column().withTableCatalog("").withTableSchema(table.schema).withTableName(table.name).withColumnName(c.name)
@@ -898,6 +916,7 @@ public final class MySqlDdlReader
                 // The user type MySQLDatabase gives an ENUM column; MySqlSnapshotDatabase declares the enum under it.
                 column.withUdtSchema(table.schema).withUdtName(table.name + "_" + c.name);
             }
+            MySqlUserTypes.addTo(column);
             // MySQLTableDefinition compares EXTRA with exactly auto_increment, STORED GENERATED and VIRTUAL GENERATED, and MySQL adds INVISIBLE to it.
             if (c.autoIncrement && !c.invisible) {
                 column.withIsIdentity(true).withIdentityGeneration(IdentityGeneration.BY_DEFAULT);

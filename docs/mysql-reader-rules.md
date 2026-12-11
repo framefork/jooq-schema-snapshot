@@ -23,8 +23,9 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 
 - `data_type` is the base type, then `unsigned`, then the display width MySQL 8 still prints, all without spaces: `bigintunsigned`, `tinyint(1)`, `intunsigned`. `MySQLDatabase` reads it that way, and the `tinyint(1)` display width is what a `BOOLEAN` forced type matches.
 - `decimal(p,s) unsigned` reports plain `decimal`.
-- Precision and length are MySQL's fixed values: `tinyint` 3, `smallint` 5, `mediumint` 7, `int` 10, `bigint` 19 (20 unsigned), `double` 22, `float` 12, `bit(n)` n, `decimal(p,s)` p and s (10 and 0 without arguments), `datetime(n)`, `timestamp(n)` and `time(n)` n, `char(n)`, `varchar(n)`, `binary(n)` and `varbinary(n)` n, `text` 65535, `mediumtext` 16777215, `longtext` and `longblob` -1, and an `enum` the length of its longest literal.
-- Supported types: the integer types, `decimal`, `double`, `float`, `bit`, `date`, `datetime`, `timestamp`, `time`, `char`, `varchar`, `binary`, `varbinary`, `text`, `mediumtext`, `longtext`, `longblob`, `json` and `enum`. Any other type (`set`, `year`, `blob`, the spatial types) fails.
+- Precision and length are MySQL's fixed values: `tinyint` 3, `smallint` 5, `mediumint` 7, `int` 10, `bigint` 19 (20 unsigned), `double` 22, `float` 12, `bit(n)` n, `decimal(p,s)` p and s (10 and 0 without arguments), `datetime(n)`, `timestamp(n)` and `time(n)` n, `char(n)`, `varchar(n)`, `binary(n)` and `varbinary(n)` n, `tinytext` and `tinyblob` 255, `text` and `blob` 65535, `mediumtext` and `mediumblob` 16777215, `longtext` and `longblob` -1, `vector(n)` 4 times n, an `enum` the length of its longest literal, and a `set` the length of all its literals with commas between them. Any other type has none.
+- Supported types: the integer types, `decimal`, `double`, `float`, `bit`, `date`, `datetime`, `timestamp`, `time`, `char`, `varchar`, `binary`, `varbinary`, the text and blob types, `year`, `json`, `enum`, `set`, the spatial types and `vector`. Any other type fails.
+- jOOQ has no type of its own for `vector` and for the spatial types other than `geometry`. It generates an `Object` column with the user type `<schema>.<table>_<column>`, which `MySQLDatabase` gives every column. The reader gives the column that user type, and the drift check adds it to the live model (`MySqlUserTypes`), because `XMLGenerator` does not export it.
 
 ## Columns
 
@@ -38,7 +39,7 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 - A generated column keeps its expression, escaped the same way, and its `VIRTUAL` or `STORED`. An `INVISIBLE` one is an ordinary column: `MySQLDatabase` does not read it as generated.
 - A column's `COMMENT '…'` is its comment; a column without one has the empty comment, as live.
 - Table and column comments are kept verbatim, leading and trailing spaces included, in a table, in a view column that inherits its table column's comment, and in a view column header. `MySQLDatabase` reads them that way and the generated Java keeps the spaces. jOOQ's `MiniJAXB.unmarshal` trims every string it reads back from `XMLGenerator`'s XML (`StringAdapter` calls `String.trim()`), so the drift check puts the spaces back into its live model from `information_schema` (`MySqlLiveComments`) before it compares.
-- `CHARACTER SET`, `COLLATE`, `ON UPDATE` and `ZEROFILL` are read past; jOOQ does not use them.
+- `CHARACTER SET`, `COLLATE`, `SRID`, `ON UPDATE` and `ZEROFILL` are read past; jOOQ does not use them.
 
 ## Enums
 
@@ -68,7 +69,7 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 - Any other view's definition is `` create view `<name>` as <select> ``, the select as `information_schema.VIEWS` stores it, which qualifies every table with its schema. `SHOW CREATE VIEW` leaves out the view's own schema, so the dumper puts the `information_schema.VIEWS` text after `AS`.
 - A view's column types are not in its DDL. The reader takes them from the view column header when there is one, and fails when the header's column names differ from the view's.
 - A view's column names are the ones in its column list (`` CREATE VIEW `app`.`v` (`x`,`y`) AS … ``), else the top-level aliases of its select. MySQL stores the column list apart from the select, so it is not in the view's definition.
-- Without a header, a plain projection of one table (`` select `app`.`orders`.`id` AS `id`, … from `app`.`orders` ``) takes the types of its table's columns, which must be among the files read. Three MySQL quirks apply: a view column over an `AUTO_INCREMENT` column reports `DEFAULT 0` and is no identity, a view column over a generated column is no generated column, and a view column reports the comment of the table column it selects.
+- Without a header, a plain projection of one table (`` select `app`.`orders`.`id` AS `id`, … from `app`.`orders` ``) takes the types of its table's columns, which must be among the files read. Four MySQL quirks apply: a view column over a text or blob column reports no default, a view column over an `AUTO_INCREMENT` column reports `DEFAULT 0` and is no identity, a view column over a generated column is no generated column, and a view column reports the comment of the table column it selects.
 - Any other view without a header fails, and the message names the header lines to add and the `information_schema.COLUMNS` query that gives them.
 - The header payload is MySQL's own column definition, built from `information_schema.COLUMNS` (`COLUMN_TYPE`, `IS_NULLABLE`, `COLUMN_DEFAULT`, `COLUMN_COMMENT`), so the reader reads it with the same column parser as a table's columns.
 
@@ -80,7 +81,6 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 - Routines are sorted by schema, then by name in MySQL's collation, which ignores case and accents and puts `_` behind the letters, then functions before procedures. The generated `Routines` class keeps that order.
 - `MySQLRoutineDefinition` removes every `@` from a parameter's name.
 - A parameter's type is not a column's. Its `data_type` has `unsigned` but no display width, so `tinyint(1)` is `tinyint`. An enum or a set is the bare type, and jOOQ generates a string from it. A date or time type has no precision. `float(p,s)` and `double(p,s)` have p and s.
-- The supported types of a parameter are every type MySQL has, more than those of a column.
 - The dumper adds the character set and collation to a type, unless they are the default of every schema in the dump. A type without them takes the default of the database that is current when the routine is created, so load the snapshot with one of its schemas as the current database. The reader reads past them.
 
 ## Loading the snapshot into a server

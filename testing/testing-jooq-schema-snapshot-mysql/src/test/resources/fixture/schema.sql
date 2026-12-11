@@ -56,6 +56,34 @@ CREATE TABLE `app`.`events` (
   PRIMARY KEY (`seq`)
 ) ENGINE=InnoDB;
 
+CREATE TABLE `app`.`sites` (
+  `id` int NOT NULL,
+  `kind` enum('WAREHOUSE','it''s','a,b') DEFAULT NULL,
+  `features` set('PARKING','it''s','24/7') NOT NULL DEFAULT 'PARKING,24/7' COMMENT 'what it has',
+  `opened` year NOT NULL DEFAULT '2020',
+  `closed` year DEFAULT NULL,
+  `code` tinytext CHARACTER SET latin1,
+  `icon` tinyblob,
+  `photo` blob DEFAULT (_utf8mb4'x'),
+  `plan` mediumblob NOT NULL,
+  `scan` longblob,
+  `anywhere` geometry DEFAULT NULL,
+  `position` point NOT NULL /*!80003 SRID 4326 */,
+  `fence` linestring DEFAULT NULL COMMENT 'around it',
+  `area` polygon DEFAULT NULL,
+  `gates` multipoint DEFAULT NULL,
+  `roads` multilinestring DEFAULT NULL,
+  `areas` multipolygon DEFAULT NULL,
+  `everything` geomcollection DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  SPATIAL KEY `sites_position` (`position`)
+) ENGINE=InnoDB;
+
+CREATE VIEW `app`.`site_list` AS SELECT * FROM `app`.`sites`;
+
+CREATE VIEW `app`.`site_extremes` AS SELECT max(`features`) AS `features`, `opened`, any_value(`code`) AS `code`, any_value(`photo`) AS `photo`, any_value(`position`) AS `position`,
+any_value(`area`) AS `area`, st_union(any_value(`area`), any_value(`areas`)) AS `areas`, any_value(`kind`) AS `kind` FROM `app`.`sites` GROUP BY `opened`;
+
 CREATE VIEW `app`.`event_names` AS SELECT `app`.`events`.`seq` AS `seq`, `app`.`events`.`name` AS `name`, `app`.`events`.`name_length` AS `name_length` FROM `app`.`events`;
 
 CREATE VIEW `app`.`active_orders` AS SELECT `app`.`orders`.`id` AS `id`, `app`.`orders`.`status` AS `status`, `app`.`orders`.`express` AS `express`, `app`.`orders`.`note` AS `note` FROM `app`.`orders`;

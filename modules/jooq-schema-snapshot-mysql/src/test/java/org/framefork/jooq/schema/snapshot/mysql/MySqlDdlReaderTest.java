@@ -89,6 +89,41 @@ class MySqlDdlReaderTest
     }
 
     @Test
+    void typesThatJooqReadsOnlyByTheirNameHaveTheUserTypeMySqlDatabaseGivesThem() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `flags` set('a','it''s') NOT NULL DEFAULT 'a',
+              `founded` year DEFAULT '2020',
+              `tiny` tinytext CHARACTER SET latin1,
+              `icon` tinyblob,
+              `photo` blob DEFAULT (_utf8mb4'x'),
+              `plan` mediumblob NOT NULL,
+              `anywhere` geometry DEFAULT NULL,
+              `position` point NOT NULL /*!80003 SRID 4326 */ COMMENT 'where',
+              `embedding` vector(3) DEFAULT NULL
+            ) ENGINE=InnoDB;
+            """);
+
+        InformationSchema info = read();
+
+        assertColumn(info, "flags", "set", 6, 0, 0);
+        assertColumn(info, "founded", "year", 0, 0, 0);
+        assertThat(column(info, "founded").getColumnDefault()).isEqualTo("2020");
+        assertColumn(info, "tiny", "tinytext", 255, 0, 0);
+        assertColumn(info, "icon", "tinyblob", 255, 0, 0);
+        assertColumn(info, "photo", "blob", 65535, 0, 0);
+        assertThat(column(info, "photo").getColumnDefault()).isEqualTo("_utf8mb4\\'x\\'");
+        assertColumn(info, "plan", "mediumblob", 16777215, 0, 0);
+        assertColumn(info, "anywhere", "geometry", 0, 0, 0);
+        assertColumn(info, "position", "point", 0, 0, 0);
+        assertThat(column(info, "position").getComment()).isEqualTo("where");
+        assertColumn(info, "embedding", "vector", 12, 0, 0);
+        assertThat(info.getColumns()).filteredOn(c -> c.getUdtName() != null).extracting(c -> c.getUdtSchema() + "." + c.getUdtName())
+            .containsExactly("s.t_position", "s.t_embedding");
+    }
+
+    @Test
     void defaultsAreStoredAsInformationSchemaReportsThem() throws IOException
     {
         write("s.t.sql", """
@@ -530,7 +565,7 @@ class MySqlDdlReaderTest
         write("s.t.sql", """
             CREATE TABLE `t` (
               `id` int NOT NULL,
-              `tags` set('a','b') NOT NULL
+              `tags` hyper('a','b') NOT NULL
             ) ENGINE=InnoDB;
             """);
         write("s.u.sql", """
@@ -541,7 +576,7 @@ class MySqlDdlReaderTest
             """);
 
         assertThatThrownBy(() -> MySqlDdlReader.read(List.of(dir.resolve("s.t.sql")))).isInstanceOf(MySqlDdlException.class)
-            .hasMessageContaining("s.t.sql").hasMessageContaining("set");
+            .hasMessageContaining("s.t.sql").hasMessageContaining("hyper");
         assertThatThrownBy(() -> MySqlDdlReader.read(List.of(dir.resolve("s.u.sql")))).isInstanceOf(MySqlDdlException.class)
             .hasMessageStartingWith("s.u.sql:3: ").hasMessageContaining("SOMETHING_NEW");
     }

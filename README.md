@@ -41,12 +41,12 @@ The core module defines the pieces every dialect shares:
 
 | Dialect | Artifact | Tested servers | Column types |
 | --- | --- | --- | --- |
-| `mysql` | `org.framefork:jooq-schema-snapshot-mysql` | MySQL 8.4 LTS, MySQL 9.7 | the integer types, `decimal`, `double`, `float`, `bit`, `date`, `datetime`, `timestamp`, `time`, `char`, `varchar`, `binary`, `varbinary`, `text`, `mediumtext`, `longtext`, `longblob`, `json`, `enum` |
+| `mysql` | `org.framefork:jooq-schema-snapshot-mysql` | MySQL 8.4 LTS, MySQL 9.7 | the integer types, `decimal`, `double`, `float`, `bit`, `date`, `datetime`, `timestamp`, `time`, `year`, `char`, `varchar`, `binary`, `varbinary`, the text and blob types, `json`, `enum`, `set`, the spatial types, `vector` |
 
 Limits of the MySQL reader:
 
 - It reads the dumper's canonical form only: normalized `SHOW CREATE` output, one table element per line, and the dumper's own form of a routine. Plain `mysqldump` output is not supported.
-- A column type outside the list above (`set`, `year`, `blob`, the spatial types) fails with the file and line.
+- A column type outside the list above fails with the file and line.
 - A view needs a view column header, unless the snapshot holds its SQL and it is a plain projection of one table that is in the snapshot.
 - A function or procedure is in the snapshot as its signature, see [Functions and procedures](#functions-and-procedures). Triggers and events are not in it; jOOQ generates nothing from them.
 
