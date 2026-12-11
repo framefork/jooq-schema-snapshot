@@ -125,19 +125,37 @@ jOOQ leaves out an index
 
 ## Known gaps
 
-- A view with a column whose name has a line break: the dump fails, and names the view. Exclude it, or set `views = "none"`.
-- A CRLF line end inside a default or a check always drifts: the reader reads it as a line feed, like the line ends of a checkout.
-- Checks of one table whose names differ only in case can be generated in another order than from the live database. jOOQ's query does not sort the checks of a table, and its own sorting ignores case.
-- With `routines = "none"`, or a pattern that leaves the function out: jOOQ generates the comment of a function for a table or sequence of the same name without a comment, also without the function.
-- A function that returns rows and whose name is 53 to 57 bytes long: whether jOOQ reads it as a table depends on the length of its OID.
-- The functions of a range type are numbered as if they were created in OID order without a digit more in between.
-- The comment of a multirange type.
-- A range type that was added to an extension (`ALTER EXTENSION … ADD TYPE`): its functions do not become the extension's, so jOOQ generates them from the live database, and the dump leaves them out with the type.
-- With `tableValuedFunctionsAsRoutines = false`, a user's function with the name of an extension's that returns rows, and with `includeTriggerRoutines`, one with the name of an extension's trigger function. jOOQ numbers them differently with these settings, and the dump does not say so.
-- A user's function that shares its name with both a user's trigger function and a function of an extension, when its number is 1: jOOQ numbers it, the reader does not.
-- A role without privileges on some objects, such as one without `EXECUTE` on a function: jOOQ does not read these from the live database, and the dump holds them.
-- With `views = "none"`, a function that has the name of a view, also of an extension's view: the drift check excludes the view from the live side by its name, and the function with it. The dump holds the function. When the function returns rows, every other function with a parameter, a column or a result of the view's type differs too, because jOOQ takes the function's table for the view.
-- The comment of an index or constraint that has the name of a domain or composite type: jOOQ takes it for the comment of that.
-- An index with the name of a `NOT NULL` constraint: jOOQ leaves it out, and the reader, whose file does not hold these names, generates it. On PostgreSQL 18 the constraint can be of a column or a domain, on 17 of a domain only.
-- A domain over `oidvector` or `int2vector`, and columns of `oidvector[]` and `int2vector[]`.
-- An index with the name of a constraint of a table that the dump's patterns leave out: jOOQ leaves it out, the reader generates it.
+Each of these makes `verifyJooqSnapshot` fail, unless it says that the dump does. They are grouped by the way out.
+
+**Leave the object out with the dump's `excludes`**
+
+- A view with a column whose name has a line break. The dump fails, and names the view.
+- A table or domain with a CRLF line end inside a default or a check. The reader takes it for a line feed, like the line ends of a checkout.
+- A table with two checks whose names differ only in case. jOOQ does not sort the checks of a table, and its own sorting ignores case.
+- A domain over `oidvector` or `int2vector`, and a table with a column of `oidvector[]` or `int2vector[]`.
+- A table with an index that has the name of a `NOT NULL` constraint. jOOQ leaves such an index out. The snapshot does not hold these names, so the reader generates the index. On PostgreSQL 18 the constraint can be of a column or a domain, on 17 of a domain only.
+- A table with an index that has the name of a constraint of a table that is already left out. jOOQ leaves such an index out, the reader generates it.
+- A range type that was added to an extension with `ALTER EXTENSION … ADD TYPE`. Its functions do not become the extension's, so jOOQ generates them, and the dump leaves them out with the type.
+- A function that returns rows and whose name is 53 to 57 bytes long. Whether jOOQ reads it as a table depends on the length of its OID.
+
+**Change a setting, or rename the function**
+
+- With `views = "none"`, a function that has the name of a view, also of an extension's view. The drift check excludes the view from the live side by its name, and the function with it, while the dump holds the function. When the function returns rows, every other function with a parameter, a column or a result of the view's type differs too, because jOOQ takes the function's table for the view. Use another view mode.
+- With `tableValuedFunctionsAsRoutines = false`, a function with the name of an extension's that returns rows. With `includeTriggerRoutines`, one with the name of an extension's trigger function. jOOQ then numbers the overloads without those functions, which are not in the dump.
+- A function that shares its name with a trigger function of yours and with a function of an extension, when its number is 1. jOOQ numbers it, the reader does not.
+
+**Use another database role**
+
+- A role without privileges on some objects, such as one without `EXECUTE` on a function. jOOQ does not read these from the live database, and the dump holds them. Use the role that owns the objects, or a superuser.
+
+**Use a newly created database**
+
+- The functions of a range type that was created while the server's OIDs went from 99999 to 100000, or got another digit later. The reader numbers the functions as if their OIDs had the same length.
+
+**Remove the comment, or leave the object out**
+
+The generated code differs only in a comment:
+
+- A function's comment, when the function is not in the dump (`routines = "none"`, or a pattern) and a table or sequence without a comment has its name. jOOQ generates the comment for that.
+- The comment of an index or constraint that has the name of a domain or composite type. jOOQ generates it for that.
+- The comment of a multirange type. jOOQ generates it for the functions of the type.
