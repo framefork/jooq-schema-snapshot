@@ -37,7 +37,7 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
   - a literal of a `binary` or `varbinary` column is its bytes in hexadecimal, up to the first zero byte (`DEFAULT 'ab'` is `0x6162`), unless it is empty;
   - `DEFAULT NULL` and no default are no default;
   - `CURRENT_TIMESTAMP(n)` and bit literals (`b'0'`) are kept verbatim;
-  - an expression default `(json_object(_utf8mb4'a',json_array()))` is the text inside the parentheses, with every `'` escaped as `\'` and every `\` as `\\`.
+  - an expression default `(json_object(_utf8mb4'a',json_array()))` is the text inside the parentheses, with every `'` escaped as `\'` and every `\` as `\\`. Non-ASCII text and the character set of a string can differ, see [Known gaps](#known-gaps).
 - A generated column keeps its expression, escaped the same way, and its `VIRTUAL` or `STORED`. An `INVISIBLE` or `NOT SECONDARY` one is an ordinary column: `MySQLDatabase` does not read it as generated.
 - A column's `COMMENT '…'` is its comment; a column without one has the empty comment, as live.
 - Table and column comments are kept verbatim, spaces, tabs and line breaks included, in a table, in a view column that inherits its table column's comment, and in a view column header. `MySQLDatabase` reads them that way and the generated Java comes from them. jOOQ's XML export changes them: `XMLGenerator` writes tabs as spaces, an XML parser reads CRLF as LF, and `MiniJAXB.unmarshal` trims every string (`StringAdapter` calls `String.trim()`). So the drift check puts the whitespace back into its live model from `information_schema` (`MySqlLiveComments`) before it compares.
@@ -95,6 +95,9 @@ The snapshot is ordered by name, not by foreign key dependencies, the way `mysql
 
 - Triggers and events are not read, and the dumper does not write them; jOOQ generates nothing from them.
 - A literal of an enum or set parameter with a character outside the Basic Multilingual Plane, such as an emoji, comes out as `?`: `information_schema` reports it so. The generated code does not hold the literals.
+- Some strings in a check constraint, an expression default or a generated column do not read as `information_schema` reports them, so the drift check fails and the generated Java differs:
+  - `information_schema` reports a non-ASCII character double-encoded, such as `Å¾` for `ž`, and jOOQ's live generation copies that. `SHOW CREATE` prints the character itself, and `????` for one outside the Basic Multilingual Plane, such as an emoji. The snapshot then does not hold the character.
+  - The character set in front of a string can differ, such as `_utf8mb3` and `_utf8mb4`. `SHOW CREATE` derives it again when the table is read, from the table's character set too, and then also prints the string in that character set.
 - Partitioning and table options other than the comment are read past.
 - Reading `XMLGenerator`'s XML back trims every string of the live model, not only comments. The drift check puts back only the comments' spaces, so a column default or a generation expression that starts or ends with whitespace still shows as a false difference in the model comparison; the generated Java comparison is not affected.
 - The reader copies jOOQ's and MySQL's behavior, not MySQL's semantics. When either changes, the drift check fails, and the rule has to follow.

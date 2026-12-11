@@ -48,6 +48,7 @@ Limits of the MySQL reader:
 - It reads the dumper's canonical form only: normalized `SHOW CREATE` output, one table element per line, and the dumper's own form of a routine. Plain `mysqldump` output is not supported.
 - A column type outside the list above fails with the file and line.
 - A view needs a view column header, unless the snapshot holds its SQL and it is a plain projection of one table that is in the snapshot.
+- An expression in a check constraint, a default or a generated column can read differently from how jOOQ reads it from the live database, when it holds a non-ASCII string, or a string in another character set than `utf8mb4`. The generated code then differs, and `verifyJooqSnapshot` reports it. To pass the check, leave the table out with the dump's `excludes`.
 - A function or procedure is in the snapshot as its signature, see [Functions and procedures](#functions-and-procedures). Triggers and events are not in it; jOOQ generates nothing from them.
 
 The full rule list, and what each rule copies from MySQL or from jOOQ's `MySQLDatabase`, is in [docs/mysql-reader-rules.md](docs/mysql-reader-rules.md).
