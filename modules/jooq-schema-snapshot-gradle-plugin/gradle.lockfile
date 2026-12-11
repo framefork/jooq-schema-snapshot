@@ -62,4 +62,5 @@ org.slf4j:slf4j-api:1.7.36=compileClasspath
 org.testcontainers:testcontainers-database-commons:2.0.5=compileClasspath
 org.testcontainers:testcontainers-jdbc:2.0.5=compileClasspath
 org.testcontainers:testcontainers:2.0.5=compileClasspath
+org.yaml:snakeyaml:2.7=compileClasspath,testCompileClasspath,testRuntimeClasspath
 empty=

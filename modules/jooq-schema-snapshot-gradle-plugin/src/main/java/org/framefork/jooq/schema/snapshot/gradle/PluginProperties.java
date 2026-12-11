@@ -9,7 +9,7 @@ import java.util.Properties;
  * The versions written into the plugin jar at build time: the plugin's own, for the dialect artifact, and those of the tooling the plugin is tested
  * with, its defaults on the worker classpath.
  */
-record PluginProperties(String version, String flywayVersion, String mysqlConnectorVersion, String testcontainersVersion)
+record PluginProperties(String version, String flywayVersion, String mysqlConnectorVersion, String snakeyamlVersion, String testcontainersVersion)
 {
 
     private static final String RESOURCE = "jooq-schema-snapshot-plugin.properties";
@@ -29,6 +29,7 @@ record PluginProperties(String version, String flywayVersion, String mysqlConnec
             required(properties, "version"),
             required(properties, "flywayVersion"),
             required(properties, "mysqlConnectorVersion"),
+            required(properties, "snakeyamlVersion"),
             required(properties, "testcontainersVersion"));
     }
 

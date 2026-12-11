@@ -202,6 +202,8 @@ final class SnapshotDatabaseWork
             properties.put("flyway.locations", parameters.getFlywayLocations().getFiles().stream()
                 .map(location -> "filesystem:" + location.getAbsolutePath())
                 .collect(Collectors.joining(",")));
+            // Flyway by itself only logs a location that does not exist, and the snapshot would silently miss what its migrations create.
+            properties.put("flyway.failOnMissingLocations", "true");
             properties.putAll(parameters.getFlywayProperties().get());
             runner(FlywayMigrationRunner.class.getName()).migrate(target, properties);
         }
