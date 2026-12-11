@@ -709,6 +709,31 @@ class MySqlDdlReaderTest
     }
 
     @Test
+    void onlyASelectOfTheColumnsOfOneTableIsAPlainProjection()
+    {
+        assertThat(MySqlDdlReader.plainProjection("select `s`.`t`.`id` AS `id`,`s`.`t`.`a``b` AS `c``d, ` from `s`.`t`")).satisfies(projection -> {
+            assertThat(projection.source()).isEqualTo(new MySqlDdlReader.SchemaObject("s", "t"));
+            assertThat(projection.columns()).containsExactly(new String[] {"id", "id"}, new String[] {"a`b", "c`d, "});
+        });
+        assertThat(MySqlDdlReader.plainProjection("select distinct `s`.`t`.`id` AS `id` from `s`.`t`")).isNotNull();
+        for (String select : List.of(
+            "select `s`.`t`.`id` AS `id` from `s`.`t` union select count(0) AS `count(0)` from `s`.`u`",
+            "select `s`.`t`.`id` AS `id` from `s`.`t` union select `s`.`u`.`id` AS `id` from `s`.`u`",
+            "select (select `s`.`u`.`id` AS `id` from `s`.`u` limit 1) AS `s`,`s`.`t`.`id` AS `id` from `s`.`t`",
+            "select (select `s`.`u`.`x` AS `x` from `s`.`u`) AS `s` from `s`.`t`",
+            "select `s`.`t`.`id` AS `id` from `s`.`t` where (`s`.`t`.`id` in (select `s`.`u`.`id` from `s`.`u`",
+            "select (`s`.`t`.`id` + `s`.`t`.`n`) AS `id` from `s`.`t`",
+            "select `s`.`u`.`id` AS `id` from `s`.`t`",
+            "select `o`.`id` AS `id` from `s`.`t` `o`",
+            "select `s`.`t`.`id` AS `id` from `s`.`t` limit 3",
+            "select -`s`.`t`.`id` AS `id` from `s`.`t`",
+            "with `x` as (select 1 AS `1`) select `s`.`t`.`id` AS `id` from `s`.`t`",
+            "(select `s`.`t`.`id` AS `id` from `s`.`t`)")) {
+            assertThat(MySqlDdlReader.plainProjection(select)).as(select).isNull();
+        }
+    }
+
+    @Test
     void selectAliasesAreTheOnesOfTheFirstSelect()
     {
         assertThat(MySqlDdlReader.selectAliases("with `x` as (select `a` AS `no` from `t` where (`b` = ')')), `y` (`q`) as (select 1 AS `1`) select `x`.`a` AS `a`,`y`.`q` AS `q` from (`x` join `y`)"))

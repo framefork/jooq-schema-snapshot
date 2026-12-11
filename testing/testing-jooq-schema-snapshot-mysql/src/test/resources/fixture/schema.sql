@@ -91,6 +91,10 @@ CREATE VIEW `app`.`first_ids` (`first`) AS (SELECT `id` FROM `app`.`orders` LIMI
 
 CREATE VIEW `app`.`numbers` AS SELECT 1 AS `one`, 'from' AS `text` UNION SELECT 2, 'x' LIMIT 1;
 
+CREATE VIEW `app`.`counts` AS SELECT `app`.`orders`.`id` AS `id` FROM `app`.`orders` UNION SELECT count(0) FROM `app`.`customers`;
+
+CREATE VIEW `app`.`odd_names` AS SELECT `app`.`events`.`name` AS `we``ird, name`, `app`.`events`.`seq` AS `AS` FROM `app`.`events`;
+
 CREATE VIEW `app`.`event_names` AS SELECT `app`.`events`.`seq` AS `seq`, `app`.`events`.`name` AS `name`, `app`.`events`.`name_length` AS `name_length` FROM `app`.`events`;
 
 CREATE VIEW `app`.`active_orders` AS SELECT `app`.`orders`.`id` AS `id`, `app`.`orders`.`status` AS `status`, `app`.`orders`.`express` AS `express`, `app`.`orders`.`note` AS `note` FROM `app`.`orders`;

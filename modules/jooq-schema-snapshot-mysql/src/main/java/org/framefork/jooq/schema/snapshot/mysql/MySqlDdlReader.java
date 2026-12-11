@@ -77,8 +77,6 @@ public final class MySqlDdlReader
 
     private static final String SQL_SUFFIX = ".sql";
     private static final Pattern VERSION_COMMENT = Pattern.compile("/\\*!\\d{5} (.*?) ?\\*/");
-    private static final Pattern PLAIN_PROJECTION = Pattern.compile("^select (.*) from `([^`]+)`\\.`([^`]+)`$", Pattern.DOTALL);
-    private static final Pattern PLAIN_PROJECTION_COLUMN = Pattern.compile("`[^`]+`\\.`[^`]+`\\.`([^`]+)` AS `([^`]+)`");
 
     private MySqlDdlReader()
     {
@@ -581,20 +579,41 @@ public final class MySqlDdlReader
     /** The select as a {@link PlainProjection}, or null when it is none. */
     static @Nullable PlainProjection plainProjection(String select)
     {
-        Matcher projection = PLAIN_PROJECTION.matcher(select);
-        if (!projection.find()) {
+        MySqlLexer lexer = new MySqlLexer(select);
+        try {
+            lexer.expect("select");
+            if (lexer.peekIs("distinct")) {
+                lexer.next();
+            }
+            SchemaObject source = null;
+            List<String[]> columns = new ArrayList<>();
+            while (true) {
+                SchemaObject table = qualifiedName(lexer);
+                lexer.expect(".");
+                String column = lexer.identifier();
+                lexer.expect("AS");
+                columns.add(new String[] {column, lexer.identifier()});
+                if (source != null && !source.equals(table)) {
+                    return null;
+                }
+                source = table;
+                if (lexer.peek().equals(",")) {
+                    lexer.next();
+                    continue;
+                }
+                lexer.expect("from");
+                return source.equals(qualifiedName(lexer)) && lexer.done() ? new PlainProjection(source, columns) : null;
+            }
+        } catch (IllegalArgumentException e) {
             return null;
         }
-        List<String[]> columns = new ArrayList<>();
-        Matcher column = PLAIN_PROJECTION_COLUMN.matcher(projection.group(1));
-        while (column.find()) {
-            columns.add(new String[] {column.group(1), column.group(2)});
-        }
-        List<String> aliases = selectAliases(select);
-        if (aliases == null || columns.size() != aliases.size()) {
-            return null;
-        }
-        return new PlainProjection(new SchemaObject(projection.group(2), projection.group(3)), columns);
+    }
+
+    private static SchemaObject qualifiedName(MySqlLexer lexer)
+    {
+        String schema = lexer.identifier();
+        lexer.expect(".");
+        return new SchemaObject(schema, lexer.identifier());
     }
 
     private static String missingHeader(ParsedTable table, String reason)
