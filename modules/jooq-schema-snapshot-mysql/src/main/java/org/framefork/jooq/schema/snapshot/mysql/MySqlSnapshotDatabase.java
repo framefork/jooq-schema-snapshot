@@ -40,7 +40,8 @@ import org.jspecify.annotations.Nullable;
  * </pre>
  *
  * <p>{@code scripts} is a file, a directory of {@code .sql} files or a pattern, resolved against jOOQ's basedir (see {@link SnapshotXMLDatabase}).
- * No {@code dialect} property is needed.
+ * No {@code dialect} property is needed. The property {@code defaultSchema} names the schema of a file that does not, such as mysqldump's output of one
+ * database.
  *
  * <p>jOOQ's information_schema format has no element for enum literals, and OSS {@code XMLDatabase} declares no enums. So {@link MySqlDdlReader}
  * writes an ENUM column with its full type ({@code enum('A','B')}) as the data type and {@code <table>_<column>} as its user type, the name

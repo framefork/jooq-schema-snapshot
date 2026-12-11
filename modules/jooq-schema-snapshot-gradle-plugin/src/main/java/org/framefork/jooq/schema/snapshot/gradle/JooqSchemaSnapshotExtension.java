@@ -50,6 +50,12 @@ public abstract class JooqSchemaSnapshotExtension
      */
     public abstract RegularFileProperty getCodegenConfiguration();
 
+    /**
+     * Whether the generated code has classes of the views in the snapshot. Defaults to {@code true}. What the export dumps does not depend on it: see
+     * {@code dump { views }} for that.
+     */
+    public abstract Property<Boolean> getGenerateViews();
+
     /** The jOOQ version the code is generated with. Defaults to the one {@code jooq} artifact on the source set's {@code compileClasspath}. */
     public abstract Property<String> getJooqVersion();
 

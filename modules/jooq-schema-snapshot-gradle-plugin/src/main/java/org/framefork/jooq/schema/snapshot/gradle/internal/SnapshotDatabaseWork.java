@@ -14,13 +14,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.SortedSet;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.framefork.jooq.schema.snapshot.DumpMode;
 import org.framefork.jooq.schema.snapshot.DumpOptions;
+import org.framefork.jooq.schema.snapshot.PartialSnapshotReadResult;
 import org.framefork.jooq.schema.snapshot.SnapshotDialect;
 import org.framefork.jooq.schema.snapshot.SnapshotDialects;
 import org.framefork.jooq.schema.snapshot.SnapshotException;
+import org.framefork.jooq.schema.snapshot.SnapshotFile;
 import org.framefork.jooq.schema.snapshot.ViewColumnHeader;
 import org.framefork.jooq.schema.snapshot.check.DriftMessages;
 import org.framefork.jooq.schema.snapshot.check.ModelDiff;
@@ -73,7 +76,7 @@ final class SnapshotDatabaseWork
         Dump dump;
         try (DatabaseSource source = open()) {
             migrate(source);
-            dump = dump(source, target.getFileName().toString(), false);
+            dump = dump(source, target.getFileName().toString(), false, false);
         }
         write(target, dump.content());
         log.lifecycle("[jooq-schema-snapshot] wrote {} with {} objects", relative(target), dump.objects().size());
@@ -87,6 +90,7 @@ final class SnapshotDatabaseWork
             JooqRuntime.requireVersion(parameters.getJooqVersion().get(), parameters.getJooqGroup().get());
         }
         Path committed = parameters.getSnapshotFile().get().getAsFile().toPath().toAbsolutePath();
+        requireOwnFormat(committed);
         Path report = parameters.getReportDirectory().get().getAsFile().toPath().toAbsolutePath();
         deleteRecursively(report);
         Files.createDirectories(report);
@@ -95,43 +99,50 @@ final class SnapshotDatabaseWork
         Path temporary = Files.createTempDirectory("jooq-schema-snapshot");
         File codegenConfiguration = parameters.getCodegenConfiguration().getAsFile().getOrNull();
         CodegenConfigurations configurations = new CodegenConfigurations(dialect, codegenConfiguration != null ? codegenConfiguration.toPath() : null,
-            parameters.getProjectDirectory().get().getAsFile().toPath(), routines, parameters.getDialectOptions().get());
+            parameters.getProjectDirectory().get().getAsFile().toPath(), routines, parameters.getDialectOptions().get(), parameters.getGenerateViews().get());
+        boolean generatesViews = configurations.generatesViews();
 
         Dump dump;
         InformationSchema liveModel = null;
         List<String> javaSchemas = List.of();
         boolean withoutViewSources = false;
+        SortedSet<String> untypedViews = new TreeSet<>();
         try {
             try (DatabaseSource source = open()) {
                 migrate(source);
-                dump = dump(source, committed.getFileName().toString(), readerDriftCheck);
+                dump = dump(source, committed.getFileName().toString(), readerDriftCheck, readerDriftCheck && !generatesViews);
                 Files.writeString(expected, dump.content(), StandardCharsets.UTF_8);
                 if (readerDriftCheck) {
                     long started = System.nanoTime();
-                    withoutViewSources = views == DumpMode.SIGNATURES && lacksViewSources(expected);
+                    PartialSnapshotReadResult read = read(expected);
+                    // A dumper that writes full views whatever the mode has them compared in full.
+                    withoutViewSources = views == DumpMode.SIGNATURES && read != null && ViewSources.missing(read.result().informationSchema());
+                    if (read != null) {
+                        read.untypedViews().forEach(view -> untypedViews.add(view.qualifiedName()));
+                    }
                     if (withoutViewSources) {
                         configurations = configurations.withoutViewSources();
                     }
                     javaSchemas = parameters.getGeneratorSchemas().get().isEmpty() ? dump.schemas() : parameters.getGeneratorSchemas().get();
-                    liveModel = liveModel(source, configurations, dump, temporary);
+                    liveModel = liveModel(source, configurations, dump, untypedViews, temporary);
                     if (withoutViewSources) {
                         ViewSources.remove(liveModel);
                     }
                     try (Connection connection = source.privilegedConnection()) {
                         GenerationTool tool = new GenerationTool();
                         tool.setConnection(connection);
-                        tool.run(configurations.liveJava(javaSchemas, dump.notDumped(), parameters.getPackageName().get(), readerCheck.resolve("java/live")));
+                        tool.run(configurations.liveJava(javaSchemas, CodegenConfigurations.either(dump.notDumped(), dump.notGenerated()), parameters.getPackageName().get(), readerCheck.resolve("java/live")));
                     }
                     log.lifecycle("[jooq-schema-snapshot] exported jOOQ's live model and generated its Java in {} ms", Workers.millisSince(started));
                 }
             }
 
             List<String> problems = new ArrayList<>();
-            String committedContent = Files.exists(committed) ? Files.readString(committed, StandardCharsets.UTF_8) : "";
+            String committedContent = Files.exists(committed) ? SnapshotFile.read(committed) : "";
             Optional<SnapshotDiff> stale = SnapshotDiff.compare(dialect.reader(), committed.getFileName().toString(), committedContent, dump.content());
             stale.ifPresent(diff -> problems.add(DriftMessages.staleSnapshot(diff, migrationsConfigured(), parameters.getExportCommand().get(), relative(committed), relative(expected))));
             if (liveModel != null) {
-                String readerProblem = compareReader(expected, dump, liveModel, configurations, javaSchemas, readerCheck, temporary, withoutViewSources);
+                String readerProblem = compareReader(expected, dump, liveModel, configurations, javaSchemas, readerCheck, temporary, withoutViewSources, untypedViews);
                 if (readerProblem == null) {
                     // Both sides matter only when they differ, and the cached output should hold only the expected snapshot.
                     deleteRecursively(readerCheck);
@@ -148,6 +159,24 @@ final class SnapshotDatabaseWork
         log.lifecycle(readerDriftCheck
             ? "[jooq-schema-snapshot] the committed snapshot matches {}, and the reader reads it as jOOQ reads the database"
             : "[jooq-schema-snapshot] the committed snapshot matches {}", migrationsConfigured() ? "the schema the migrations produce" : "the database schema");
+    }
+
+    /** Fails on a committed file that no dump can equal, before a database starts. */
+    private void requireOwnFormat(Path committed) throws IOException
+    {
+        if (!Files.exists(committed)) {
+            return;
+        }
+        String content;
+        try {
+            content = SnapshotFile.read(committed);
+        } catch (SnapshotException e) {
+            throw new GradleException("Cannot read the jOOQ schema snapshot: " + e.getMessage(), e);
+        }
+        String format = dialect.reader().foreignFormat(committed.getFileName().toString(), content);
+        if (format != null) {
+            throw new GradleException(DriftMessages.foreignFormat(format, parameters.getExportCommand().get(), relative(committed)));
+        }
     }
 
     private DatabaseSource open() throws Exception
@@ -240,8 +269,9 @@ final class SnapshotDatabaseWork
      * Dumps the source with the configured options and fails on an empty dump.
      *
      * @param notDumpedToo whether to find the objects of the dumped schemas that the options leave out, for the drift check's live side
+     * @param viewsToo whether to find the views of the dumped schemas, to leave them out of the generated Java
      */
-    private Dump dump(DatabaseSource source, String fileName, boolean notDumpedToo) throws Exception
+    private Dump dump(DatabaseSource source, String fileName, boolean notDumpedToo, boolean viewsToo) throws Exception
     {
         long started = System.nanoTime();
         try (Connection connection = source.privilegedConnection()) {
@@ -264,48 +294,55 @@ final class SnapshotDatabaseWork
                     + " an empty snapshot would generate an empty jOOQ schema.");
             }
             String notDumped = notDumpedToo ? DumpedObjects.leftOut(dialect, connection, options) : null;
+            String notGenerated = viewsToo ? DumpedObjects.views(dialect, connection, options) : null;
             log.lifecycle("[jooq-schema-snapshot] dumped {} objects in {} ms", objects.size(), Workers.millisSince(started));
-            return new Dump(content, schemas, objects, notDumped);
+            return new Dump(content, schemas, objects, notDumped, notGenerated);
         }
     }
 
-    /** jOOQ's XMLGenerator on the live database with neutral settings, completed by the dialect: the live side of the model comparison. */
-    private InformationSchema liveModel(DatabaseSource source, CodegenConfigurations configurations, Dump dump, Path temporary) throws Exception
+    /**
+     * jOOQ's XMLGenerator on the live database with neutral settings, completed by the dialect: the live side of the model comparison. The columns of
+     * the untyped views are not in it, as the other side cannot have them. jOOQ's export of a snapshot fails on such a view, so there the whole view
+     * is left out.
+     */
+    private InformationSchema liveModel(DatabaseSource source, CodegenConfigurations configurations, Dump dump, SortedSet<String> untypedViews, Path temporary) throws Exception
     {
         Path target = temporary.resolve("xml/live");
         try (Connection connection = source.privilegedConnection()) {
             GenerationTool tool = new GenerationTool();
             tool.setConnection(connection);
-            tool.run(configurations.liveModel(dump.schemas(), dump.notDumped(), target));
+            String excludes = dialect.comparesExportedModels() ? CodegenConfigurations.either(dump.notDumped(), DumpedObjects.pattern(untypedViews)) : dump.notDumped();
+            tool.run(configurations.liveModel(dump.schemas(), excludes, target));
             InformationSchema model = exportedModel(target);
             dialect.completeLiveModel(model, connection);
+            model.getColumns().removeIf(column -> untypedViews.contains(column.getTableSchema() + "." + column.getTableName()));
             return model;
         }
     }
 
     /**
-     * Whether the reader finds a view without its SQL in the fresh dump, as in a dump of view signatures. A dumper that writes full views whatever the
-     * mode has them compared in full.
+     * What the reader reads from the fresh dump. Views without column types are no error here: the generated code need not have them.
+     *
+     * @return {@code null} when the reader fails; the comparison reads the dump again and reports why
      */
-    private boolean lacksViewSources(Path expected) throws IOException
+    private @Nullable PartialSnapshotReadResult read(Path expected) throws IOException
     {
         try {
-            return ViewSources.missing(dialect.reader().read(List.of(expected)).informationSchema());
+            return dialect.reader().readPartially(List.of(expected), null);
         } catch (SnapshotException e) {
-            // The comparison reads the dump again and reports why it cannot.
-            return false;
+            return null;
         }
     }
 
     /** The model of the fresh dump that the live model is compared with: the reader's own, or jOOQ's XMLGenerator's on the snapshot {@code Database}. */
-    private InformationSchema snapshotModel(Path expected, Dump dump, CodegenConfigurations configurations, Path temporary) throws Exception
+    private InformationSchema snapshotModel(Path expected, Dump dump, CodegenConfigurations configurations, SortedSet<String> untypedViews, Path temporary) throws Exception
     {
-        InformationSchema readerModel = dialect.reader().read(List.of(expected)).informationSchema();
+        InformationSchema readerModel = dialect.reader().readPartially(List.of(expected), null).result().informationSchema();
         if (!dialect.comparesExportedModels()) {
             return readerModel;
         }
         Path target = temporary.resolve("xml/snapshot");
-        GenerationTool.generate(configurations.snapshotModel(expected, dump.schemas(), target));
+        GenerationTool.generate(configurations.snapshotModel(expected, dump.schemas(), DumpedObjects.pattern(untypedViews), target));
         return exportedModel(target);
     }
 
@@ -322,11 +359,11 @@ final class SnapshotDatabaseWork
 
     /** The snapshot side on the fresh dump against jOOQ on the live database: the model part by part, then the generated Java file by file. */
     private @Nullable String compareReader(Path expected, Dump dump, InformationSchema liveModel, CodegenConfigurations configurations, List<String> javaSchemas, Path readerCheck,
-        Path temporary, boolean withoutViewSources)
+        Path temporary, boolean withoutViewSources, SortedSet<String> untypedViews)
     {
         InformationSchema readerModel;
         try {
-            readerModel = snapshotModel(expected, dump, configurations, temporary);
+            readerModel = snapshotModel(expected, dump, configurations, untypedViews, temporary);
             if (withoutViewSources) {
                 ViewSources.remove(readerModel);
             }
@@ -342,9 +379,16 @@ final class SnapshotDatabaseWork
         try {
             modelDiff.write(readerCheck.resolve("model"));
             Path readerJava = readerCheck.resolve("java/reader");
-            GenerationTool.generate(configurations.snapshotJava(expected, javaSchemas, parameters.getPackageName().get(), readerJava));
+            GenerationTool.generate(configurations.snapshotJava(expected, javaSchemas, dump.notGenerated(), parameters.getPackageName().get(), readerJava));
             javaFiles = SourceTreeDiff.compare(readerJava, readerCheck.resolve("java/live"));
         } catch (Exception e) {
+            SnapshotException cause = SnapshotGeneration.snapshotFailure(e);
+            if (cause != null) {
+                // The reader told why it cannot give what the generated code wants, so its rules have not drifted.
+                String drift = modelDiff.isEmpty() ? ""
+                    : "\n\n" + DriftMessages.readerDrift(dialect.id(), modelDiff.differentParts(), List.of(), relative(readerCheck), DriftMessages.writtenSides(readerCheck));
+                return cause.getMessage() + drift;
+            }
             return DriftMessages.readerDriftError("The Java generated from the dumped schema cannot be compared with the Java generated from the database: " + e,
                 relative(readerCheck), DriftMessages.writtenSides(readerCheck));
         }
@@ -397,8 +441,10 @@ final class SnapshotDatabaseWork
      * @param schemas the schemas dumped
      * @param objects the qualified names of the objects dumped
      * @param notDumped a regular expression of the objects of those schemas the options left out, or {@code null}
+     * @param notGenerated a regular expression of the views, when the generated code has none, or {@code null}. Both sides of the comparison exclude
+     *     it: the pattern also matches a routine that has the name of a view.
      */
-    private record Dump(String content, List<String> schemas, SortedSet<String> objects, @Nullable String notDumped)
+    private record Dump(String content, List<String> schemas, SortedSet<String> objects, @Nullable String notDumped, @Nullable String notGenerated)
     {
 
         private Dump

@@ -102,6 +102,7 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
             task.getCommittedSnapshot().set(extension.getSnapshotFile());
             task.getCodegenConfiguration().set(extension.getCodegenConfiguration());
             task.getGeneratorSchemas().set(extension.getSchemas());
+            task.getGenerateViews().set(extension.getGenerateViews());
             task.getPackageName().set(extension.getPackageName());
             task.getJooqVersion().set(extension.getJooqVersion());
             task.getJooqGroup().set(extension.getJooqGroup());
@@ -119,6 +120,7 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
             task.getCodegenConfiguration().set(extension.getCodegenConfiguration());
             task.getSchemas().set(extension.getSchemas());
             task.getRoutines().set(extension.getDump().getRoutines());
+            task.getGenerateViews().set(extension.getGenerateViews());
             task.getPackageName().set(extension.getPackageName());
             task.getJooqVersion().set(extension.getJooqVersion());
             task.getJooqGroup().set(extension.getJooqGroup());
@@ -148,6 +150,7 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
             return group + ".jooq";
         }));
         extension.getOutputDirectory().convention(project.getLayout().getBuildDirectory().dir("generated-sources/jooq"));
+        extension.getGenerateViews().convention(true);
         extension.getSourceSet().convention(SourceSet.MAIN_SOURCE_SET_NAME);
         extension.getDatabase().getTestcontainers().getTmpfs().convention(true);
         extension.getDatabase().getJdbc().getAllowMigrations().convention(false);

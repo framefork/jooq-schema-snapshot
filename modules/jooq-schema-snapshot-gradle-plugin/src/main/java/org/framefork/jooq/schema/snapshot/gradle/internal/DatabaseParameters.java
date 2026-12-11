@@ -88,6 +88,8 @@ public interface DatabaseParameters extends WorkParameters
 
     ListProperty<String> getGeneratorSchemas();
 
+    Property<Boolean> getGenerateViews();
+
     Property<String> getPackageName();
 
     Property<String> getJooqVersion();

@@ -306,6 +306,52 @@ class TestcontainersSourceTest
     }
 
     @Test
+    void generatedCodeWithoutViewsVerifiesAndTheSnapshotStillHoldsTheViews()
+    {
+        ConsumerBuild build = routineConsumer();
+        build.write("build.gradle.kts", build.read("build.gradle.kts").replace("dialect = \"mysql\"", "dialect = \"mysql\"\n                    generateViews = false"));
+        // A routine with the name of a view, which jOOQ's exclude patterns do not tell apart.
+        build.write("src/main/resources/db/migration/V3__paid_orders.sql", "CREATE FUNCTION paid_orders() RETURNS int NO SQL RETURN 1;\n");
+
+        build.build("exportJooqSnapshot");
+        assertThat(build.read("src/main/jooq/schema.sql")).contains("VIEW `app`.`paid_orders`", "FUNCTION `app`.`paid_orders`");
+        build.build("verifyJooqSnapshot", "compileJava");
+        assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/tables/PaidOrders.java")).isFalse();
+        assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/routines/PaidOrders.java")).isTrue();
+    }
+
+    @Test
+    void aViewWithoutColumnTypesVerifiesWhenItsClassIsNotWanted()
+    {
+        assertThatAViewWithoutColumnTypesVerifiesWhenItsClassIsNotWanted(flywayConsumer("mysql", ""));
+    }
+
+    @Test
+    void aViewWithoutColumnTypesVerifiesWhenItsClassIsNotWantedAndTheDialectComparesExportedModels()
+    {
+        assertThatAViewWithoutColumnTypesVerifiesWhenItsClassIsNotWanted(driftConsumer("mysql-exported-model"));
+    }
+
+    private static void assertThatAViewWithoutColumnTypesVerifiesWhenItsClassIsNotWanted(ConsumerBuild build)
+    {
+        build.write("build.gradle.kts", build.read("build.gradle.kts").replace("dump {", "dump {\n                        viewColumnHeader = \"never\""));
+        String script = build.read("build.gradle.kts");
+        build.build("exportJooqSnapshot");
+
+        BuildResult wanted = build.buildAndFail("verifyJooqSnapshot");
+        assertThat(wanted.getOutput()).contains("jOOQ would generate classes of views whose column types the schema snapshot does not tell:\n", "  app.customer_totals (schema.sql:")
+            .doesNotContain("The reader rules have drifted");
+
+        build.write("build.gradle.kts", script.replace("schemas = listOf", "generateViews = false\n                    schemas = listOf"));
+        build.build("verifyJooqSnapshot", "generateJooqFromSnapshot");
+
+        build.write("build.gradle.kts", script);
+        build.write("src/main/jooq/codegen.xml", build.read("src/main/jooq/codegen.xml").replace("<includes>.*</includes>", "<includes>.*</includes><excludes>customer_totals</excludes>"));
+        build.build("verifyJooqSnapshot", "generateJooqFromSnapshot");
+        assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/tables/PaidOrders.java")).isTrue();
+    }
+
+    @Test
     void theSnapshotOfRelease010IsStaleAndTheMessageNamesItsViews()
     {
         ConsumerBuild build = flywayConsumer("mysql", "").copy("schema-0.1.0.sql", "src/main/jooq/schema.sql");

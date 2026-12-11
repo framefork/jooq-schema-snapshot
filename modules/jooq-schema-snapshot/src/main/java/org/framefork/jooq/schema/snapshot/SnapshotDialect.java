@@ -81,7 +81,8 @@ public interface SnapshotDialect
      * check then reports the routine as a difference.
      *
      * <p>The default dumps the schemas with and without views and gives the names that differ, so it is empty for a dumper that does not support
-     * {@link DumpMode#NONE}. A dialect should override it with a query of its catalog.
+     * {@link DumpMode#NONE}. A dialect with such a dumper has to override it: otherwise, {@code verifyJooqSnapshot} with {@code generateViews = false}
+     * reports every view as a difference. Any other dialect should override it with a query of its catalog.
      */
     default SortedSet<String> viewNames(Connection connection, List<String> schemas) throws SQLException
     {

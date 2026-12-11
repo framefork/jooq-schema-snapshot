@@ -37,7 +37,7 @@ class CodegenConfigurationsTest
     void withoutAConsumerFileTheSnapshotSideIsThePluginsSettingsOnly() throws Exception
     {
         Path snapshot = dir.resolve("schema.sql");
-        Configuration configuration = configurations(null).snapshotJava(snapshot, List.of("app", "reporting"), "com.example.jooq", dir.resolve("out"));
+        Configuration configuration = configurations(null).snapshotJava(snapshot, List.of("app", "reporting"), null, "com.example.jooq", dir.resolve("out"));
 
         assertThat(configuration.getJdbc()).isNull();
         assertThat(configuration.getLogging()).isEqualTo(Logging.WARN);
@@ -75,7 +75,7 @@ class CodegenConfigurationsTest
             """);
         CodegenConfigurations configurations = configurations(file);
 
-        Configuration snapshot = configurations.snapshotJava(dir.resolve("schema.sql"), List.of("other"), "com.example.jooq", dir.resolve("out"));
+        Configuration snapshot = configurations.snapshotJava(dir.resolve("schema.sql"), List.of("other"), null, "com.example.jooq", dir.resolve("out"));
         assertThat(snapshot.getJdbc()).isNull();
         assertThat(snapshot.getLogging()).isEqualTo(Logging.INFO);
         Database database = snapshot.getGenerator().getDatabase();
@@ -83,7 +83,7 @@ class CodegenConfigurationsTest
         assertThat(database.getInputSchema()).isEqualTo("app");
         assertThat(database.getSchemata()).as("the file names its schema, so the plugin's schemas do not apply").isEmpty();
         assertThat(database.getForcedTypes()).hasSize(1);
-        assertThat(database.getProperties()).extracting(Property::getKey).containsExactly("other", "scripts");
+        assertThat(database.getProperties()).extracting(Property::getKey).containsExactly("other", "scripts", "defaultSchema");
         assertThat(snapshot.getGenerator().getTarget().getPackageName()).isEqualTo("com.example.jooq");
         assertThat(snapshot.getGenerator().getTarget().isClean()).isTrue();
 
@@ -150,7 +150,7 @@ class CodegenConfigurationsTest
         CodegenConfigurations configurations = configurations(null);
         Path snapshot = dir.resolve("schema.sql");
 
-        Configuration model = configurations.snapshotModel(snapshot, List.of("app"), dir.resolve("xml"));
+        Configuration model = configurations.snapshotModel(snapshot, List.of("app"), null, dir.resolve("xml"));
 
         Database database = model.getGenerator().getDatabase();
         assertThat(database.getName()).isEqualTo(SNAPSHOT_DATABASE);
@@ -173,7 +173,7 @@ class CodegenConfigurationsTest
 
         for (CodegenConfigurations with : List.of(configurations(null), configurations(file))) {
             CodegenConfigurations without = with.withoutViewSources();
-            assertThat(without.snapshotJava(dir.resolve("schema.sql"), List.of("app"), "com.example.jooq", dir.resolve("out")).getGenerator().getGenerate().isSourcesOnViews()).isFalse();
+            assertThat(without.snapshotJava(dir.resolve("schema.sql"), List.of("app"), null, "com.example.jooq", dir.resolve("out")).getGenerator().getGenerate().isSourcesOnViews()).isFalse();
             assertThat(without.liveJava(List.of("app"), null, "com.example.jooq", dir.resolve("live")).getGenerator().getGenerate().isSourcesOnViews()).isFalse();
         }
         assertThat(configurations(file).liveJava(List.of("app"), null, "com.example.jooq", dir.resolve("live")).getGenerator().getGenerate().isSourcesOnViews()).isTrue();
@@ -191,13 +191,13 @@ class CodegenConfigurationsTest
               </generator>
             </configuration>
             """);
-        CodegenConfigurations configurations = new CodegenConfigurations(new TestDialect(), file, dir, DumpMode.SIGNATURES, Map.of("test.option", "ours"));
+        CodegenConfigurations configurations = new CodegenConfigurations(new TestDialect(), file, dir, DumpMode.SIGNATURES, Map.of("test.option", "ours"), true);
 
         assertThat(configurations.liveJava(List.of("app"), null, "com.example.jooq", dir.resolve("live")).getGenerator().getDatabase().getProperties())
             .extracting(Property::getKey, Property::getValue).containsExactly(tuple("other", "kept"), tuple("test.option", "ours"));
         assertThat(configurations.liveModel(List.of("app"), null, dir.resolve("xml")).getGenerator().getDatabase().getProperties())
             .extracting(Property::getKey, Property::getValue).containsExactly(tuple("test.option", "ours"));
-        assertThat(configurations.snapshotJava(dir.resolve("schema.sql"), List.of("app"), "com.example.jooq", dir.resolve("out")).getGenerator().getDatabase().getProperties())
+        assertThat(configurations.snapshotJava(dir.resolve("schema.sql"), List.of("app"), null, "com.example.jooq", dir.resolve("out")).getGenerator().getDatabase().getProperties())
             .extracting(Property::getKey, Property::getValue).contains(tuple("test.option", "theirs"));
     }
 
@@ -216,7 +216,7 @@ class CodegenConfigurationsTest
             </configuration>
             """);
 
-        assertThat(databases(new CodegenConfigurations(new TestDialect(), file, dir, DumpMode.NONE, Map.of()))).allSatisfy(database -> {
+        assertThat(databases(new CodegenConfigurations(new TestDialect(), file, dir, DumpMode.NONE, Map.of(), true))).allSatisfy(database -> {
             assertThat(database.isIncludeRoutines()).isFalse();
             assertThat(database.isTableValuedFunctionsAsTables()).isFalse();
             assertThat(database.isTableValuedFunctions()).as("it would switch the functions back on").isNull();
@@ -237,9 +237,9 @@ class CodegenConfigurationsTest
               </generator>
             </configuration>
             """);
-        CodegenConfigurations configurations = new CodegenConfigurations(new TestDialect(), file, dir, DumpMode.FULL, Map.of());
+        CodegenConfigurations configurations = new CodegenConfigurations(new TestDialect(), file, dir, DumpMode.FULL, Map.of(), true);
 
-        Configuration snapshot = configurations.snapshotJava(dir.resolve("schema.sql"), List.of("app"), "com.example.jooq", dir.resolve("out"));
+        Configuration snapshot = configurations.snapshotJava(dir.resolve("schema.sql"), List.of("app"), null, "com.example.jooq", dir.resolve("out"));
         Configuration live = configurations.liveJava(List.of("app"), null, "com.example.jooq", dir.resolve("live"));
         assertThat(List.of(snapshot, live)).allSatisfy(configuration -> {
             assertThat(configuration.getGenerator().getDatabase().isIncludeRoutines()).isFalse();
@@ -259,7 +259,7 @@ class CodegenConfigurationsTest
             </configuration>
             """);
 
-        assertThatThrownBy(() -> configurations(file).snapshotJava(dir.resolve("schema.sql"), List.of(), "com.example.jooq", dir.resolve("out")))
+        assertThatThrownBy(() -> configurations(file).snapshotJava(dir.resolve("schema.sql"), List.of(), null, "com.example.jooq", dir.resolve("out")))
             .isInstanceOf(GradleException.class)
             .hasMessageContaining("names the generator org.jooq.codegen.XMLGenerator, which is no org.jooq.codegen.JavaGenerator");
     }
@@ -267,9 +267,9 @@ class CodegenConfigurationsTest
     private List<Database> databases(CodegenConfigurations configurations) throws Exception
     {
         return List.of(
-            configurations.snapshotJava(dir.resolve("schema.sql"), List.of("app"), "com.example.jooq", dir.resolve("out")).getGenerator().getDatabase(),
+            configurations.snapshotJava(dir.resolve("schema.sql"), List.of("app"), null, "com.example.jooq", dir.resolve("out")).getGenerator().getDatabase(),
             configurations.liveJava(List.of("app"), null, "com.example.jooq", dir.resolve("live")).getGenerator().getDatabase(),
-            configurations.snapshotModel(dir.resolve("schema.sql"), List.of("app"), dir.resolve("xml")).getGenerator().getDatabase(),
+            configurations.snapshotModel(dir.resolve("schema.sql"), List.of("app"), null, dir.resolve("xml")).getGenerator().getDatabase(),
             configurations.liveModel(List.of("app"), null, dir.resolve("xml")).getGenerator().getDatabase());
     }
 
@@ -278,9 +278,50 @@ class CodegenConfigurationsTest
         return Files.writeString(dir.resolve("codegen.xml"), content);
     }
 
+    @Test
+    void theDefaultSchemaOfTheSnapshotIsTheOneSchemaUnlessTheConsumersPropertyNamesOne() throws Exception
+    {
+        assertThat(configurations(null).defaultSchema(List.of())).isNull();
+        assertThat(configurations(null).defaultSchema(List.of("app"))).isEqualTo("app");
+        assertThat(configurations(null).defaultSchema(List.of("app", "reporting"))).isNull();
+
+        Path file = dir.resolve("codegen.xml");
+        Files.writeString(file, """
+            <configuration><generator><database><properties>
+              <property><key>defaultSchema</key><value>theirs</value></property>
+            </properties></database></generator></configuration>
+            """);
+        assertThat(configurations(file).defaultSchema(List.of("app"))).isEqualTo("theirs");
+        assertThat(configurations(file).snapshotJava(dir.resolve("schema.sql"), List.of("app"), null, "com.example.jooq", dir.resolve("out")).getGenerator().getDatabase().getProperties())
+            .extracting(Property::getKey, Property::getValue).contains(tuple("defaultSchema", "theirs")).doesNotContain(tuple("defaultSchema", "app"));
+    }
+
+    @Test
+    void theGeneratedCodeHasNoViewsWhenThePluginOrTheConsumersPropertySaysSo() throws Exception
+    {
+        CodegenConfigurations off = new CodegenConfigurations(new TestDialect(), null, dir, DumpMode.SIGNATURES, Map.of(), false);
+        assertThat(off.generatesViews()).isFalse();
+        Database database = off.snapshotJava(dir.resolve("schema.sql"), List.of("app"), "left|out", "com.example.jooq", dir.resolve("out")).getGenerator().getDatabase();
+        assertThat(database.getProperties()).extracting(Property::getKey, Property::getValue).contains(tuple("includeViews", "false"));
+        assertThat(database.getExcludes()).isEqualTo("left|out");
+
+        CodegenConfigurations on = configurations(null);
+        assertThat(on.generatesViews()).isTrue();
+        assertThat(on.snapshotJava(dir.resolve("schema.sql"), List.of("app"), null, "com.example.jooq", dir.resolve("out")).getGenerator().getDatabase().getProperties())
+            .extracting(Property::getKey).containsExactly("scripts", "defaultSchema");
+
+        Path file = dir.resolve("codegen.xml");
+        Files.writeString(file, """
+            <configuration><generator><database><properties>
+              <property><key>includeViews</key><value>false</value></property>
+            </properties></database></generator></configuration>
+            """);
+        assertThat(configurations(file).generatesViews()).isFalse();
+    }
+
     private CodegenConfigurations configurations(Path consumerFile)
     {
-        return new CodegenConfigurations(new TestDialect(), consumerFile, dir, DumpMode.SIGNATURES, Map.of());
+        return new CodegenConfigurations(new TestDialect(), consumerFile, dir, DumpMode.SIGNATURES, Map.of(), true);
     }
 
     static class TestDialect implements SnapshotDialect

@@ -21,8 +21,12 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import org.framefork.jooq.schema.snapshot.PartialSnapshotReadResult;
+import org.framefork.jooq.schema.snapshot.SnapshotException;
+import org.framefork.jooq.schema.snapshot.SnapshotFile;
 import org.framefork.jooq.schema.snapshot.SnapshotReadResult;
 import org.framefork.jooq.schema.snapshot.SnapshotStatement;
+import org.framefork.jooq.schema.snapshot.UntypedView;
 import org.framefork.jooq.schema.snapshot.ViewColumnHeader;
 import org.framefork.jooq.schema.snapshot.mysql.MySqlRoutineReader.ParsedRoutine;
 import org.jooq.util.xml.jaxb.CheckConstraint;
@@ -48,14 +52,15 @@ import org.jspecify.annotations.Nullable;
  * from the live database through MySQLDatabase (with the ENUM columns written as {@link MySqlSnapshotDatabase} reads them), so code
  * generated from it equals code generated from the database, without one.
  *
- * <p>It reads only MySQL's own canonical output, as {@link MySqlSchemaDumper} writes it: one table element per line, backticked
+ * <p>It reads only MySQL's own canonical output, as {@link MySqlSchemaDumper} or {@code mysqldump --no-data} writes it: one table element per line, backticked
  * identifiers, lower-case types, quoted defaults. Anything else fails with a {@link MySqlDdlException} naming the file and line, so a
  * construct the reader does not know fails the build instead of generating something wrong. Of a function or procedure, it reads the
  * parameters, the return type and the comment, and skips everything behind them.
  *
  * <p>A file holds any number of statements, each ending with {@code ;} at the end of a line or standing in a {@code DELIMITER} block.
- * Each object's schema comes from its qualified name ({@code CREATE TABLE `s`.`t`}), else from the last {@code USE `s`;} in the file,
- * else from a file name {@code <schema>.<object>.sql}. Supported types of a column: the integer types,
+ * Each object's schema comes from its qualified name ({@code CREATE TABLE `s`.`t`}), else from the last {@code USE `s`;} or header comment of
+ * mysqldump above it in the file, else it is the {@code defaultSchema} of {@link #read(Collection, String)}, else it comes from a file name
+ * {@code <schema>.<object>.sql}. Supported types of a column: the integer types,
  * {@code decimal}, {@code double}, {@code float}, {@code bit}, {@code date}, {@code datetime}, {@code timestamp}, {@code time}, {@code year},
  * {@code char}, {@code varchar}, {@code binary}, {@code varbinary}, the text and blob types, {@code json}, {@code enum}, {@code set}, the spatial
  * types and {@code vector}.
@@ -68,10 +73,14 @@ import org.jspecify.annotations.Nullable;
  * schema, while {@code SHOW CREATE VIEW} and mysqldump leave out the view's own schema; {@link MySqlSchemaDumper} writes the qualified
  * form. From another source the view's DDL string in the generated code can differ in that qualification, nothing else.
  *
+ * <p>From mysqldump's output, the reader takes the tables and views. It skips the functions and procedures with a warning, and everything that says
+ * nothing about the schema's tables. mysqldump's output has no column types of views.
+ *
  * <p>A view whose select is the dumper's placeholder ({@link MySqlViewPlaceholder}) has no definition in the model.
  *
  * <p>A view's column types are not in its DDL. The reader takes them from a {@link ViewColumnHeader} above the view when there is one,
- * infers them for a plain projection of one table ({@code select `s`.`t`.`c` AS `c`, … from `s`.`t`}), and fails otherwise.
+ * infers them for a plain projection of one table ({@code select `s`.`t`.`c` AS `c`, … from `s`.`t`}, or without the view's own
+ * schema), and fails otherwise. {@link #readPartially} reports such views instead.
  */
 public final class MySqlDdlReader
 {
@@ -90,11 +99,48 @@ public final class MySqlDdlReader
         return read(List.of(fileOrDirectory));
     }
 
+    /** {@link #read(Path)} with a default schema, as {@link #read(Collection, String)} takes it. */
+    public static SnapshotReadResult read(Path fileOrDirectory, @Nullable String defaultSchema) throws IOException
+    {
+        return read(List.of(fileOrDirectory), defaultSchema);
+    }
+
     /**
      * Reads the given files, and every {@code *.sql} file directly in the given directories, as one schema: a foreign key resolves only
      * into a table among them, and an object defined twice fails.
      */
     public static SnapshotReadResult read(Collection<Path> filesOrDirectories) throws IOException
+    {
+        return read(filesOrDirectories, null);
+    }
+
+    /**
+     * {@link #read(Collection)} with a default schema, such as for mysqldump's output of one database, which does not name it.
+     *
+     * @param defaultSchema the schema of an object for which neither its name, nor a {@code USE} or mysqldump's header comment above it gives one, or
+     *     null to take it from the file name
+     */
+    public static SnapshotReadResult read(Collection<Path> filesOrDirectories, @Nullable String defaultSchema) throws IOException
+    {
+        ModelBuilder builder = parse(filesOrDirectories, defaultSchema);
+        SnapshotReadResult result = builder.build();
+        if (!builder.untypedViews.isEmpty()) {
+            throw new MySqlDdlException(missingHeader(builder.untypedViews.getFirst()));
+        }
+        return result;
+    }
+
+    /**
+     * Reads the files as {@link #read(Collection, String)} does, and reports the views whose column types it cannot tell in place of failing on them. They are
+     * in the model without columns.
+     */
+    public static PartialSnapshotReadResult readPartially(Collection<Path> filesOrDirectories, @Nullable String defaultSchema) throws IOException
+    {
+        ModelBuilder builder = parse(filesOrDirectories, defaultSchema);
+        return new PartialSnapshotReadResult(builder.build(), builder.untypedViews, builder.foreign);
+    }
+
+    private static ModelBuilder parse(Collection<Path> filesOrDirectories, @Nullable String defaultSchema) throws IOException
     {
         List<Path> files = new ArrayList<>();
         for (Path path : filesOrDirectories) {
@@ -112,10 +158,18 @@ public final class MySqlDdlReader
         }
         List<ParsedTable> tables = new ArrayList<>();
         List<ParsedRoutine> routines = new ArrayList<>();
+        List<String> warnings = new ArrayList<>();
+        boolean foreign = false;
         for (Path file : files.stream().sorted(Comparator.comparing(file -> file.getFileName().toString())).toList()) {
-            parseFile(file.getFileName().toString(), Files.readString(file, StandardCharsets.UTF_8), tables, routines);
+            String content;
+            try {
+                content = SnapshotFile.read(file);
+            } catch (SnapshotException e) {
+                throw new MySqlDdlException(String.valueOf(e.getMessage()), e);
+            }
+            foreign |= parseFile(file.getFileName().toString(), content, defaultSchema, tables, routines, warnings);
         }
-        return new ModelBuilder(tables, routines).build();
+        return new ModelBuilder(tables, routines, warnings, foreign);
     }
 
     /**
@@ -126,7 +180,7 @@ public final class MySqlDdlReader
      */
     public static List<SnapshotStatement> statements(String fileName, String content)
     {
-        return MySqlStatementSplitter.split(fileName, content).stream().map(MySqlStatementSplitter.RawStatement::statement).toList();
+        return MySqlStatementSplitter.split(fileName, content, null, new MySqlDump()).stream().map(MySqlStatementSplitter.RawStatement::statement).toList();
     }
 
     // ----------------------------------------------------------------------------------------------------------------------------
@@ -197,6 +251,8 @@ public final class MySqlDdlReader
         /** A plain projection's source table and its (source column, alias) pairs, when the view has no header. */
         @Nullable SchemaObject viewSource;
         List<String[]> viewSourceColumns = List.of();
+        /** Why the reader cannot tell a view's column types, when the view itself shows that it cannot. */
+        @Nullable String untyped;
 
         ParsedTable(String file, int line, String schema, String name)
         {
@@ -222,10 +278,36 @@ public final class MySqlDdlReader
         }
     }
 
-    /** Parses the file's objects into {@code tables}, which takes the views as well, and {@code routines}. */
-    private static void parseFile(String fileName, String content, List<ParsedTable> tables, List<ParsedRoutine> routines)
+    /** Whether the content is output of mysqldump: it holds a statement that mysqldump prints and {@link MySqlSchemaDumper} does not. */
+    static boolean isMysqldump(String fileName, String content)
     {
-        for (MySqlStatementSplitter.RawStatement raw : MySqlStatementSplitter.split(fileName, content)) {
+        MySqlDump dump = new MySqlDump();
+        try {
+            // The default schema only keeps a file without one from failing.
+            MySqlStatementSplitter.split(fileName, content, "", dump);
+        } catch (MySqlDdlException e) {
+            // What came before the statement that fails can still tell.
+            return dump.found();
+        }
+        return dump.found();
+    }
+
+    /** Parses the file's objects into {@code tables}, which takes the views as well, and {@code routines}. Returns whether it is mysqldump output. */
+    private static boolean parseFile(String fileName, String content, @Nullable String defaultSchema, List<ParsedTable> tables, List<ParsedRoutine> routines, List<String> warnings)
+    {
+        MySqlDump dump = new MySqlDump();
+        List<MySqlStatementSplitter.RawStatement> statements = MySqlStatementSplitter.split(fileName, content, defaultSchema, dump);
+        if (dump.found() && statements.stream().noneMatch(raw -> raw.sql().startsWith("CREATE TABLE "))) {
+            throw new MySqlDdlException(fileName + " is mysqldump output without a CREATE TABLE. Dump the tables as well, without --no-create-info");
+        }
+        if (!dump.routines().isEmpty()) {
+            warnings.add(fileName + " is mysqldump output, whose functions and procedures the reader leaves out: " + String.join(", ", dump.routines())
+                + ". exportJooqSnapshot writes a snapshot that holds them");
+        }
+        if (dump.cutOff()) {
+            warnings.add(fileName + " may be cut off: it has the header comment of mysqldump, but not the line " + MySqlDump.COMPLETED + ", which mysqldump writes last");
+        }
+        for (MySqlStatementSplitter.RawStatement raw : statements) {
             if (raw.statement().schema() == null) {
                 continue;
             }
@@ -246,6 +328,7 @@ public final class MySqlDdlReader
             }
             tables.add(table);
         }
+        return dump.found();
     }
 
     private static void parseTable(ParsedTable table, String statement, int firstLineIndex)
@@ -571,13 +654,13 @@ public final class MySqlDdlReader
             return;
         }
 
-        PlainProjection projection = plainProjection(select);
+        PlainProjection projection = plainProjection(select, table.schema);
         if (projection != null) {
             table.viewSource = projection.source();
             table.viewSourceColumns = head.columns() == null ? projection.columns() : renamed(table, projection.columns(), head.columns());
             return;
         }
-        throw new MySqlDdlException(missingHeader(table, "it is not a plain projection of one table"));
+        table.untyped = "it is not a plain projection of one table";
     }
 
     /** The (source column, name) pairs of a plain projection in a view with a column list. */
@@ -636,6 +719,16 @@ public final class MySqlDdlReader
     /** The select as a {@link PlainProjection}, or null when it is none. */
     static @Nullable PlainProjection plainProjection(String select)
     {
+        return plainProjection(select, null);
+    }
+
+    /**
+     * The select as a {@link PlainProjection}, or null when it is none.
+     *
+     * @param schema the schema of a table without one, as mysqldump prints the tables of the view's own schema, or null to take no such table
+     */
+    static @Nullable PlainProjection plainProjection(String select, @Nullable String schema)
+    {
         MySqlLexer lexer = new MySqlLexer(select);
         try {
             lexer.expect("select");
@@ -645,9 +738,9 @@ public final class MySqlDdlReader
             SchemaObject source = null;
             List<String[]> columns = new ArrayList<>();
             while (true) {
-                SchemaObject table = qualifiedName(lexer);
-                lexer.expect(".");
-                String column = lexer.identifier();
+                List<String> path = path(lexer);
+                SchemaObject table = table(path.subList(0, path.size() - 1), schema);
+                String column = path.getLast();
                 lexer.expect("AS");
                 columns.add(new String[] {column, lexer.identifier()});
                 if (source != null && !source.equals(table)) {
@@ -659,25 +752,41 @@ public final class MySqlDdlReader
                     continue;
                 }
                 lexer.expect("from");
-                return source.equals(qualifiedName(lexer)) && lexer.done() ? new PlainProjection(source, columns) : null;
+                return source.equals(table(path(lexer), schema)) && lexer.done() ? new PlainProjection(source, columns) : null;
             }
         } catch (IllegalArgumentException e) {
             return null;
         }
     }
 
-    private static SchemaObject qualifiedName(MySqlLexer lexer)
+    /** The parts of a name with dots. */
+    private static List<String> path(MySqlLexer lexer)
     {
-        String schema = lexer.identifier();
-        lexer.expect(".");
-        return new SchemaObject(schema, lexer.identifier());
+        List<String> result = new ArrayList<>(List.of(lexer.identifier()));
+        while (lexer.peek().equals(".")) {
+            lexer.next();
+            result.add(lexer.identifier());
+        }
+        return result;
     }
 
-    private static String missingHeader(ParsedTable table, String reason)
+    /** @throws IllegalArgumentException when the path names no table */
+    private static SchemaObject table(List<String> path, @Nullable String defaultSchema)
     {
-        return table.location() + ": the column types of view " + table.qualifiedName() + " cannot be inferred, " + reason + ". Add one line per column above the CREATE VIEW, "
+        if (path.size() == 2) {
+            return new SchemaObject(path.getFirst(), path.getLast());
+        }
+        if (path.size() == 1 && defaultSchema != null) {
+            return new SchemaObject(defaultSchema, path.getFirst());
+        }
+        throw new IllegalArgumentException("no table: " + path);
+    }
+
+    private static String missingHeader(UntypedView view)
+    {
+        return view.location() + ": the column types of view " + view.qualifiedName() + " cannot be inferred, " + view.reason() + ". Add one line per column above the CREATE VIEW, "
             + "such as " + ViewColumnHeader.MARKER + "`id` bigint unsigned NOT NULL, as SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT FROM information_schema.COLUMNS "
-            + "WHERE TABLE_SCHEMA = '" + table.schema + "' AND TABLE_NAME = '" + table.name + "' ORDER BY ORDINAL_POSITION reports them";
+            + "WHERE TABLE_SCHEMA = '" + view.schema() + "' AND TABLE_NAME = '" + view.name() + "' ORDER BY ORDINAL_POSITION reports them";
     }
 
     /**
@@ -798,11 +907,16 @@ public final class MySqlDdlReader
         private final List<ParsedTable> tables;
         private final List<ParsedRoutine> routines;
         private final Map<SchemaObject, ParsedTable> byName;
-        private final List<String> warnings = new ArrayList<>();
+        private final List<String> warnings;
+        /** Whether a file is mysqldump output. */
+        private final boolean foreign;
+        private final List<UntypedView> untypedViews = new ArrayList<>();
         private final InformationSchema info = new InformationSchema();
 
-        ModelBuilder(List<ParsedTable> tables, List<ParsedRoutine> routines)
+        ModelBuilder(List<ParsedTable> tables, List<ParsedRoutine> routines, List<String> warnings, boolean foreign)
         {
+            this.warnings = warnings;
+            this.foreign = foreign;
             this.tables = tables;
             this.routines = routines;
             this.byName = tables.stream().collect(Collectors.toMap(t -> new SchemaObject(t.schema, t.name), Function.identity(), (a, b) -> {
@@ -833,6 +947,10 @@ public final class MySqlDdlReader
             if (view.viewDefinition != null) {
                 info.getViews().add(new View().withTableCatalog("").withTableSchema(view.schema).withTableName(view.name).withViewDefinition(view.viewDefinition));
             }
+            if (view.untyped != null) {
+                addUntyped(view, view.untyped);
+                return;
+            }
             if (view.viewSource == null) {
                 for (int i = 0; i < view.columns.size(); i++) {
                     info.getColumns().add(column(view, view.columns.get(i), i + 1));
@@ -840,8 +958,13 @@ public final class MySqlDdlReader
                 return;
             }
             ParsedTable source = byName.get(view.viewSource);
-            if (source == null || source.isView()) {
-                throw new MySqlDdlException(missingHeader(view, "its source table " + view.viewSource.schema() + "." + view.viewSource.name() + " is not among the files"));
+            if (source == null) {
+                addUntyped(view, "its source table " + view.viewSource.schema() + "." + view.viewSource.name() + " is not among the files");
+                return;
+            }
+            if (source.isView()) {
+                addUntyped(view, "its source " + source.qualifiedName() + " is a view");
+                return;
             }
             for (int i = 0; i < view.viewSourceColumns.size(); i++) {
                 String[] pair = view.viewSourceColumns.get(i);
@@ -861,6 +984,11 @@ public final class MySqlDdlReader
                 column.comment = sourceColumn.comment;
                 info.getColumns().add(column(view, column, i + 1));
             }
+        }
+
+        private void addUntyped(ParsedTable view, String reason)
+        {
+            untypedViews.add(new UntypedView(view.schema, view.name, view.location(), reason));
         }
 
         private void addTable(ParsedTable table)

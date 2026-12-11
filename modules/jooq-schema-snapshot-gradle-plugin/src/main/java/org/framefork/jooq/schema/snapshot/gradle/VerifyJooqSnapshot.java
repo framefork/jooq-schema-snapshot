@@ -31,6 +31,7 @@ public abstract class VerifyJooqSnapshot extends AbstractJooqSnapshotDatabaseTas
 
     public VerifyJooqSnapshot()
     {
+        getGenerateViews().convention(true);
         getOutputs().upToDateWhen(new NotJdbcSource());
         getOutputs().doNotCacheIf("The JDBC source's database state is no task input", new JdbcSource());
     }
@@ -50,6 +51,10 @@ public abstract class VerifyJooqSnapshot extends AbstractJooqSnapshotDatabaseTas
     /** The schemas of the generated code, when the codegen configuration names none; see {@code jooqSchemaSnapshot { schemas }}. */
     @Input
     public abstract ListProperty<String> getGeneratorSchemas();
+
+    /** Whether views get generated classes, {@code jooqSchemaSnapshot { generateViews }}. */
+    @Input
+    public abstract Property<Boolean> getGenerateViews();
 
     @Input
     public abstract Property<String> getPackageName();
@@ -78,6 +83,7 @@ public abstract class VerifyJooqSnapshot extends AbstractJooqSnapshotDatabaseTas
             parameters.getSnapshotFile().set(getCommittedSnapshot());
             parameters.getCodegenConfiguration().set(getCodegenConfiguration());
             parameters.getGeneratorSchemas().set(getGeneratorSchemas());
+            parameters.getGenerateViews().set(getGenerateViews());
             parameters.getPackageName().set(getPackageName());
             parameters.getJooqVersion().set(getJooqVersion());
             parameters.getJooqGroup().set(getJooqGroup());

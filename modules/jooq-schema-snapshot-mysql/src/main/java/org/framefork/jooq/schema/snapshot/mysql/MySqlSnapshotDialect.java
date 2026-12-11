@@ -7,12 +7,14 @@ import java.sql.SQLException;
 import java.util.Collection;
 import java.util.List;
 import java.util.SortedSet;
+import org.framefork.jooq.schema.snapshot.PartialSnapshotReadResult;
 import org.framefork.jooq.schema.snapshot.SchemaDumper;
 import org.framefork.jooq.schema.snapshot.SnapshotDialect;
 import org.framefork.jooq.schema.snapshot.SnapshotReadResult;
 import org.framefork.jooq.schema.snapshot.SnapshotReader;
 import org.framefork.jooq.schema.snapshot.SnapshotStatement;
 import org.jooq.util.xml.jaxb.InformationSchema;
+import org.jspecify.annotations.Nullable;
 
 /** The MySQL dialect, id {@value #ID}: MySQL 8.4 and later, read and generated as jOOQ's {@code MySQLDatabase} reads a live database. */
 public final class MySqlSnapshotDialect implements SnapshotDialect
@@ -31,9 +33,21 @@ public final class MySqlSnapshotDialect implements SnapshotDialect
         }
 
         @Override
+        public PartialSnapshotReadResult readPartially(Collection<Path> filesOrDirectories, @Nullable String defaultSchema) throws IOException
+        {
+            return MySqlDdlReader.readPartially(filesOrDirectories, defaultSchema);
+        }
+
+        @Override
         public List<SnapshotStatement> statements(String fileName, String content)
         {
             return MySqlDdlReader.statements(fileName, content);
+        }
+
+        @Override
+        public @Nullable String foreignFormat(String fileName, String content)
+        {
+            return MySqlDdlReader.isMysqldump(fileName, content) ? "mysqldump output" : null;
         }
     };
 

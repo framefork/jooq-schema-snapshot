@@ -1,5 +1,10 @@
 package org.framefork.jooq.schema.snapshot;
 
+import java.io.IOException;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -37,6 +42,8 @@ public final class SnapshotFile
     /** What separates two objects: a blank line. */
     public static final String SEPARATOR = "\n\n";
 
+    private static final String BYTE_ORDER_MARK = "\uFEFF";
+
     /** By {@link SnapshotObject.Kind} in declaration order, then by schema and then name, in Unicode code point order. */
     public static final Comparator<SnapshotObject> ORDER = Comparator.comparing(SnapshotObject::kind)
         .thenComparing(SnapshotObject::schema, SnapshotFile::compareCodePoints)
@@ -69,6 +76,23 @@ public final class SnapshotFile
             parts.add(part.toString());
         }
         return parts.isEmpty() ? "" : String.join(SEPARATOR, parts) + "\n";
+    }
+
+    /**
+     * The file's content, without a byte order mark.
+     *
+     * @throws SnapshotException when the file is not valid UTF-8
+     */
+    public static String read(Path file) throws IOException
+    {
+        String content;
+        try {
+            content = Files.readString(file, StandardCharsets.UTF_8);
+        } catch (CharacterCodingException e) {
+            throw new SnapshotException(file.getFileName() + " is not valid UTF-8. A file from mysqldump can hold binary values or another character set:"
+                + " dump with --no-data (or with --hex-blob, if you need rows) and --default-character-set=utf8mb4.", e);
+        }
+        return content.startsWith(BYTE_ORDER_MARK) ? content.substring(BYTE_ORDER_MARK.length()) : content;
     }
 
     /** The objects in {@link #ORDER}. */

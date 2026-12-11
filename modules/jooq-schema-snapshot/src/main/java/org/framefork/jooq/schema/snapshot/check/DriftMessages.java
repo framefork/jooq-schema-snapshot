@@ -60,6 +60,19 @@ public final class DriftMessages
     }
 
     /**
+     * The committed file is in a format that the dumper does not write, so it can be read but not compared.
+     *
+     * @param format what the file is, see {@link org.framefork.jooq.schema.snapshot.SnapshotReader#foreignFormat}
+     * @param exportCommand the command that writes the snapshot
+     * @param committedFile the committed file, as the user should see its path
+     */
+    public static String foreignFormat(String format, String exportCommand, String committedFile)
+    {
+        return committedFile + " is " + format + ", which verifyJooqSnapshot cannot compare with the database.\n"
+            + "Run " + exportCommand + " to replace it with a snapshot, or set jooqSchemaSnapshot { verify { addToCheck = false } }.";
+    }
+
+    /**
      * The reader reads the fresh dump differently from how jOOQ reads the live database.
      *
      * @param dialectId the dialect whose reader drifted

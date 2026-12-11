@@ -38,6 +38,9 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>{@link #withoutViewSources()} gives the configurations of a dump that holds only the signatures of views: neither Java holds a view's SQL then.
  *
+ * <p>Without {@code generateViews}, {@link #snapshotJava} has no views. jOOQ's live {@code Database} has no switch for that, so the caller of
+ * {@link #liveJava} names the views to leave out.
+ *
  * <p>With the routine mode {@link DumpMode#NONE}, none of them has routines, whatever the consumer's file says. The live ones get the dump's dialect
  * options as properties of the {@code Database}.
  */
@@ -49,54 +52,91 @@ final class CodegenConfigurations
     private final Path basedir;
     private final DumpMode routines;
     private final Map<String, String> dialectOptions;
+    private final boolean generateViews;
     private final boolean viewSources;
 
-    CodegenConfigurations(SnapshotDialect dialect, @Nullable Path consumerConfiguration, Path basedir, DumpMode routines, Map<String, String> dialectOptions)
+    CodegenConfigurations(SnapshotDialect dialect, @Nullable Path consumerConfiguration, Path basedir, DumpMode routines, Map<String, String> dialectOptions,
+        boolean generateViews)
     {
-        this(dialect, consumerConfiguration, basedir, routines, dialectOptions, true);
+        this(dialect, consumerConfiguration, basedir, routines, dialectOptions, generateViews, true);
     }
 
     private CodegenConfigurations(SnapshotDialect dialect, @Nullable Path consumerConfiguration, Path basedir, DumpMode routines, Map<String, String> dialectOptions,
-        boolean viewSources)
+        boolean generateViews, boolean viewSources)
     {
         this.dialect = dialect;
         this.consumerConfiguration = consumerConfiguration;
         this.basedir = basedir;
         this.routines = routines;
         this.dialectOptions = Map.copyOf(dialectOptions);
+        this.generateViews = generateViews;
         this.viewSources = viewSources;
     }
 
     /** The same configurations, with the SQL of views left out of the generated Java. */
     CodegenConfigurations withoutViewSources()
     {
-        return new CodegenConfigurations(dialect, consumerConfiguration, basedir, routines, dialectOptions, false);
+        return new CodegenConfigurations(dialect, consumerConfiguration, basedir, routines, dialectOptions, generateViews, false);
     }
 
-    /** The consumer's configuration for generating from the snapshot. */
-    Configuration snapshotJava(Path snapshot, List<String> schemas, String packageName, Path target) throws IOException
+    /** Whether the code generated from the snapshot has views: {@code generateViews}, unless the consumer's file has the database's property for it. */
+    boolean generatesViews() throws IOException
+    {
+        return generateViews && !"false".equalsIgnoreCase(property(load(), SnapshotXMLDatabase.INCLUDE_VIEWS_PROPERTY));
+    }
+
+    /** The schema of an object for which the snapshot gives none: the consumer's property of the database for it, else the only one of the schemas. */
+    @Nullable String defaultSchema(List<String> schemas) throws IOException
+    {
+        String property = property(load(), SnapshotXMLDatabase.DEFAULT_SCHEMA_PROPERTY);
+        return property != null || schemas.size() != 1 ? property : schemas.getFirst();
+    }
+
+    /** A property of the configuration's database. */
+    private static @Nullable String property(Configuration configuration, String key)
+    {
+        Generator generator = configuration.getGenerator();
+        Database database = generator != null ? generator.getDatabase() : null;
+        return database == null ? null : database.getProperties().stream().filter(property -> key.equals(property.getKey())).map(Property::getValue).findFirst().orElse(null);
+    }
+
+    /**
+     * The consumer's configuration for generating from the snapshot.
+     *
+     * @param leftOut a regular expression of the objects to exclude, or {@code null}
+     */
+    Configuration snapshotJava(Path snapshot, List<String> schemas, @Nullable String leftOut, String packageName, Path target) throws IOException
     {
         Configuration configuration = javaConfiguration(schemas, packageName, target);
         Database database = configuration.getGenerator().getDatabase();
         database.setName(dialect.snapshotDatabaseClass());
         database.getProperties().removeIf(property -> SnapshotXMLDatabase.SCRIPTS_PROPERTY.equals(property.getKey()));
         database.getProperties().add(scripts(snapshot));
+        String defaultSchema = defaultSchema(schemas);
+        if (defaultSchema != null && property(configuration, SnapshotXMLDatabase.DEFAULT_SCHEMA_PROPERTY) == null) {
+            database.getProperties().add(new Property().withKey(SnapshotXMLDatabase.DEFAULT_SCHEMA_PROPERTY).withValue(defaultSchema));
+        }
+        if (!generateViews) {
+            database.getProperties().removeIf(property -> SnapshotXMLDatabase.INCLUDE_VIEWS_PROPERTY.equals(property.getKey()));
+            database.getProperties().add(new Property().withKey(SnapshotXMLDatabase.INCLUDE_VIEWS_PROPERTY).withValue("false"));
+        }
+        database.setExcludes(either(leftOut, database.getExcludes()));
         return configuration;
     }
 
     /**
      * The consumer's configuration on the live database.
      *
-     * @param notDumped a regular expression of the objects the dump left out, excluded here too, or {@code null}
+     * @param leftOut a regular expression of the objects the snapshot's Java does not have, excluded here too, or {@code null}
      */
-    Configuration liveJava(List<String> schemas, @Nullable String notDumped, String packageName, Path target) throws IOException
+    Configuration liveJava(List<String> schemas, @Nullable String leftOut, String packageName, Path target) throws IOException
     {
         Configuration configuration = javaConfiguration(schemas, packageName, target);
         Database database = configuration.getGenerator().getDatabase();
         database.setName(dialect.liveDatabaseClass());
         database.getProperties().removeIf(property -> SnapshotXMLDatabase.SCRIPTS_PROPERTY.equals(property.getKey()));
         addDialectOptions(database);
-        database.setExcludes(either(notDumped, database.getExcludes()));
+        database.setExcludes(either(leftOut, database.getExcludes()));
         return configuration;
     }
 
@@ -116,13 +156,14 @@ final class CodegenConfigurations
 
     /**
      * The settings of {@link #liveModel} on a snapshot, for a dialect that {@linkplain SnapshotDialect#comparesExportedModels() compares two exports}.
-     * Nothing is excluded here: an object that the dump holds against its options has to show as a difference.
+     * An object that the dump holds against its options is not excluded here: it has to show as a difference.
      *
      * @param schemas the schemas the dump holds
+     * @param untypedViews a regular expression of the views without column types, or {@code null}
      */
-    Configuration snapshotModel(Path snapshot, List<String> schemas, Path target) throws IOException
+    Configuration snapshotModel(Path snapshot, List<String> schemas, @Nullable String untypedViews, Path target) throws IOException
     {
-        Configuration configuration = model(dialect.snapshotDatabaseClass(), schemas, null, target);
+        Configuration configuration = model(dialect.snapshotDatabaseClass(), schemas, untypedViews, target);
         configuration.getGenerator().getDatabase().getProperties().add(scripts(snapshot));
         return configuration;
     }
@@ -256,7 +297,7 @@ final class CodegenConfigurations
     }
 
     /** A pattern that matches what either one matches. The consumer's stands last and in no group, because it can end in a comment, which would hide the group's end. */
-    private static @Nullable String either(@Nullable String own, @Nullable String consumers)
+    static @Nullable String either(@Nullable String own, @Nullable String consumers)
     {
         if (isBlank(own)) {
             return consumers;

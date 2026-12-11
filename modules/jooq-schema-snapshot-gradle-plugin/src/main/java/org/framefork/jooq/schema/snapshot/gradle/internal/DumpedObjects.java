@@ -45,6 +45,18 @@ final class DumpedObjects
         if (options.views() == DumpMode.NONE) {
             names.addAll(dialect.viewNames(connection, options.schemas()));
         }
+        return pattern(names);
+    }
+
+    /** A regular expression of the views of the dumped schemas, or {@code null} when there are none. */
+    static @Nullable String views(SnapshotDialect dialect, Connection connection, DumpOptions options) throws SQLException
+    {
+        return pattern(dialect.viewNames(connection, options.schemas()));
+    }
+
+    /** A regular expression of the objects with these qualified names, or {@code null} when there are none. */
+    static @Nullable String pattern(SortedSet<String> names)
+    {
         return names.isEmpty() ? null : names.stream().map(name -> "(?-i:" + Pattern.quote(name) + ")").collect(Collectors.joining("|"));
     }
 
