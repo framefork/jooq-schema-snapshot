@@ -69,6 +69,10 @@ public interface DatabaseParameters extends WorkParameters
 
     ListProperty<String> getExcludes();
 
+    Property<String> getRoutines();
+
+    Property<String> getViews();
+
     Property<String> getViewColumnHeader();
 
     MapProperty<String, String> getDialectOptions();

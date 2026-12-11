@@ -18,6 +18,8 @@ public interface GenerateParameters extends WorkParameters
 
     ListProperty<String> getSchemas();
 
+    Property<String> getRoutines();
+
     Property<String> getPackageName();
 
     Property<String> getJooqVersion();

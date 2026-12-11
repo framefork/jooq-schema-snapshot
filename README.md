@@ -29,7 +29,7 @@ The core module defines the pieces every dialect shares:
 | Piece | What it is |
 | --- | --- |
 | `SnapshotDialect` | The SPI of one dialect, found with `ServiceLoader` (`SnapshotDialects.find("…")`): its dumper, its reader, and the jOOQ `Database` classes that pair with it. |
-| `SchemaDumper`, `DumpOptions` | Dumps a live schema into the snapshot through any JDBC connection: which schemas, include and exclude patterns, the view header mode, dialect-specific switches. |
+| `SchemaDumper`, `DumpOptions` | Dumps a live schema into the snapshot through any JDBC connection: which schemas, include and exclude patterns, the dump modes, the view header mode, dialect-specific switches. |
 | `SnapshotReader` | Reads the snapshot into jOOQ's information_schema model, and splits it into statements to name changed objects. |
 | `SnapshotFile`, `ViewColumnHeader` | The file layout and the view column header, the same for every dialect. |
 | `SnapshotXMLDatabase` | The base of every dialect's jOOQ `Database`: reads the files of its `scripts` property with the dialect's reader. |
@@ -167,7 +167,7 @@ A build without Docker runs `./gradlew build -x test`: `check` then leaves `veri
 
 The snapshot is always SQL. Each dialect defines what its statements look like; the core defines how they are laid out, so every snapshot has the same shape:
 
-- objects grouped by kind in load order: types, domains, sequences, tables, views, then materialized views (MySQL has only tables and views). Within a kind the order is by name, not by dependency, as in a `mysqldump` file: load a MySQL snapshot with `SET FOREIGN_KEY_CHECKS = 0`, and a view that selects from a view later in the file does not load in file order;
+- objects grouped by kind in load order: schemas, types, domains, sequences, tables, functions, procedures, views, then materialized views. Within a kind the order is by name, not by dependency, as in a `mysqldump` file: load a MySQL snapshot with `SET FOREIGN_KEY_CHECKS = 0`, and a view that selects from a view later in the file does not load in file order;
 - within each kind, ordered by schema and then by name, in Unicode code point order, so the order depends on no database collation (a view over another view is ordered by name only);
 - every object name qualified with its schema, so each statement stands alone in a diff and one file holds any number of schemas;
 - each statement ends with `;`, objects are separated by one blank line, and the file ends with a line break.
@@ -233,7 +233,7 @@ jooqSchemaSnapshot {
 }
 ```
 
-A dump that holds no table and no view fails, because an empty snapshot would generate an empty jOOQ schema without complaint.
+A dump that holds no objects fails, because an empty snapshot would generate an empty jOOQ schema without complaint.
 
 The file is written through a sibling `.<name>.partial` file and moved over the target once complete, so a failed dump leaves the old snapshot as it was.
 
@@ -359,7 +359,9 @@ What the plugin sets on top of the file:
 | `<database><name>` | the dialect's snapshot `Database`, with `scripts` set to the snapshot | jOOQ's live `Database` (`MySQLDatabase`) | same |
 | `<jdbc>` | removed | the source database | same |
 | `<database><schemata>` | `schemas`, when the file names neither schemata nor an input schema | same, or the dumped schemas | the dumped schemas |
-| includes, excludes | the file's | the file's, plus the objects the dump's patterns left out | only the dumped objects |
+| `<database><properties>` | the file's | the file's, plus `dump { dialectOptions }` | `dump { dialectOptions }` |
+| includes, excludes | the file's | the file's, plus the objects the dump's options left out | only the dumped objects |
+| routines | the file's; none with `dump { routines = "none" }` | same | all; none with `dump { routines = "none" }` |
 | forced types, strategy, `<generate>` | the file's | the file's | none: unsigned types kept, nothing forced |
 | `<target>` | `packageName`, `outputDirectory`, `clean = true` | under `reader-check/java/live` | a temporary directory |
 | `<logging>`, `<onError>` | `WARN` and `FAIL`, unless the file sets them | same | same |
@@ -383,7 +385,7 @@ tasks.named<Checkstyle>("checkstyleMain") {
 
 | Task | Does | Docker | Cached |
 | --- | --- | --- | --- |
-| `generateJooqFromSnapshot` | Runs jOOQ's `JavaGenerator` on the dialect's snapshot `Database` over the committed snapshot. Its output is a source directory of `sourceSet`, so `compileJava` runs it. | no | yes, relocatable: the inputs are the snapshot, the codegen file, `dialect`, `schemas`, `packageName`, the jOOQ version and the worker classpath |
+| `generateJooqFromSnapshot` | Runs jOOQ's `JavaGenerator` on the dialect's snapshot `Database` over the committed snapshot. Its output is a source directory of `sourceSet`, so `compileJava` runs it. | no | yes, relocatable: the inputs are the snapshot, the codegen file, `dialect`, `schemas`, `packageName`, `dump { routines }`, the jOOQ version and the worker classpath |
 | `exportJooqSnapshot` | Opens the database source, runs the migrations, dumps with the `dump { }` options, and writes the snapshot through a `.<name>.partial` file moved over it, so a failed run leaves the old snapshot. | Testcontainers source only | never, and never up to date |
 | `verifyJooqSnapshot` | The drift check, below. | Testcontainers source only | with the Testcontainers source; never with the JDBC source |
 
@@ -413,7 +415,7 @@ The plugin creates three configurations: `jooqSchemaSnapshotTooling` for what yo
    and commit src/main/jooq/schema.sql. The expected file is build/jooq-schema-snapshot/schema.sql.
    ```
 
-2. **Reader drift, model.** The reader's model of the fresh dump differs from jOOQ's model of the live database, part by part (a table or view, or the schemata).
+2. **Reader drift, model.** The reader's model of the fresh dump differs from jOOQ's model of the live database, part by part (a table or view, the routines, or the schemata).
 3. **Reader drift, Java.** The Java generated from the fresh dump through the snapshot `Database` differs from the Java jOOQ generates from the live database, both with your full generator configuration. This is what the application compiles, so it covers your forced types and naming as well.
 
 The two reader checks report together as "The reader rules have drifted". Exporting again does not fix that: a jOOQ or database upgrade, or a schema construct the reader does not know, changed what jOOQ reads, and the reader has to follow. Both sides are kept for a look and for a bug report:

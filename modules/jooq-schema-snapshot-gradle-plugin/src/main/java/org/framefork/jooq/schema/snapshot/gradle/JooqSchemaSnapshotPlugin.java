@@ -104,6 +104,7 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
             task.getSnapshotFile().set(extension.getSnapshotFile());
             task.getCodegenConfiguration().set(extension.getCodegenConfiguration());
             task.getSchemas().set(extension.getSchemas());
+            task.getRoutines().set(extension.getDump().getRoutines());
             task.getPackageName().set(extension.getPackageName());
             task.getJooqVersion().set(extension.getJooqVersion());
             task.getJooqGroup().set(extension.getJooqGroup());
@@ -136,6 +137,8 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
         extension.getSourceSet().convention(SourceSet.MAIN_SOURCE_SET_NAME);
         extension.getDatabase().getTestcontainers().getTmpfs().convention(true);
         extension.getDatabase().getJdbc().getAllowMigrations().convention(false);
+        extension.getDump().getRoutines().convention(AbstractJooqSnapshotDatabaseTask.DEFAULT_DUMP_MODE);
+        extension.getDump().getViews().convention(AbstractJooqSnapshotDatabaseTask.DEFAULT_DUMP_MODE);
         extension.getDump().getViewColumnHeader().convention("always");
         extension.getVerify().getAddToCheck().convention(true);
         extension.getVerify().getSkipWhenTestExcluded().convention(true);
@@ -329,6 +332,8 @@ public abstract class JooqSchemaSnapshotPlugin implements Plugin<Project>
         task.getSchemas().set(extension.getSchemas());
         task.getIncludes().set(dump.getIncludes());
         task.getExcludes().set(dump.getExcludes());
+        task.getRoutines().set(dump.getRoutines());
+        task.getViews().set(dump.getViews());
         task.getViewColumnHeader().set(dump.getViewColumnHeader());
         task.getDialectOptions().set(dump.getDialectOptions());
 

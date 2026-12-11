@@ -132,7 +132,7 @@ class TestcontainersSourceTest
 
         BuildResult result = build.buildAndFail("exportJooqSnapshot");
 
-        assertThat(result.getOutput()).contains("The dump of the container " + ConsumerBuild.MYSQL_IMAGE + " holds no table and no view in the schemas [test]",
+        assertThat(result.getOutput()).contains("The dump of the container " + ConsumerBuild.MYSQL_IMAGE + " holds no objects in the schemas [test]",
             "Configure jooqSchemaSnapshot { migrations { } } that create the schema");
         assertThat(build.exists("src/main/jooq/schema.sql")).isFalse();
     }

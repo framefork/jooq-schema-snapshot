@@ -42,18 +42,47 @@ public interface SnapshotDialect
     }
 
     /**
-     * The qualified names ({@code schema.name}) of every object the dumper dumps from these schemas when no include or exclude pattern applies. The
-     * drift check leaves the objects the patterns exclude out of jOOQ's live side with it.
+     * The qualified names ({@code schema.name}) of every object in these schemas that the dumper can dump, routines and views included. The drift
+     * check leaves the ones {@link DumpOptions#selects} rejects out of jOOQ's live side.
      *
-     * <p>The default dumps the schemas and splits the dump into statements, which works for any dialect but reads every object's definition, and
-     * fails on an object that cannot be dumped. A dialect should override it with a query of its catalog.
+     * <p>The names are bare, as {@link DumpOptions#selects} and jOOQ's own exclude patterns take them: a routine's name has no argument types, and an
+     * overloaded routine is there once. The result does not depend on the {@link DumpMode}s. Schemas ({@link SnapshotObject.Kind#SCHEMA}) are not
+     * among the names.
+     *
+     * <p>The default dumps the schemas and splits the dump into statements. That reads every object's definition, fails on an object that cannot be
+     * dumped, and gives the names {@link SnapshotReader#statements} gives. A dialect should override it with a query of its catalog, and has to when
+     * its statement names hold argument types.
      */
     default SortedSet<String> objectNames(Connection connection, List<String> schemas) throws SQLException
     {
-        String dump = dumper().dump(connection, DumpOptions.builder().schemas(schemas).viewColumnHeader(ViewColumnHeader.Mode.NEVER).build());
+        return dumpedNames(connection, DumpOptions.builder().schemas(schemas).views(DumpMode.FULL).viewColumnHeader(ViewColumnHeader.Mode.NEVER).build());
+    }
+
+    /**
+     * The qualified names ({@code schema.name}) of the views and materialized views in these schemas, a part of {@link #objectNames}. The drift check
+     * leaves them out of jOOQ's live side when {@link DumpOptions#views()} is {@link DumpMode#NONE}. The result does not depend on the modes.
+     *
+     * <p>jOOQ's exclude patterns know names only. A routine that has the name of a view leaves the live side together with the view, and the drift
+     * check then reports the routine as a difference.
+     *
+     * <p>The default dumps the schemas with and without views and gives the names that differ, so it is empty for a dumper that does not support
+     * {@link DumpMode#NONE}. A dialect should override it with a query of its catalog.
+     */
+    default SortedSet<String> viewNames(Connection connection, List<String> schemas) throws SQLException
+    {
+        DumpOptions.Builder options = DumpOptions.builder().schemas(schemas).routines(DumpMode.NONE).viewColumnHeader(ViewColumnHeader.Mode.NEVER);
+        SortedSet<String> names = dumpedNames(connection, options.views(DumpMode.FULL).build());
+        names.removeAll(dumpedNames(connection, options.views(DumpMode.NONE).build()));
+        return names;
+    }
+
+    private SortedSet<String> dumpedNames(Connection connection, DumpOptions options) throws SQLException
+    {
         SortedSet<String> names = new TreeSet<>();
-        for (SnapshotStatement statement : reader().statements("objects.sql", dump)) {
-            names.add(statement.qualifiedName());
+        for (SnapshotStatement statement : reader().statements("objects.sql", dumper().dump(connection, options))) {
+            if (statement.schema() != null) {
+                names.add(statement.qualifiedName());
+            }
         }
         return names;
     }

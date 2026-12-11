@@ -8,11 +8,20 @@ import org.gradle.api.provider.Property;
 public abstract class DumpSpec
 {
 
-    /** Regular expressions matched against the whole {@code schema.object}. Empty, the default, means every table and view of the schemas. */
+    /** Regular expressions matched against the whole {@code schema.object}. Empty, the default, means every object of the schemas. */
     public abstract ListProperty<String> getIncludes();
 
     /** Regular expressions matched against the whole {@code schema.object}, applied after the includes, such as {@code app\.flyway_schema_history}. */
     public abstract ListProperty<String> getExcludes();
+
+    /**
+     * How much of the functions and procedures the snapshot holds: {@code none}, {@code signatures} (the default) or {@code full}. With {@code none},
+     * the generated code has none of them either.
+     */
+    public abstract Property<String> getRoutines();
+
+    /** How much of the views and materialized views the snapshot holds: {@code none}, {@code signatures} (the default) or {@code full}. */
+    public abstract Property<String> getViews();
 
     /**
      * Which views get a view column header: {@code always} (the default), {@code when-needed} (only views the reader cannot type from the select
@@ -20,7 +29,10 @@ public abstract class DumpSpec
      */
     public abstract Property<String> getViewColumnHeader();
 
-    /** Dialect-specific switches, keyed {@code <dialect>.<name>}, such as {@code mysql.stripTableOptions}. An unknown key fails the task. */
+    /**
+     * Dialect-specific switches, keyed {@code <dialect>.<name>}, such as {@code mysql.stripTableOptions}. An unknown key fails the task. The drift check
+     * also hands them to jOOQ's live {@code Database}, as properties with the same keys.
+     */
     public abstract MapProperty<String, String> getDialectOptions();
 
 }

@@ -46,6 +46,24 @@ class PluginConfigurationTest
     }
 
     @Test
+    void anUnknownDumpModeFailsBeforeTheDatabaseIsOpened()
+    {
+        ConsumerBuild build = consumer("""
+            jooqSchemaSnapshot {
+                dialect = "mysql"
+                dump {
+                    routines = "false"
+                    views = "none"
+                }
+            }
+            """);
+
+        BuildResult result = build.buildAndFail("exportJooqSnapshot");
+
+        assertThat(result.getOutput()).contains("Unknown dump mode 'false'; use none, signatures or full").doesNotContain(" started in ");
+    }
+
+    @Test
     void bothSourcesFailWhileTheBuildScriptIsEvaluated()
     {
         ConsumerBuild build = consumer("""

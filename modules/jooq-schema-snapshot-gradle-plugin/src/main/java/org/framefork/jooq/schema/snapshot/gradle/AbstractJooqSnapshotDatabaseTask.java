@@ -28,6 +28,14 @@ import org.gradle.workers.WorkerExecutor;
 public abstract class AbstractJooqSnapshotDatabaseTask extends DefaultTask
 {
 
+    static final String DEFAULT_DUMP_MODE = "signatures";
+
+    public AbstractJooqSnapshotDatabaseTask()
+    {
+        getRoutines().convention(DEFAULT_DUMP_MODE);
+        getViews().convention(DEFAULT_DUMP_MODE);
+    }
+
     @Input
     public abstract Property<String> getDialect();
 
@@ -134,6 +142,12 @@ public abstract class AbstractJooqSnapshotDatabaseTask extends DefaultTask
     public abstract ListProperty<String> getExcludes();
 
     @Input
+    public abstract Property<String> getRoutines();
+
+    @Input
+    public abstract Property<String> getViews();
+
+    @Input
     public abstract Property<String> getViewColumnHeader();
 
     @Input
@@ -200,6 +214,8 @@ public abstract class AbstractJooqSnapshotDatabaseTask extends DefaultTask
         parameters.getSchemas().set(getSchemas());
         parameters.getIncludes().set(getIncludes());
         parameters.getExcludes().set(getExcludes());
+        parameters.getRoutines().set(getRoutines());
+        parameters.getViews().set(getViews());
         parameters.getViewColumnHeader().set(getViewColumnHeader());
         parameters.getDialectOptions().set(getDialectOptions());
         parameters.getProjectDirectory().set(getProjectDirectory());

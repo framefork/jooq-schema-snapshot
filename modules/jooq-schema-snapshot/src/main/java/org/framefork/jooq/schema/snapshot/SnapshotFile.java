@@ -12,7 +12,8 @@ import java.util.Set;
  * The layout every dialect's snapshot file shares, so every snapshot has the same shape whichever dialect dumped it.
  *
  * <ul>
- *   <li>the objects ordered by {@link SnapshotObject.Kind}, in its declaration order (types, domains, sequences, tables, views, materialized views),
+ *   <li>the objects ordered by {@link SnapshotObject.Kind}, in its declaration order (schemas, types, domains, sequences, tables, functions,
+ *       procedures, views, materialized views),
  *       then by schema, then by name, in Unicode code point order, so the order depends on no database collation;</li>
  *   <li>each object as its header lines, then its statement followed by {@code ;};</li>
  *   <li>a blank line between objects, and a line break at the end of the file.</li>

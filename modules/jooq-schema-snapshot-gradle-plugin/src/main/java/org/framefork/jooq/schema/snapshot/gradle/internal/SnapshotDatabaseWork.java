@@ -10,20 +10,17 @@ import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
-import java.util.TreeSet;
-import java.util.regex.Pattern;
+import java.util.SortedSet;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import org.framefork.jooq.schema.snapshot.DumpMode;
 import org.framefork.jooq.schema.snapshot.DumpOptions;
 import org.framefork.jooq.schema.snapshot.SnapshotDialect;
 import org.framefork.jooq.schema.snapshot.SnapshotDialects;
 import org.framefork.jooq.schema.snapshot.SnapshotException;
-import org.framefork.jooq.schema.snapshot.SnapshotStatement;
 import org.framefork.jooq.schema.snapshot.ViewColumnHeader;
 import org.framefork.jooq.schema.snapshot.check.DriftMessages;
 import org.framefork.jooq.schema.snapshot.check.ModelDiff;
@@ -53,12 +50,16 @@ final class SnapshotDatabaseWork
     private final DatabaseParameters parameters;
     private final SnapshotDialect dialect;
     private final Path rootDirectory;
+    private final DumpMode routines;
+    private final DumpMode views;
 
     SnapshotDatabaseWork(DatabaseParameters parameters)
     {
         this.parameters = parameters;
         this.dialect = SnapshotDialects.find(parameters.getDialect().get());
         this.rootDirectory = parameters.getRootDirectory().get().getAsFile().toPath();
+        this.routines = DumpMode.fromId(parameters.getRoutines().get());
+        this.views = DumpMode.fromId(parameters.getViews().get());
     }
 
     void export() throws Exception
@@ -71,7 +72,7 @@ final class SnapshotDatabaseWork
             dump = dump(source, target.getFileName().toString(), false);
         }
         write(target, dump.content());
-        log.lifecycle("[jooq-schema-snapshot] wrote {} with {} tables and views", relative(target), dump.objects().size());
+        log.lifecycle("[jooq-schema-snapshot] wrote {} with {} objects", relative(target), dump.objects().size());
     }
 
     void verify() throws Exception
@@ -90,7 +91,7 @@ final class SnapshotDatabaseWork
         Path temporary = Files.createTempDirectory("jooq-schema-snapshot");
         File codegenConfiguration = parameters.getCodegenConfiguration().getAsFile().getOrNull();
         CodegenConfigurations configurations = new CodegenConfigurations(dialect, codegenConfiguration != null ? codegenConfiguration.toPath() : null,
-            parameters.getProjectDirectory().get().getAsFile().toPath());
+            parameters.getProjectDirectory().get().getAsFile().toPath(), routines, parameters.getDialectOptions().get());
 
         Dump dump;
         InformationSchema liveModel = null;
@@ -224,8 +225,7 @@ final class SnapshotDatabaseWork
     /**
      * Dumps the source with the configured options and fails on an empty dump.
      *
-     * @param notDumpedToo whether to find the objects of the dumped schemas that the include and exclude patterns left out, which jOOQ's live side
-     *     of the drift check must leave out as well
+     * @param notDumpedToo whether to find the objects of the dumped schemas that the options leave out, for the drift check's live side
      */
     private Dump dump(DatabaseSource source, String fileName, boolean notDumpedToo) throws Exception
     {
@@ -236,35 +236,23 @@ final class SnapshotDatabaseWork
                 .schemas(schemas)
                 .includes(parameters.getIncludes().get())
                 .excludes(parameters.getExcludes().get())
+                .routines(routines)
+                .views(views)
                 .viewColumnHeader(ViewColumnHeader.Mode.fromId(parameters.getViewColumnHeader().get()))
                 .dialectOptions(parameters.getDialectOptions().get())
                 .build();
             String content = dialect.dumper().dump(connection, options);
-            Set<String> objects = names(fileName, content);
+            SortedSet<String> objects = DumpedObjects.names(dialect.reader().statements(fileName, content));
             if (objects.isEmpty()) {
-                throw new GradleException("The dump of " + source.describe() + " holds no table and no view in the schemas " + schemas
+                throw new GradleException("The dump of " + source.describe() + " holds no objects in the schemas " + schemas
                     + (options.includes().isEmpty() && options.excludes().isEmpty() ? "" : " that the dump's includes and excludes select")
                     + ". Configure jooqSchemaSnapshot { migrations { } } that create the schema, or a database that holds it:"
                     + " an empty snapshot would generate an empty jOOQ schema.");
             }
-            String notDumped = null;
-            if (notDumpedToo && !(options.includes().isEmpty() && options.excludes().isEmpty())) {
-                Set<String> all = new TreeSet<>(dialect.objectNames(connection, schemas));
-                all.removeAll(objects);
-                notDumped = all.isEmpty() ? null : all.stream().map(Pattern::quote).collect(Collectors.joining("|"));
-            }
-            log.lifecycle("[jooq-schema-snapshot] dumped {} tables and views in {} ms", objects.size(), Workers.millisSince(started));
+            String notDumped = notDumpedToo ? DumpedObjects.leftOut(dialect, connection, options) : null;
+            log.lifecycle("[jooq-schema-snapshot] dumped {} objects in {} ms", objects.size(), Workers.millisSince(started));
             return new Dump(content, schemas, objects, notDumped);
         }
-    }
-
-    private Set<String> names(String fileName, String content)
-    {
-        Set<String> names = new LinkedHashSet<>();
-        for (SnapshotStatement statement : dialect.reader().statements(fileName, content)) {
-            names.add(statement.qualifiedName());
-        }
-        return names;
     }
 
     /** jOOQ's XMLGenerator on the live database with neutral settings, completed by the dialect: the live side of the model comparison. */
@@ -355,15 +343,14 @@ final class SnapshotDatabaseWork
      * @param content the snapshot
      * @param schemas the schemas dumped
      * @param objects the qualified names of the objects dumped
-     * @param notDumped a regular expression of the objects of those schemas the patterns left out, or {@code null}
+     * @param notDumped a regular expression of the objects of those schemas the options left out, or {@code null}
      */
-    private record Dump(String content, List<String> schemas, Set<String> objects, @Nullable String notDumped)
+    private record Dump(String content, List<String> schemas, SortedSet<String> objects, @Nullable String notDumped)
     {
 
         private Dump
         {
             schemas = List.copyOf(schemas);
-            objects = new TreeSet<>(objects);
         }
 
     }

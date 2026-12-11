@@ -19,6 +19,9 @@ public interface SchemaDumper
     /**
      * The snapshot content: deterministic (the same schema gives the same bytes), normalized, schema-qualified, laid out by {@link SnapshotFile}.
      *
+     * <p>The dump holds the objects {@link DumpOptions#selects} takes, the routines as {@link DumpOptions#routines()} says and the views as
+     * {@link DumpOptions#views()} says.
+     *
      * @throws IllegalArgumentException when {@link DumpOptions#dialectOptions()} holds a key this dialect does not know
      */
     String dump(Connection connection, DumpOptions options) throws SQLException;
