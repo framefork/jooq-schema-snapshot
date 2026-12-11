@@ -5,6 +5,8 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
+import org.framefork.jooq.schema.snapshot.DumpMode;
 import org.framefork.jooq.schema.snapshot.SnapshotDialect;
 import org.framefork.jooq.schema.snapshot.SnapshotXMLDatabase;
 import org.gradle.api.GradleException;
@@ -13,6 +15,7 @@ import org.jooq.codegen.JavaGenerator;
 import org.jooq.codegen.XMLGenerator;
 import org.jooq.meta.jaxb.Configuration;
 import org.jooq.meta.jaxb.Database;
+import org.jooq.meta.jaxb.Generate;
 import org.jooq.meta.jaxb.Generator;
 import org.jooq.meta.jaxb.Logging;
 import org.jooq.meta.jaxb.OnError;
@@ -28,9 +31,15 @@ import org.jspecify.annotations.Nullable;
  * <ul>
  *   <li>{@link #snapshotJava}: the consumer's configuration on the dialect's snapshot {@code Database} with {@code scripts} set; no JDBC.</li>
  *   <li>{@link #liveJava}: the same on jOOQ's live {@code Database}, for the drift check; the caller hands the connection to {@link GenerationTool}.</li>
+ *   <li>{@link #snapshotModel}: the settings of {@link #liveModel} on the dialect's snapshot {@code Database}.</li>
  *   <li>{@link #liveModel}: neutral settings on the live {@code Database} for {@code XMLGenerator}: unsigned types kept, no forced types, no
  *       naming strategy, only the schemas and the objects the dump holds.</li>
  * </ul>
+ *
+ * <p>{@link #withoutViewSources()} gives the configurations of a dump that holds only the signatures of views: neither Java holds a view's SQL then.
+ *
+ * <p>With the routine mode {@link DumpMode#NONE}, none of them has routines, whatever the consumer's file says. The live ones get the dump's dialect
+ * options as properties of the {@code Database}.
  */
 final class CodegenConfigurations
 {
@@ -38,12 +47,30 @@ final class CodegenConfigurations
     private final SnapshotDialect dialect;
     private final @Nullable Path consumerConfiguration;
     private final Path basedir;
+    private final DumpMode routines;
+    private final Map<String, String> dialectOptions;
+    private final boolean viewSources;
 
-    CodegenConfigurations(SnapshotDialect dialect, @Nullable Path consumerConfiguration, Path basedir)
+    CodegenConfigurations(SnapshotDialect dialect, @Nullable Path consumerConfiguration, Path basedir, DumpMode routines, Map<String, String> dialectOptions)
+    {
+        this(dialect, consumerConfiguration, basedir, routines, dialectOptions, true);
+    }
+
+    private CodegenConfigurations(SnapshotDialect dialect, @Nullable Path consumerConfiguration, Path basedir, DumpMode routines, Map<String, String> dialectOptions,
+        boolean viewSources)
     {
         this.dialect = dialect;
         this.consumerConfiguration = consumerConfiguration;
         this.basedir = basedir;
+        this.routines = routines;
+        this.dialectOptions = Map.copyOf(dialectOptions);
+        this.viewSources = viewSources;
+    }
+
+    /** The same configurations, with the SQL of views left out of the generated Java. */
+    CodegenConfigurations withoutViewSources()
+    {
+        return new CodegenConfigurations(dialect, consumerConfiguration, basedir, routines, dialectOptions, false);
     }
 
     /** The consumer's configuration for generating from the snapshot. */
@@ -53,7 +80,7 @@ final class CodegenConfigurations
         Database database = configuration.getGenerator().getDatabase();
         database.setName(dialect.snapshotDatabaseClass());
         database.getProperties().removeIf(property -> SnapshotXMLDatabase.SCRIPTS_PROPERTY.equals(property.getKey()));
-        database.getProperties().add(new Property().withKey(SnapshotXMLDatabase.SCRIPTS_PROPERTY).withValue(snapshot.toAbsolutePath().toString()));
+        database.getProperties().add(scripts(snapshot));
         return configuration;
     }
 
@@ -68,6 +95,7 @@ final class CodegenConfigurations
         Database database = configuration.getGenerator().getDatabase();
         database.setName(dialect.liveDatabaseClass());
         database.getProperties().removeIf(property -> SnapshotXMLDatabase.SCRIPTS_PROPERTY.equals(property.getKey()));
+        addDialectOptions(database);
         database.setExcludes(either(database.getExcludes(), notDumped));
         return configuration;
     }
@@ -81,19 +109,41 @@ final class CodegenConfigurations
      */
     Configuration liveModel(List<String> schemas, @Nullable String notDumped, Path target) throws IOException
     {
+        Configuration configuration = model(dialect.liveDatabaseClass(), schemas, notDumped, target);
+        addDialectOptions(configuration.getGenerator().getDatabase());
+        return configuration;
+    }
+
+    /**
+     * The settings of {@link #liveModel} on a snapshot, for a dialect that {@linkplain SnapshotDialect#comparesExportedModels() compares two exports}.
+     * Nothing is excluded here: an object that the dump holds against its options has to show as a difference.
+     *
+     * @param schemas the schemas the dump holds
+     */
+    Configuration snapshotModel(Path snapshot, List<String> schemas, Path target) throws IOException
+    {
+        Configuration configuration = model(dialect.snapshotDatabaseClass(), schemas, null, target);
+        configuration.getGenerator().getDatabase().getProperties().add(scripts(snapshot));
+        return configuration;
+    }
+
+    private Configuration model(String databaseClass, List<String> schemas, @Nullable String notDumped, Path target) throws IOException
+    {
         Configuration consumer = load();
+        Database database = new Database()
+            .withName(databaseClass)
+            .withUnsignedTypes(true)
+            .withIncludes(".*")
+            .withExcludes(notDumped)
+            .withSchemata(schemas.stream().map(schema -> new SchemaMappingType().withInputSchema(schema)).toList());
+        applyRoutineMode(database);
         return new Configuration()
             .withLogging(consumer.getLogging() != null ? consumer.getLogging() : Logging.WARN)
             .withOnError(consumer.getOnError() != null ? consumer.getOnError() : OnError.FAIL)
             .withBasedir(basedir.toString())
             .withGenerator(new Generator()
                 .withName(XMLGenerator.class.getName())
-                .withDatabase(new Database()
-                    .withName(dialect.liveDatabaseClass())
-                    .withUnsignedTypes(true)
-                    .withIncludes(".*")
-                    .withExcludes(notDumped)
-                    .withSchemata(schemas.stream().map(schema -> new SchemaMappingType().withInputSchema(schema)).toList()))
+                .withDatabase(database)
                 .withTarget(new Target().withPackageName("snapshot").withDirectory(target.toAbsolutePath().toString()).withClean(true)));
     }
 
@@ -124,6 +174,15 @@ final class CodegenConfigurations
         if (database.getSchemata().isEmpty() && isBlank(database.getInputSchema())) {
             database.setSchemata(schemas.stream().map(schema -> new SchemaMappingType().withInputSchema(schema)).toList());
         }
+        applyRoutineMode(database);
+        if (!viewSources) {
+            Generate generate = generator.getGenerate();
+            if (generate == null) {
+                generate = new Generate();
+                generator.setGenerate(generate);
+            }
+            generate.setSourcesOnViews(false);
+        }
         Target generatorTarget = generator.getTarget();
         if (generatorTarget == null) {
             generatorTarget = new Target();
@@ -133,6 +192,30 @@ final class CodegenConfigurations
         generatorTarget.setDirectory(target.toAbsolutePath().toString());
         generatorTarget.setClean(true);
         return configuration;
+    }
+
+    private static Property scripts(Path snapshot)
+    {
+        return new Property().withKey(SnapshotXMLDatabase.SCRIPTS_PROPERTY).withValue(snapshot.toAbsolutePath().toString());
+    }
+
+    private void addDialectOptions(Database database)
+    {
+        database.getProperties().removeIf(property -> dialectOptions.containsKey(property.getKey()));
+        dialectOptions.forEach((key, value) -> database.getProperties().add(new Property().withKey(key).withValue(value)));
+    }
+
+    @SuppressWarnings("deprecation") // A consumer may still set tableValuedFunctions.
+    private void applyRoutineMode(Database database)
+    {
+        if (routines != DumpMode.NONE) {
+            return;
+        }
+        database.setIncludeRoutines(false);
+        // jOOQ reads a function that returns rows as a table too, which includeRoutines does not cover. The deprecated tableValuedFunctions would
+        // override the switch.
+        database.setTableValuedFunctionsAsTables(false);
+        database.setTableValuedFunctions(null);
     }
 
     /** Whether the consumer's configuration names its own schemas, so the plugin's {@code schemas} do not apply to the generated code. */

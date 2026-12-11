@@ -1,2 +1,7 @@
 com.example.drift.ModelDriftDialect
 com.example.drift.JavaDriftDialect
+com.example.drift.ExportedModelDialect
+com.example.drift.ExportedModelDriftDialect
+com.example.drift.ViewDialects$Signatures
+com.example.drift.ViewDialects$SignaturesDrift
+com.example.drift.ViewDialects$FullDrift

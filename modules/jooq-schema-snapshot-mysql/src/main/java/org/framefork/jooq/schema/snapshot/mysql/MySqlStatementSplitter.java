@@ -9,9 +9,10 @@ import org.framefork.jooq.schema.snapshot.ViewColumnHeader;
 import org.jspecify.annotations.Nullable;
 
 /**
- * The input stage of {@link MySqlDdlReader}: splits a file of MySQL's canonical {@code SHOW CREATE} output into its statements, each with the
- * {@link ViewColumnHeader} above it, and names the object each one creates, without parsing it further. The parser stage takes the statements it
- * yields, so another input format, such as {@code mysqldump} output, can come in as a second splitter.
+ * The input stage of {@link MySqlDdlReader}: splits a file of MySQL's canonical {@code SHOW CREATE} output, and of the routines
+ * {@link MySqlRoutineDumper} writes, into its statements, each with the {@link ViewColumnHeader} above it, and names the object each one creates,
+ * without parsing it further. The parser stage takes the statements it yields, so another input format, such as {@code mysqldump} output, can come
+ * in as a second splitter.
  */
 final class MySqlStatementSplitter
 {
@@ -25,6 +26,7 @@ final class MySqlStatementSplitter
     {
     }
 
+    private static final Pattern DELIMITER = Pattern.compile("^DELIMITER (\\S+)$");
     private static final Pattern USE = Pattern.compile("^USE (`(?:[^`]|``)+`)$");
 
     static List<RawStatement> split(String fileName, String content)
@@ -59,6 +61,18 @@ final class MySqlStatementSplitter
                 if (line.startsWith("--")) {
                     continue;
                 }
+                Matcher block = DELIMITER.matcher(line.stripTrailing());
+                if (block.matches()) {
+                    int end = blockEnd(fileName, lines, i, block.group(1));
+                    String sql = String.join("\n", List.of(lines).subList(i + 1, end)).strip();
+                    String text = String.join("\n", List.of(lines).subList(textStart, end + 2)).strip();
+                    result.add(new RawStatement(statement(fileName, i + 2, sql, currentSchema, text, textStart + 1), sql, List.copyOf(header), List.copyOf(headerLines), i + 2, currentSchema));
+                    header.clear();
+                    headerLines.clear();
+                    textStart = -1;
+                    i = end + 1;
+                    continue;
+                }
                 sqlStart = i;
             }
             // A statement ends with ; at the end of a line, the last one also with the end of the file.
@@ -77,13 +91,7 @@ final class MySqlStatementSplitter
                     currentSchema = MySqlLexer.unquoteIdentifier(use.group(1));
                     statement = new SnapshotStatement(null, currentSchema, text, textStart + 1);
                 } else {
-                    String[] name = objectName(fileName, sqlStart + 1, sql);
-                    String schema = name[0] != null ? name[0] : currentSchema;
-                    if (schema == null) {
-                        throw new MySqlDdlException(fileName + ":" + (sqlStart + 1) + ": no schema for " + name[1]
-                            + "; qualify the name (`schema`.`" + name[1] + "`), add a USE statement above it, or name the file <schema>.<object>.sql");
-                    }
-                    statement = new SnapshotStatement(schema, name[1], text, textStart + 1);
+                    statement = statement(fileName, sqlStart + 1, sql, currentSchema, text, textStart + 1);
                 }
                 result.add(new RawStatement(statement, sql, List.copyOf(header), List.copyOf(headerLines), sqlStart + 1, currentSchema));
                 header.clear();
@@ -98,13 +106,41 @@ final class MySqlStatementSplitter
         return result;
     }
 
-    /** The schema (or null when unqualified) and the name of the object a CREATE TABLE or CREATE VIEW creates. */
+    /**
+     * The line that ends the statement of a {@code DELIMITER} block, the first one that holds only the delimiter. The block holds one statement, and
+     * {@code DELIMITER ;} follows it.
+     */
+    private static int blockEnd(String fileName, String[] lines, int start, String delimiter)
+    {
+        for (int i = start + 1; i < lines.length; i++) {
+            if (lines[i].stripTrailing().equals(delimiter)) {
+                if (i + 1 < lines.length && lines[i + 1].stripTrailing().equals("DELIMITER ;")) {
+                    return i;
+                }
+                throw new MySqlDdlException(fileName + ":" + (i + 2) + ": expected DELIMITER ; after the statement of the DELIMITER block");
+            }
+        }
+        throw new MySqlDdlException(fileName + ":" + (start + 1) + ": no line " + delimiter + " ends the statement of this DELIMITER block");
+    }
+
+    private static SnapshotStatement statement(String fileName, int sqlLine, String sql, @Nullable String currentSchema, String text, int textLine)
+    {
+        String[] name = objectName(fileName, sqlLine, sql);
+        String schema = name[0] != null ? name[0] : currentSchema;
+        if (schema == null) {
+            throw new MySqlDdlException(fileName + ":" + sqlLine + ": no schema for " + name[1]
+                + "; qualify the name (`schema`.`" + name[1] + "`), add a USE statement above it, or name the file <schema>.<object>.sql");
+        }
+        return new SnapshotStatement(schema, name[1], text, textLine);
+    }
+
+    /** The schema (or null when unqualified) and the name of the object a statement creates. */
     private static String[] objectName(String fileName, int line, String sql)
     {
         MySqlLexer lexer = new MySqlLexer(sql);
         try {
             lexer.expect("CREATE");
-            if (lexer.peekIs("TABLE")) {
+            if (lexer.peekIs("TABLE") || lexer.peekIs("FUNCTION") || lexer.peekIs("PROCEDURE")) {
                 lexer.next();
             } else {
                 // CREATE ALGORITHM=… SQL SECURITY … VIEW
@@ -123,7 +159,8 @@ final class MySqlStatementSplitter
             }
             return new String[] {null, first};
         } catch (IllegalArgumentException e) {
-            throw new MySqlDdlException(fileName + ":" + line + ": expected CREATE TABLE or CREATE VIEW as SHOW CREATE prints it (" + e.getMessage() + ")", e);
+            throw new MySqlDdlException(fileName + ":" + line + ": expected CREATE TABLE or CREATE VIEW as SHOW CREATE prints it, or a CREATE FUNCTION or CREATE PROCEDURE of a snapshot ("
+                + e.getMessage() + ")", e);
         }
     }
 }

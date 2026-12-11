@@ -1,5 +1,6 @@
 package org.framefork.jooq.schema.snapshot;
 
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.SortedMap;
@@ -8,6 +9,8 @@ import org.jooq.util.jaxb.tools.MiniJAXB;
 import org.jooq.util.xml.jaxb.CheckConstraint;
 import org.jooq.util.xml.jaxb.DomainConstraint;
 import org.jooq.util.xml.jaxb.InformationSchema;
+import org.jooq.util.xml.jaxb.Parameter;
+import org.jooq.util.xml.jaxb.Routine;
 import org.jooq.util.xml.jaxb.Table;
 import org.jooq.util.xml.jaxb.TableConstraint;
 import org.jooq.util.xml.jaxb.TableConstraintType;
@@ -37,11 +40,19 @@ public final class InformationSchemaTables
     /** The key of the part that holds the element types of array columns and parameters. */
     public static final String ELEMENT_TYPES = "_element_types";
 
+    /**
+     * The key of the part that holds the functions and procedures with their parameters, ordered by specific schema and specific name, so the order in
+     * which a database lists overloads is no difference.
+     */
+    public static final String ROUTINES = "_routines";
+
     /** The key of the part that holds the triggers. */
     public static final String TRIGGERS = "_triggers";
 
     /** The key of the part that holds the synonyms. */
     public static final String SYNONYMS = "_synonyms";
+
+    private static final Comparator<String> NULLS_FIRST = Comparator.nullsFirst(Comparator.naturalOrder());
 
     private InformationSchemaTables()
     {
@@ -51,9 +62,8 @@ public final class InformationSchemaTables
      * One model per table or view, keyed {@code <schema>.<table>}, with its columns, constraints, indexes and view definition, plus {@link #SCHEMATA}
      * and a part for each other kind of object the model holds.
      *
-     * <p>What belongs to no part is left out: routines and their parameters, which no reader produces and a live export may hold, so comparing them
-     * would fail on every database with stored procedures; and check constraints, referential constraints, key and index column usages whose table or
-     * domain is not in the model. A dialect whose snapshot covers more of these has to add a part for them here first.
+     * <p>What belongs to no part is left out: check constraints, referential constraints, key and index column usages whose table or domain is not in
+     * the model. A dialect whose snapshot covers more of these has to add a part for them here first.
      *
      * <p>Check constraints are matched to their owner by schema and constraint name. A database that allows a table's check constraint and a domain's
      * check constraint of the same name in one schema (PostgreSQL does) gets both check constraints of that name in both the table's part and
@@ -115,6 +125,15 @@ public final class InformationSchemaTables
             InformationSchema elementTypes = new InformationSchema();
             elementTypes.getElementTypes().addAll(info.getElementTypes());
             result.put(ELEMENT_TYPES, elementTypes);
+        }
+        if (!info.getRoutines().isEmpty() || !info.getParameters().isEmpty()) {
+            InformationSchema routines = new InformationSchema();
+            routines.getRoutines().addAll(info.getRoutines().stream()
+                .sorted(Comparator.comparing(Routine::getSpecificSchema, NULLS_FIRST).thenComparing(Routine::getSpecificName, NULLS_FIRST)).toList());
+            routines.getParameters().addAll(info.getParameters().stream()
+                .sorted(Comparator.comparing(Parameter::getSpecificSchema, NULLS_FIRST).thenComparing(Parameter::getSpecificName, NULLS_FIRST)
+                    .thenComparingInt(Parameter::getOrdinalPosition)).toList());
+            result.put(ROUTINES, routines);
         }
         if (!info.getTriggers().isEmpty()) {
             InformationSchema triggers = new InformationSchema();

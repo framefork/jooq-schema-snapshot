@@ -3,6 +3,8 @@ package org.framefork.jooq.schema.snapshot;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.PatternSyntaxException;
 import org.junit.jupiter.api.Test;
@@ -17,6 +19,8 @@ class DumpOptionsTest
 
         assertThat(options.schemas()).isEmpty();
         assertThat(options.viewColumnHeader()).isEqualTo(ViewColumnHeader.Mode.ALWAYS);
+        assertThat(options.routines()).isEqualTo(DumpMode.SIGNATURES);
+        assertThat(options.views()).isEqualTo(DumpMode.SIGNATURES);
         assertThat(options.dialectOptions()).isEmpty();
         assertThat(options.selects("app", "orders")).isTrue();
     }
@@ -47,6 +51,40 @@ class DumpOptionsTest
         assertThat(options).hasSameHashCodeAs(DumpOptions.builder().schemas("app").excludes("app\\.x").dialectOption("mysql.stripTableOptions", "true").build());
         assertThat(options).isNotEqualTo(DumpOptions.builder().schemas("app").build());
         assertThat(options.toString()).contains("schemas=[app]", "excludes=[app\\.x]");
+    }
+
+    @Test
+    void theModesOfRoutinesAndViewsArePartOfTheValue()
+    {
+        DumpOptions options = DumpOptions.builder().routines(DumpMode.NONE).views(DumpMode.FULL).build();
+
+        assertThat(options.routines()).isEqualTo(DumpMode.NONE);
+        assertThat(options.views()).isEqualTo(DumpMode.FULL);
+        assertThat(options).isEqualTo(DumpOptions.builder().routines(DumpMode.NONE).views(DumpMode.FULL).build());
+        assertThat(options).isNotEqualTo(DumpOptions.builder().routines(DumpMode.NONE).build());
+        assertThat(options).isNotEqualTo(DumpOptions.builder().views(DumpMode.FULL).build());
+        assertThat(options.toString()).contains("routines=NONE", "views=FULL");
+        assertThat(new DumpOptions(List.of(), List.of(), List.of(), ViewColumnHeader.Mode.ALWAYS, Map.of())).as("the constructor has the defaults").isEqualTo(DumpOptions.defaults());
+    }
+
+    @Test
+    void theHeaderModeNeverGivesFullViewsAndContradictsSignatures()
+    {
+        assertThat(DumpOptions.builder().viewColumnHeader(ViewColumnHeader.Mode.NEVER).build().views()).isEqualTo(DumpMode.FULL);
+        assertThat(new DumpOptions(List.of(), List.of(), List.of(), ViewColumnHeader.Mode.NEVER, Map.of()).views()).isEqualTo(DumpMode.FULL);
+        assertThat(DumpOptions.builder().viewColumnHeader(ViewColumnHeader.Mode.NEVER).views(DumpMode.NONE).build().views()).isEqualTo(DumpMode.NONE);
+        assertThat(DumpOptions.builder().viewColumnHeader(ViewColumnHeader.Mode.WHEN_NEEDED).build().views()).isEqualTo(DumpMode.SIGNATURES);
+        assertThatThrownBy(() -> DumpOptions.builder().views(DumpMode.SIGNATURES).viewColumnHeader(ViewColumnHeader.Mode.NEVER).build())
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("Use another header mode, or the view mode full or none");
+    }
+
+    @Test
+    void readsTheModesFromTheirNamesInBuildScripts()
+    {
+        assertThat(DumpMode.values()).allSatisfy(mode -> assertThat(DumpMode.fromId(mode.id())).isEqualTo(mode));
+        assertThat(DumpMode.fromId("Signatures")).isEqualTo(DumpMode.SIGNATURES);
+        assertThatThrownBy(() -> DumpMode.fromId("false")).isInstanceOf(IllegalArgumentException.class).hasMessage("Unknown dump mode 'false'; use none, signatures or full");
     }
 
     @Test

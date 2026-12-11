@@ -29,6 +29,11 @@ import org.gradle.workers.WorkerExecutor;
 public abstract class GenerateJooqFromSnapshot extends DefaultTask
 {
 
+    public GenerateJooqFromSnapshot()
+    {
+        getRoutines().convention(AbstractJooqSnapshotDatabaseTask.DEFAULT_DUMP_MODE);
+    }
+
     @Input
     public abstract Property<String> getDialect();
 
@@ -43,6 +48,10 @@ public abstract class GenerateJooqFromSnapshot extends DefaultTask
 
     @Input
     public abstract ListProperty<String> getSchemas();
+
+    /** How much of the routines the snapshot holds, {@code dump { routines }}. With {@code none}, the generated code has none either. */
+    @Input
+    public abstract Property<String> getRoutines();
 
     @Input
     public abstract Property<String> getPackageName();
@@ -78,6 +87,7 @@ public abstract class GenerateJooqFromSnapshot extends DefaultTask
             parameters.getSnapshotFile().set(getSnapshotFile());
             parameters.getCodegenConfiguration().set(getCodegenConfiguration());
             parameters.getSchemas().set(getSchemas());
+            parameters.getRoutines().set(getRoutines());
             parameters.getPackageName().set(getPackageName());
             parameters.getJooqVersion().set(getJooqVersion());
             parameters.getJooqGroup().set(getJooqGroup());

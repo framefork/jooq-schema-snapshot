@@ -7,6 +7,8 @@ import static org.assertj.core.api.Assertions.tuple;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
+import org.framefork.jooq.schema.snapshot.DumpMode;
 import org.framefork.jooq.schema.snapshot.SchemaDumper;
 import org.framefork.jooq.schema.snapshot.SnapshotDialect;
 import org.framefork.jooq.schema.snapshot.SnapshotReader;
@@ -119,6 +121,112 @@ class CodegenConfigurationsTest
     }
 
     @Test
+    void theSnapshotModelHasTheSettingsOfTheLiveModelOnTheSnapshotDatabaseAndExcludesNothing() throws Exception
+    {
+        CodegenConfigurations configurations = configurations(null);
+        Path snapshot = dir.resolve("schema.sql");
+
+        Configuration model = configurations.snapshotModel(snapshot, List.of("app"), dir.resolve("xml"));
+
+        Database database = model.getGenerator().getDatabase();
+        assertThat(database.getName()).isEqualTo(SNAPSHOT_DATABASE);
+        assertThat(database.getProperties()).extracting(Property::getKey, Property::getValue).containsExactly(tuple("scripts", snapshot.toAbsolutePath().toString()));
+        database.setName(LIVE_DATABASE);
+        database.getProperties().clear();
+        assertThat(model).isEqualTo(configurations.liveModel(List.of("app"), null, dir.resolve("xml")));
+    }
+
+    @Test
+    void theSourcesOfViewsCanBeLeftOutOfTheGeneratedJavaWhateverTheConsumerSets() throws Exception
+    {
+        Path file = consumerFile("""
+            <configuration xmlns="http://www.jooq.org/xsd/jooq-codegen-3.21.0.xsd">
+              <generator>
+                <generate><sourcesOnViews>true</sourcesOnViews></generate>
+              </generator>
+            </configuration>
+            """);
+
+        for (CodegenConfigurations with : List.of(configurations(null), configurations(file))) {
+            CodegenConfigurations without = with.withoutViewSources();
+            assertThat(without.snapshotJava(dir.resolve("schema.sql"), List.of("app"), "com.example.jooq", dir.resolve("out")).getGenerator().getGenerate().isSourcesOnViews()).isFalse();
+            assertThat(without.liveJava(List.of("app"), null, "com.example.jooq", dir.resolve("live")).getGenerator().getGenerate().isSourcesOnViews()).isFalse();
+        }
+        assertThat(configurations(file).liveJava(List.of("app"), null, "com.example.jooq", dir.resolve("live")).getGenerator().getGenerate().isSourcesOnViews()).isTrue();
+    }
+
+    @Test
+    void theDialectOptionsReachBothLiveDatabasesAndNotTheSnapshotDatabase() throws Exception
+    {
+        Path file = consumerFile("""
+            <configuration xmlns="http://www.jooq.org/xsd/jooq-codegen-3.21.0.xsd">
+              <generator>
+                <database>
+                  <properties><property><key>test.option</key><value>theirs</value></property><property><key>other</key><value>kept</value></property></properties>
+                </database>
+              </generator>
+            </configuration>
+            """);
+        CodegenConfigurations configurations = new CodegenConfigurations(new TestDialect(), file, dir, DumpMode.SIGNATURES, Map.of("test.option", "ours"));
+
+        assertThat(configurations.liveJava(List.of("app"), null, "com.example.jooq", dir.resolve("live")).getGenerator().getDatabase().getProperties())
+            .extracting(Property::getKey, Property::getValue).containsExactly(tuple("other", "kept"), tuple("test.option", "ours"));
+        assertThat(configurations.liveModel(List.of("app"), null, dir.resolve("xml")).getGenerator().getDatabase().getProperties())
+            .extracting(Property::getKey, Property::getValue).containsExactly(tuple("test.option", "ours"));
+        assertThat(configurations.snapshotJava(dir.resolve("schema.sql"), List.of("app"), "com.example.jooq", dir.resolve("out")).getGenerator().getDatabase().getProperties())
+            .extracting(Property::getKey, Property::getValue).contains(tuple("test.option", "theirs"));
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    void theRoutineModeNoneLeavesRoutinesOutOfEveryConfiguration() throws Exception
+    {
+        Path file = consumerFile("""
+            <configuration xmlns="http://www.jooq.org/xsd/jooq-codegen-3.21.0.xsd">
+              <generator>
+                <database>
+                  <includeRoutines>true</includeRoutines>
+                  <tableValuedFunctions>true</tableValuedFunctions>
+                </database>
+              </generator>
+            </configuration>
+            """);
+
+        assertThat(databases(new CodegenConfigurations(new TestDialect(), file, dir, DumpMode.NONE, Map.of()))).allSatisfy(database -> {
+            assertThat(database.isIncludeRoutines()).isFalse();
+            assertThat(database.isTableValuedFunctionsAsTables()).isFalse();
+            assertThat(database.isTableValuedFunctions()).as("it would switch the functions back on").isNull();
+        });
+    }
+
+    @Test
+    void theConsumersOwnRoutineSettingsApplyToTheGeneratedCodeAndNotToTheModel() throws Exception
+    {
+        Path file = consumerFile("""
+            <configuration xmlns="http://www.jooq.org/xsd/jooq-codegen-3.21.0.xsd">
+              <generator>
+                <database>
+                  <includeRoutines>false</includeRoutines>
+                  <tableValuedFunctionsAsTables>false</tableValuedFunctionsAsTables>
+                </database>
+                <generate><routines>false</routines></generate>
+              </generator>
+            </configuration>
+            """);
+        CodegenConfigurations configurations = new CodegenConfigurations(new TestDialect(), file, dir, DumpMode.FULL, Map.of());
+
+        Configuration snapshot = configurations.snapshotJava(dir.resolve("schema.sql"), List.of("app"), "com.example.jooq", dir.resolve("out"));
+        Configuration live = configurations.liveJava(List.of("app"), null, "com.example.jooq", dir.resolve("live"));
+        assertThat(List.of(snapshot, live)).allSatisfy(configuration -> {
+            assertThat(configuration.getGenerator().getDatabase().isIncludeRoutines()).isFalse();
+            assertThat(configuration.getGenerator().getGenerate().isRoutines()).isFalse();
+        });
+        Configuration model = configurations.liveModel(List.of("app"), null, dir.resolve("xml"));
+        assertThat(model.getGenerator().getDatabase().isIncludeRoutines()).isTrue();
+        assertThat(model.getGenerator().getDatabase().isTableValuedFunctionsAsTables()).isTrue();
+    }
+
+    @Test
     void aGeneratorThatIsNoJavaGeneratorFails() throws Exception
     {
         Path file = consumerFile("""
@@ -132,6 +240,15 @@ class CodegenConfigurationsTest
             .hasMessageContaining("names the generator org.jooq.codegen.XMLGenerator, which is no org.jooq.codegen.JavaGenerator");
     }
 
+    private List<Database> databases(CodegenConfigurations configurations) throws Exception
+    {
+        return List.of(
+            configurations.snapshotJava(dir.resolve("schema.sql"), List.of("app"), "com.example.jooq", dir.resolve("out")).getGenerator().getDatabase(),
+            configurations.liveJava(List.of("app"), null, "com.example.jooq", dir.resolve("live")).getGenerator().getDatabase(),
+            configurations.snapshotModel(dir.resolve("schema.sql"), List.of("app"), dir.resolve("xml")).getGenerator().getDatabase(),
+            configurations.liveModel(List.of("app"), null, dir.resolve("xml")).getGenerator().getDatabase());
+    }
+
     private Path consumerFile(String content) throws Exception
     {
         return Files.writeString(dir.resolve("codegen.xml"), content);
@@ -139,10 +256,10 @@ class CodegenConfigurationsTest
 
     private CodegenConfigurations configurations(Path consumerFile)
     {
-        return new CodegenConfigurations(new TestDialect(), consumerFile, dir);
+        return new CodegenConfigurations(new TestDialect(), consumerFile, dir, DumpMode.SIGNATURES, Map.of());
     }
 
-    private static final class TestDialect implements SnapshotDialect
+    static class TestDialect implements SnapshotDialect
     {
 
         @Override

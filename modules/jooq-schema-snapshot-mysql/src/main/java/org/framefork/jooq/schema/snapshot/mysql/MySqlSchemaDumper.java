@@ -7,13 +7,16 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
 import java.util.regex.Pattern;
+import org.framefork.jooq.schema.snapshot.DumpMode;
 import org.framefork.jooq.schema.snapshot.DumpOptions;
 import org.framefork.jooq.schema.snapshot.SchemaDumper;
 import org.framefork.jooq.schema.snapshot.SnapshotFile;
@@ -24,18 +27,25 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * Dumps a live MySQL 8.4+ schema into the snapshot {@link MySqlDdlReader} reads: the {@code SHOW CREATE TABLE} of every table of the schemas, then
- * the {@code SHOW CREATE VIEW} of every view, laid out by {@link SnapshotFile}, with the object's name qualified by its schema.
+ * its functions and procedures, then the {@code SHOW CREATE VIEW} of every view, laid out by {@link SnapshotFile}, with the object's name qualified
+ * by its schema.
  *
  * <p>Each statement is normalized so it depends only on the schema: {@code AUTO_INCREMENT=n} and {@code DEFINER=…} are removed. A view's select is
  * the one {@code information_schema.VIEWS} stores, which qualifies every table with its schema, where {@code SHOW CREATE VIEW} leaves out the view's
  * own schema; jOOQ reads the former. Views get a {@link ViewColumnHeader} with the column types MySQL derived for them, as
- * {@link DumpOptions#viewColumnHeader()} says. The output is deterministic: the same schema gives the same bytes.
+ * {@link DumpOptions#viewColumnHeader()} says. With the view mode {@link DumpMode#SIGNATURES}, the default, every view gets a header, and a placeholder
+ * stands for its select, see {@link MySqlViewPlaceholder}. The output is deterministic: the same schema gives the same bytes.
+ *
+ * <p>A routine's statement is built from {@code information_schema}. With the mode {@link DumpMode#SIGNATURES}, its body is a stub that fails when the
+ * routine is called; with {@link DumpMode#FULL}, it is the routine's own, which loads as it did only in the SQL mode the routine was created with.
  *
  * <p>Dialect options: {@value #STRIP_TABLE_OPTIONS} ({@code true} or {@code false}, the default) leaves {@code ENGINE=}, {@code DEFAULT CHARSET=},
  * {@code COLLATE=} and {@code ROW_FORMAT=} out of every {@code CREATE TABLE}, for teams whose servers differ in those defaults. jOOQ's generated code
  * does not use them.
  *
- * <p>The connection needs to see every view definition of the schemas: {@code SELECT} and {@code SHOW VIEW} on them, which a root connection has.
+ * <p>The connection needs to see the tables and views of the schemas: {@code SELECT} on them, and for the view mode {@link DumpMode#FULL} {@code SHOW VIEW}.
+ * {@code EXECUTE} on the schemas lets it see their routines; the dump has none, and does not fail, when the connection sees none. The global
+ * privilege {@code SHOW_ROUTINE} lets it see their bodies, for the mode {@link DumpMode#FULL}.
  * It uses {@code java.sql} only; the caller brings the JDBC driver.
  */
 public final class MySqlSchemaDumper implements SchemaDumper
@@ -59,7 +69,7 @@ public final class MySqlSchemaDumper implements SchemaDumper
         List<DumpedObject> objects = new ArrayList<>();
         for (String schema : schemas) {
             for (DumpedObject object : objects(connection, schema)) {
-                if (options.selects(object.schema(), object.name())) {
+                if (options.selects(object.schema(), object.name()) && !(object.view() && options.views() == DumpMode.NONE)) {
                     objects.add(object);
                 }
             }
@@ -69,7 +79,9 @@ public final class MySqlSchemaDumper implements SchemaDumper
 
         List<SnapshotObject> result = new ArrayList<>();
         for (DumpedObject object : objects) {
-            if (object.view()) {
+            if (object.view() && options.views() == DumpMode.SIGNATURES) {
+                result.add(viewSignature(connection, object));
+            } else if (object.view()) {
                 String definition = viewDefinition(connection, object.schema(), object.name());
                 String statement = qualify(normalize(withViewDefinition(showCreate(connection, "VIEW", object.schema(), object.name()), definition)), object);
                 List<String> header = needsHeader(options.viewColumnHeader(), definition, tables) ? viewColumnHeader(connection, object.schema(), object.name()) : List.of();
@@ -79,6 +91,7 @@ public final class MySqlSchemaDumper implements SchemaDumper
                 result.add(SnapshotObject.table(object.schema(), object.name(), stripTableOptions ? stripTableOptions(statement) : statement));
             }
         }
+        result.addAll(MySqlRoutineDumper.dump(connection, schemas, options));
         return SnapshotFile.join(result);
     }
 
@@ -223,8 +236,8 @@ public final class MySqlSchemaDumper implements SchemaDumper
     }
 
     /**
-     * The qualified names ({@code schema.name}) of the tables and views of the schemas, the objects {@link #dump} dumps when no include or exclude
-     * pattern applies, from {@code information_schema.TABLES} only.
+     * The qualified names ({@code schema.name}) of the tables, views and routines of the schemas, the objects {@link #dump} dumps when no include or
+     * exclude pattern applies, from {@code information_schema.TABLES} and {@code ROUTINES} only. It does not depend on the dump modes.
      */
     public static SortedSet<String> objectNames(Connection connection, List<String> schemas) throws SQLException
     {
@@ -232,6 +245,23 @@ public final class MySqlSchemaDumper implements SchemaDumper
         for (String schema : schemas) {
             for (DumpedObject object : objects(connection, schema)) {
                 names.add(object.schema() + "." + object.name());
+            }
+            for (String routine : MySqlRoutineDumper.names(connection, schema)) {
+                names.add(schema + "." + routine);
+            }
+        }
+        return names;
+    }
+
+    /** The qualified names ({@code schema.name}) of the views of the schemas, from {@code information_schema.TABLES} only. */
+    static SortedSet<String> viewNames(Connection connection, List<String> schemas) throws SQLException
+    {
+        SortedSet<String> names = new TreeSet<>();
+        for (String schema : schemas) {
+            for (DumpedObject object : objects(connection, schema)) {
+                if (object.view()) {
+                    names.add(object.schema() + "." + object.name());
+                }
             }
         }
         return names;
@@ -252,16 +282,35 @@ public final class MySqlSchemaDumper implements SchemaDumper
         return result;
     }
 
+    /** The view with a header and a placeholder select. It needs no privilege to see the view's definition. */
+    private static SnapshotObject viewSignature(Connection connection, DumpedObject view) throws SQLException
+    {
+        Map<String, String> columns = viewColumns(connection, view.schema(), view.name());
+        if (columns.isEmpty()) {
+            throw new SQLException("MySQL reports no columns of the view " + view.schema() + "." + view.name());
+        }
+        String name = MySqlViewColumnHeader.quoteIdentifier(view.schema()) + "." + MySqlViewColumnHeader.quoteIdentifier(view.name());
+        return SnapshotObject.view(view.schema(), view.name(), List.copyOf(columns.values()),
+            "CREATE VIEW " + name + " AS " + MySqlViewPlaceholder.select(List.copyOf(columns.keySet())));
+    }
+
     private static List<String> viewColumnHeader(Connection connection, String schema, String view) throws SQLException
     {
-        List<String> lines = new ArrayList<>();
+        return List.copyOf(viewColumns(connection, schema, view).values());
+    }
+
+    /** The header line of each column of the view, by the column's name, in the view's column order. */
+    private static Map<String, String> viewColumns(Connection connection, String schema, String view) throws SQLException
+    {
+        Map<String, String> lines = new LinkedHashMap<>();
         try (PreparedStatement statement = connection.prepareStatement(
             "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION")) {
             statement.setString(1, schema);
             statement.setString(2, view);
             try (ResultSet rs = statement.executeQuery()) {
                 while (rs.next()) {
-                    lines.add(MySqlViewColumnHeader.line(requireValue(rs.getString(1), "COLUMN_NAME"), requireValue(rs.getString(2), "COLUMN_TYPE"),
+                    String name = requireValue(rs.getString(1), "COLUMN_NAME");
+                    lines.put(name, MySqlViewColumnHeader.line(name, requireValue(rs.getString(2), "COLUMN_TYPE"),
                         "YES".equals(rs.getString(3)), rs.getString(4), Objects.requireNonNullElse(rs.getString(5), "")));
                 }
             }

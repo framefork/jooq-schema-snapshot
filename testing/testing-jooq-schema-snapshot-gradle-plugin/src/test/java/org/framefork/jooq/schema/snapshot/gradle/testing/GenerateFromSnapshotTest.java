@@ -54,6 +54,17 @@ class GenerateFromSnapshotTest
     }
 
     @Test
+    void theClassOfAViewHoldsItsSqlOnlyWhenTheSnapshotDoes()
+    {
+        ConsumerBuild build = consumer(dir, ConsumerBuild.JOOQ_VERSION);
+        build.build("compileJava");
+        assertThat(build.read(GENERATED + "tables/CustomerTotals.java")).contains("TableField<CustomerTotalsRecord, Long> ORDERS").doesNotContain("create view", "DUAL");
+
+        build.copy("schema-0.1.0.sql", "src/main/jooq/schema.sql").build("compileJava");
+        assertThat(build.read(GENERATED + "tables/CustomerTotals.java")).contains("TableField<CustomerTotalsRecord, Long> ORDERS", "create view `customer_totals` as select `c`.`id`");
+    }
+
+    @Test
     void runsTheConsumersJooqVersionNotThePluginsCompileVersion()
     {
         // The plugin and the dialect compile against the catalog's jOOQ; the consumer is on an older patch release.

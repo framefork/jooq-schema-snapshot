@@ -38,15 +38,19 @@ class SnapshotFileTest
     {
         List<SnapshotObject> objects = new ArrayList<>();
         for (SnapshotObject.Kind kind : SnapshotObject.Kind.values()) {
+            if (kind == SnapshotObject.Kind.SCHEMA) {
+                objects.add(SnapshotObject.of(kind, "app", "app", "COMMENT ON SCHEMA app"));
+                continue;
+            }
             objects.add(SnapshotObject.of(kind, "app", "b_" + kind.name().toLowerCase(java.util.Locale.ROOT), "CREATE " + kind + " b"));
             objects.add(SnapshotObject.of(kind, "app", "a_" + kind.name().toLowerCase(java.util.Locale.ROOT), "CREATE " + kind + " a"));
         }
         Collections.shuffle(objects, new Random(7));
 
-        assertThat(SnapshotObject.Kind.values()).containsExactly(SnapshotObject.Kind.TYPE, SnapshotObject.Kind.DOMAIN, SnapshotObject.Kind.SEQUENCE,
-            SnapshotObject.Kind.TABLE, SnapshotObject.Kind.VIEW, SnapshotObject.Kind.MATERIALIZED_VIEW);
+        assertThat(SnapshotObject.Kind.values()).containsExactly(SnapshotObject.Kind.SCHEMA, SnapshotObject.Kind.TYPE, SnapshotObject.Kind.DOMAIN, SnapshotObject.Kind.SEQUENCE,
+            SnapshotObject.Kind.TABLE, SnapshotObject.Kind.FUNCTION, SnapshotObject.Kind.PROCEDURE, SnapshotObject.Kind.VIEW, SnapshotObject.Kind.MATERIALIZED_VIEW);
         assertThat(SnapshotFile.sorted(objects)).extracting(SnapshotObject::name).containsExactly(
-            "a_type", "b_type", "a_domain", "b_domain", "a_sequence", "b_sequence", "a_table", "b_table", "a_view", "b_view", "a_materialized_view", "b_materialized_view");
+            "app", "a_type", "b_type", "a_domain", "b_domain", "a_sequence", "b_sequence", "a_table", "b_table", "a_function", "b_function", "a_procedure", "b_procedure", "a_view", "b_view", "a_materialized_view", "b_materialized_view");
     }
 
     @Test
@@ -80,6 +84,23 @@ class SnapshotFileTest
             -- @column `total` int DEFAULT NULL
             CREATE VIEW `app`.`order_totals` AS select 1;
             """);
+    }
+
+    @Test
+    void theArgumentTypesInTheNameTellOverloadsApart()
+    {
+        assertThat(SnapshotFile.join(List.of(
+            SnapshotObject.of(SnapshotObject.Kind.FUNCTION, "app", "add(text)", "CREATE FUNCTION b"),
+            SnapshotObject.of(SnapshotObject.Kind.FUNCTION, "app", "add(integer)", "CREATE FUNCTION a"))))
+            .isEqualTo("CREATE FUNCTION a;\n\nCREATE FUNCTION b;\n");
+    }
+
+    @Test
+    void aSchemaIsNamedByItself()
+    {
+        assertThatThrownBy(() -> SnapshotObject.of(SnapshotObject.Kind.SCHEMA, "app", "orders", "COMMENT ON SCHEMA app"))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("orders");
     }
 
     @Test

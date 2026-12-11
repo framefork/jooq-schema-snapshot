@@ -1,7 +1,9 @@
 package org.framefork.jooq.schema.snapshot;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 
+import java.util.Objects;
 import java.util.SortedMap;
 import org.jooq.util.xml.jaxb.CheckConstraint;
 import org.jooq.util.xml.jaxb.Column;
@@ -9,7 +11,9 @@ import org.jooq.util.xml.jaxb.Domain;
 import org.jooq.util.xml.jaxb.DomainConstraint;
 import org.jooq.util.xml.jaxb.InformationSchema;
 import org.jooq.util.xml.jaxb.KeyColumnUsage;
+import org.jooq.util.xml.jaxb.Parameter;
 import org.jooq.util.xml.jaxb.ReferentialConstraint;
+import org.jooq.util.xml.jaxb.Routine;
 import org.jooq.util.xml.jaxb.Sequence;
 import org.jooq.util.xml.jaxb.Table;
 import org.jooq.util.xml.jaxb.TableConstraint;
@@ -83,6 +87,35 @@ class InformationSchemaTablesTest
         assertThat(domains.getDomainConstraints()).hasSize(1);
         assertThat(domains.getCheckConstraints()).extracting(CheckConstraint::getConstraintName).containsExactly("positive_amount_check");
         assertThat(parts.get("app.orders").getCheckConstraints()).isEmpty();
+    }
+
+    @Test
+    void theRoutinesPartListsOverloadsByTheirSpecificNameWhateverOrderTheyComeIn()
+    {
+        InformationSchema one = routines("add__1", "add__2");
+        InformationSchema other = routines("add__2", "add__1");
+
+        InformationSchema part = Objects.requireNonNull(InformationSchemaTables.byTable(other).get(InformationSchemaTables.ROUTINES));
+
+        assertThat(part.getRoutines()).extracting(Routine::getSpecificName).containsExactly("add__1", "add__2");
+        assertThat(part.getParameters()).extracting(Parameter::getSpecificName, Parameter::getOrdinalPosition)
+            .containsExactly(tuple("add__1", 1), tuple("add__1", 2), tuple("add__2", 1), tuple("add__2", 2));
+        assertThat(InformationSchemaTables.byTableXml(one)).isEqualTo(InformationSchemaTables.byTableXml(other));
+
+        other.getParameters().getFirst().setDataType("text");
+        assertThat(InformationSchemaTables.byTableXml(one)).isNotEqualTo(InformationSchemaTables.byTableXml(other));
+        assertThat(InformationSchemaTables.byTable(TestModels.orders())).doesNotContainKey(InformationSchemaTables.ROUTINES);
+    }
+
+    private static InformationSchema routines(String... specificNames)
+    {
+        InformationSchema info = TestModels.orders();
+        for (String specificName : specificNames) {
+            info.getRoutines().add(new Routine().withSpecificSchema("app").withSpecificName(specificName).withRoutineSchema("app").withRoutineName("add"));
+            info.getParameters().add(new Parameter().withSpecificSchema("app").withSpecificName(specificName).withOrdinalPosition(2).withDataType("int"));
+            info.getParameters().add(new Parameter().withSpecificSchema("app").withSpecificName(specificName).withOrdinalPosition(1).withDataType("int"));
+        }
+        return info;
     }
 
     @Test

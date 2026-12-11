@@ -19,8 +19,8 @@ CREATE TABLE `app`.`orders` (
 
 -- @column `customer_id` bigint unsigned NOT NULL DEFAULT '0'
 -- @column `orders` bigint NOT NULL DEFAULT '0'
-CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `app`.`customer_totals` AS select `c`.`id` AS `customer_id`,count(`o`.`id`) AS `orders` from (`app`.`customers` `c` left join `app`.`orders` `o` on((`o`.`customer_id` = `c`.`id`))) group by `c`.`id`;
+CREATE VIEW `app`.`customer_totals` AS select NULL AS `customer_id`, NULL AS `orders` from DUAL where false;
 
 -- @column `id` bigint unsigned NOT NULL DEFAULT '0'
 -- @column `customer_id` bigint unsigned NOT NULL
-CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `app`.`paid_orders` AS select `app`.`orders`.`id` AS `id`,`app`.`orders`.`customer_id` AS `customer_id` from `app`.`orders`;
+CREATE VIEW `app`.`paid_orders` AS select NULL AS `id`, NULL AS `customer_id` from DUAL where false;

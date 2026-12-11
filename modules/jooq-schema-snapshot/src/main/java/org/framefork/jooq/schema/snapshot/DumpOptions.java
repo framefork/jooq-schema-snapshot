@@ -23,12 +23,17 @@ public final class DumpOptions
     private final List<String> schemas;
     private final List<String> includes;
     private final List<String> excludes;
+    private final DumpMode routines;
+    private final DumpMode views;
     private final ViewColumnHeader.Mode viewColumnHeader;
     private final Map<String, String> dialectOptions;
     private final List<Pattern> includePatterns;
     private final List<Pattern> excludePatterns;
 
     /**
+     * Options with the default modes of {@link #routines()} and {@link #views()}; {@link #builder()} sets those too.
+     * With {@link ViewColumnHeader.Mode#NEVER}, the view mode is {@link DumpMode#FULL}.
+     *
      * @param schemas the schemas to dump; empty means {@link SchemaDumper#defaultSchemas}
      * @param includes regular expressions matched against the whole {@code schema.object}; empty means every object of the schemas
      * @param excludes regular expressions matched against the whole {@code schema.object}, applied after the includes, such as {@code app\.flyway_schema_history}
@@ -38,16 +43,34 @@ public final class DumpOptions
      */
     public DumpOptions(List<String> schemas, List<String> includes, List<String> excludes, ViewColumnHeader.Mode viewColumnHeader, Map<String, String> dialectOptions)
     {
+        this(schemas, includes, excludes, DumpMode.SIGNATURES, defaultViews(viewColumnHeader), viewColumnHeader, dialectOptions);
+    }
+
+    private DumpOptions(List<String> schemas, List<String> includes, List<String> excludes, DumpMode routines, DumpMode views, ViewColumnHeader.Mode viewColumnHeader,
+        Map<String, String> dialectOptions)
+    {
+        if (views == DumpMode.SIGNATURES && viewColumnHeader == ViewColumnHeader.Mode.NEVER) {
+            throw new IllegalArgumentException("The view mode signatures needs the view column headers that the header mode never leaves out."
+                + " Use another header mode, or the view mode full or none");
+        }
         this.schemas = List.copyOf(schemas);
         this.includes = List.copyOf(includes);
         this.excludes = List.copyOf(excludes);
+        this.routines = routines;
+        this.views = views;
         this.viewColumnHeader = viewColumnHeader;
         this.dialectOptions = Collections.unmodifiableMap(new LinkedHashMap<>(dialectOptions));
         this.includePatterns = this.includes.stream().map(Pattern::compile).toList();
         this.excludePatterns = this.excludes.stream().map(Pattern::compile).toList();
     }
 
-    /** Every table and view of the connection's default schemas, a header above every view, no dialect options. */
+    /** Signatures, unless the header mode keeps their column types out of the dump. */
+    private static DumpMode defaultViews(ViewColumnHeader.Mode viewColumnHeader)
+    {
+        return viewColumnHeader == ViewColumnHeader.Mode.NEVER ? DumpMode.FULL : DumpMode.SIGNATURES;
+    }
+
+    /** Every object of the connection's default schemas, routines and views as signatures, a header above every view, no dialect options. */
     public static DumpOptions defaults()
     {
         return builder().build();
@@ -76,7 +99,22 @@ public final class DumpOptions
         return excludes;
     }
 
-    /** Which views get a {@link ViewColumnHeader}. */
+    /** How much of the functions and procedures the dump holds. {@link DumpMode#SIGNATURES} by default. */
+    public DumpMode routines()
+    {
+        return routines;
+    }
+
+    /**
+     * How much of the views and materialized views the dump holds. {@link DumpMode#SIGNATURES} by default, or {@link DumpMode#FULL} with
+     * {@link ViewColumnHeader.Mode#NEVER}.
+     */
+    public DumpMode views()
+    {
+        return views;
+    }
+
+    /** Which views get a {@link ViewColumnHeader}. With the view mode {@link DumpMode#SIGNATURES}, all of them do. */
     public ViewColumnHeader.Mode viewColumnHeader()
     {
         return viewColumnHeader;
@@ -88,7 +126,13 @@ public final class DumpOptions
         return dialectOptions;
     }
 
-    /** Whether the dump takes the object: it matches one of the {@link #includes()}, or there are none, and none of the {@link #excludes()}. */
+    /**
+     * Whether the dump takes the object: it matches one of the {@link #includes()}, or there are none, and none of the {@link #excludes()}. The modes
+     * of {@link #routines()} and {@link #views()} apply on top of this. Schemas ({@link SnapshotObject.Kind#SCHEMA}) are not subject to the patterns:
+     * the dump holds the ones {@link #schemas()} names.
+     *
+     * @param object the object's bare name. A routine's name comes without argument types, so a pattern selects every overload of it or none.
+     */
     public boolean selects(String schema, String object)
     {
         String qualifiedName = schema + "." + object;
@@ -126,6 +170,8 @@ public final class DumpOptions
             && schemas.equals(that.schemas)
             && includes.equals(that.includes)
             && excludes.equals(that.excludes)
+            && routines == that.routines
+            && views == that.views
             && viewColumnHeader == that.viewColumnHeader
             && dialectOptions.equals(that.dialectOptions);
     }
@@ -133,13 +179,13 @@ public final class DumpOptions
     @Override
     public int hashCode()
     {
-        return Objects.hash(schemas, includes, excludes, viewColumnHeader, dialectOptions);
+        return Objects.hash(schemas, includes, excludes, routines, views, viewColumnHeader, dialectOptions);
     }
 
     @Override
     public String toString()
     {
-        return "DumpOptions[schemas=" + schemas + ", includes=" + includes + ", excludes=" + excludes + ", viewColumnHeader=" + viewColumnHeader
+        return "DumpOptions[schemas=" + schemas + ", includes=" + includes + ", excludes=" + excludes + ", routines=" + routines + ", views=" + views + ", viewColumnHeader=" + viewColumnHeader
             + ", dialectOptions=" + dialectOptions + "]";
     }
 
@@ -150,6 +196,8 @@ public final class DumpOptions
         private final List<String> schemas = new ArrayList<>();
         private final List<String> includes = new ArrayList<>();
         private final List<String> excludes = new ArrayList<>();
+        private DumpMode routines = DumpMode.SIGNATURES;
+        private @Nullable DumpMode views;
         private ViewColumnHeader.Mode viewColumnHeader = ViewColumnHeader.Mode.ALWAYS;
         private final Map<String, String> dialectOptions = new LinkedHashMap<>();
 
@@ -190,6 +238,18 @@ public final class DumpOptions
             return this;
         }
 
+        public Builder routines(DumpMode mode)
+        {
+            this.routines = mode;
+            return this;
+        }
+
+        public Builder views(DumpMode mode)
+        {
+            this.views = mode;
+            return this;
+        }
+
         public Builder viewColumnHeader(ViewColumnHeader.Mode mode)
         {
             this.viewColumnHeader = mode;
@@ -208,9 +268,10 @@ public final class DumpOptions
             return this;
         }
 
+        /** @throws IllegalArgumentException when the view mode {@link DumpMode#SIGNATURES} was set together with {@link ViewColumnHeader.Mode#NEVER} */
         public DumpOptions build()
         {
-            return new DumpOptions(schemas, includes, excludes, viewColumnHeader, dialectOptions);
+            return new DumpOptions(schemas, includes, excludes, routines, views != null ? views : defaultViews(viewColumnHeader), viewColumnHeader, dialectOptions);
         }
 
     }

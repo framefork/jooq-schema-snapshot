@@ -9,6 +9,7 @@ import org.gradle.api.file.DirectoryProperty;
 import org.gradle.api.provider.ListProperty;
 import org.gradle.api.provider.MapProperty;
 import org.gradle.api.provider.Property;
+import org.gradle.api.provider.Provider;
 import org.gradle.api.tasks.Classpath;
 import org.gradle.api.tasks.Input;
 import org.gradle.api.tasks.InputFiles;
@@ -27,6 +28,20 @@ import org.gradle.workers.WorkerExecutor;
 @DisableCachingByDefault(because = "Each subclass decides: the export is never cached, the verify task is cacheable with the Testcontainers source")
 public abstract class AbstractJooqSnapshotDatabaseTask extends DefaultTask
 {
+
+    static final String DEFAULT_DUMP_MODE = "signatures";
+
+    public AbstractJooqSnapshotDatabaseTask()
+    {
+        getRoutines().convention(DEFAULT_DUMP_MODE);
+        getViews().convention(defaultViews(getViewColumnHeader()));
+    }
+
+    /** The default of {@code views}: a snapshot of view signatures needs the headers that {@code never} leaves out. */
+    static Provider<String> defaultViews(Provider<String> viewColumnHeader)
+    {
+        return viewColumnHeader.map(mode -> "never".equalsIgnoreCase(mode) ? "full" : DEFAULT_DUMP_MODE).orElse(DEFAULT_DUMP_MODE);
+    }
 
     @Input
     public abstract Property<String> getDialect();
@@ -134,6 +149,12 @@ public abstract class AbstractJooqSnapshotDatabaseTask extends DefaultTask
     public abstract ListProperty<String> getExcludes();
 
     @Input
+    public abstract Property<String> getRoutines();
+
+    @Input
+    public abstract Property<String> getViews();
+
+    @Input
     public abstract Property<String> getViewColumnHeader();
 
     @Input
@@ -200,6 +221,8 @@ public abstract class AbstractJooqSnapshotDatabaseTask extends DefaultTask
         parameters.getSchemas().set(getSchemas());
         parameters.getIncludes().set(getIncludes());
         parameters.getExcludes().set(getExcludes());
+        parameters.getRoutines().set(getRoutines());
+        parameters.getViews().set(getViews());
         parameters.getViewColumnHeader().set(getViewColumnHeader());
         parameters.getDialectOptions().set(getDialectOptions());
         parameters.getProjectDirectory().set(getProjectDirectory());

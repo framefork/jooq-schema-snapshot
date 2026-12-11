@@ -3,6 +3,8 @@ package org.framefork.jooq.schema.snapshot.gradle.internal;
 import java.io.File;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
+import org.framefork.jooq.schema.snapshot.DumpMode;
 import org.framefork.jooq.schema.snapshot.SnapshotDialect;
 import org.framefork.jooq.schema.snapshot.SnapshotDialects;
 import org.framefork.jooq.schema.snapshot.SnapshotException;
@@ -32,7 +34,7 @@ final class SnapshotGeneration
         Path snapshot = parameters.getSnapshotFile().get().getAsFile().toPath();
         File codegenConfiguration = parameters.getCodegenConfiguration().getAsFile().getOrNull();
         CodegenConfigurations configurations = new CodegenConfigurations(dialect, codegenConfiguration != null ? codegenConfiguration.toPath() : null,
-            parameters.getBasedir().get().getAsFile().toPath());
+            parameters.getBasedir().get().getAsFile().toPath(), DumpMode.fromId(parameters.getRoutines().get()), Map.of());
 
         // Read once up front: a reader error then names the snapshot's file and line without jOOQ's wrapping, and the warnings reach Gradle's log
         // even though the generator logs only warnings of its own.

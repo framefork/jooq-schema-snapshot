@@ -15,7 +15,7 @@ jOOQ generates its classes from a schema, and it has two ways to do that without
 
 Generating from a live database on every build needs Docker or a database server for every compile, which is what the two options above exist to avoid.
 
-This library takes a third way. A dialect's dumper writes the schema as plain, canonical SQL, as the database itself prints it: one schema-qualified statement per table and view, in a stable order. That file is small enough to review, and a new column is a one-line diff. The dialect's reader turns exactly that SQL into jOOQ's information_schema model, following the rules jOOQ applies when it reads the live database, so the generated code is the same as jOOQ would generate from the database itself. A drift check proves that on every build that can start the database.
+This library takes a third way. A dialect's dumper writes the schema as plain, canonical SQL, as the database itself prints it: one schema-qualified statement per table, view, function and procedure, in a stable order. That file is small enough to review, and a new column is a one-line diff. The dialect's reader turns exactly that SQL into jOOQ's information_schema model, following the rules jOOQ applies when it reads the live database, so the generated code is the same as jOOQ would generate from the database itself. A drift check proves that on every build that can start the database.
 
 ## How it works
 
@@ -29,7 +29,7 @@ The core module defines the pieces every dialect shares:
 | Piece | What it is |
 | --- | --- |
 | `SnapshotDialect` | The SPI of one dialect, found with `ServiceLoader` (`SnapshotDialects.find("…")`): its dumper, its reader, and the jOOQ `Database` classes that pair with it. |
-| `SchemaDumper`, `DumpOptions` | Dumps a live schema into the snapshot through any JDBC connection: which schemas, include and exclude patterns, the view header mode, dialect-specific switches. |
+| `SchemaDumper`, `DumpOptions` | Dumps a live schema into the snapshot through any JDBC connection: which schemas, include and exclude patterns, the dump modes, the view header mode, dialect-specific switches. |
 | `SnapshotReader` | Reads the snapshot into jOOQ's information_schema model, and splits it into statements to name changed objects. |
 | `SnapshotFile`, `ViewColumnHeader` | The file layout and the view column header, the same for every dialect. |
 | `SnapshotXMLDatabase` | The base of every dialect's jOOQ `Database`: reads the files of its `scripts` property with the dialect's reader. |
@@ -45,10 +45,10 @@ The core module defines the pieces every dialect shares:
 
 Limits of the MySQL reader:
 
-- It reads the dumper's canonical form only: normalized `SHOW CREATE` output, one table element per line. Plain `mysqldump` output is not supported.
+- It reads the dumper's canonical form only: normalized `SHOW CREATE` output, one table element per line, and the dumper's own form of a routine. Plain `mysqldump` output is not supported.
 - A column type outside the list above (`set`, `year`, `blob`, the spatial types) fails with the file and line.
-- A view needs a view column header, unless it is a plain projection of one table that is in the snapshot.
-- Routines, triggers and events are not dumped or read.
+- A view needs a view column header, unless the snapshot holds its SQL and it is a plain projection of one table that is in the snapshot.
+- A function or procedure is in the snapshot as its signature, see [Functions and procedures](#functions-and-procedures). Triggers and events are not in it; jOOQ generates nothing from them.
 
 The full rule list, and what each rule copies from MySQL or from jOOQ's `MySQLDatabase`, is in [docs/mysql-reader-rules.md](docs/mysql-reader-rules.md).
 
@@ -167,10 +167,10 @@ A build without Docker runs `./gradlew build -x test`: `check` then leaves `veri
 
 The snapshot is always SQL. Each dialect defines what its statements look like; the core defines how they are laid out, so every snapshot has the same shape:
 
-- objects grouped by kind in load order: types, domains, sequences, tables, views, then materialized views (MySQL has only tables and views). Within a kind the order is by name, not by dependency, as in a `mysqldump` file: load a MySQL snapshot with `SET FOREIGN_KEY_CHECKS = 0`, and a view that selects from a view later in the file does not load in file order;
+- objects grouped by kind in load order: schemas, types, domains, sequences, tables, functions, procedures, views, then materialized views. Within a kind the order is by name, not by dependency, as in a `mysqldump` file: load a MySQL snapshot with `SET FOREIGN_KEY_CHECKS = 0`, and a view that selects from a view later in the file does not load in file order. MySQL leaves the schema out of some function calls in a view, so load a view of a snapshot with the view mode `full` with its own schema as the current database;
 - within each kind, ordered by schema and then by name, in Unicode code point order, so the order depends on no database collation (a view over another view is ordered by name only);
 - every object name qualified with its schema, so each statement stands alone in a diff and one file holds any number of schemas;
-- each statement ends with `;`, objects are separated by one blank line, and the file ends with a line break.
+- each statement ends with `;` (a routine with its body stands in a `DELIMITER` block), objects are separated by one blank line, and the file ends with a line break.
 
 The dumper normalizes what would otherwise depend on the data or on who created an object, for example an auto-increment counter or a view's definer. The same schema always gives the same bytes, which is what lets the stale-snapshot check compare the committed file byte for byte.
 
@@ -181,18 +181,63 @@ No SQL dialect states a view's column types in `CREATE VIEW`: the database deriv
 ```sql
 -- @column `id` bigint unsigned NOT NULL
 -- @column `total` decimal(12,2) DEFAULT NULL
-CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `app`.`order_totals` AS select …;
+CREATE VIEW `app`.`order_totals` AS select NULL AS `id`, NULL AS `total` from DUAL where false;
 ```
 
 The marker `-- @column ` is the same for every dialect; the payload after it is the dialect's own column-definition syntax. Because the header is a plain comment, the file stays valid SQL that any client loads unchanged.
 
-The dumper's view header mode decides which views get a header:
+With the view mode `signatures`, the default, every view gets a header. With `full`, the view header mode decides which ones do:
 
 | Mode | Header above |
 | --- | --- |
 | `always` (default) | every view |
 | `when-needed` | only views whose column types the reader cannot derive from the select alone, which keeps the file shorter |
 | `never` | no view; the reader then fails on a view it cannot type |
+
+### Views
+
+By default the snapshot holds only the signature of a view: its column header, and a placeholder that returns no rows in place of its SQL. A change to the SQL then makes the snapshot stale only if the columns change. The view mode decides how much of the views the snapshot holds:
+
+| Mode | The snapshot holds | Generated view classes |
+| --- | --- | --- |
+| `none` | no views | none |
+| `signatures` (default) | the columns, with a placeholder select | without the view's SQL |
+| `full` | the columns and the SQL | with the view's SQL, as jOOQ generates them from the database |
+
+The header mode `never` contradicts `signatures`. If you set only the header mode, the view mode is `full`; if you set both, the dump fails.
+
+### Functions and procedures
+
+jOOQ generates a class from a routine's name, parameters, return type and comment. It does not read the body. So by default the snapshot holds only the signature, and a change to a body does not make the snapshot stale. A body that fails takes the place of the real one, so nobody takes a database loaded from the snapshot for a working one:
+
+```sql
+CREATE FUNCTION `app`.`discount`(
+  `rate` decimal(5,2),
+  `days` int unsigned
+) RETURNS decimal(12,4)
+    COMMENT 'the discount of a late order'
+    NO SQL
+RETURN (SELECT 1 UNION ALL SELECT 2);
+
+CREATE PROCEDURE `app`.`close_order`(
+  IN `order_id` bigint unsigned
+)
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'The jOOQ schema snapshot holds only the signature of this procedure';
+```
+
+The routine mode decides how much of the functions and procedures the snapshot holds:
+
+| Mode | The snapshot holds | Generated routine classes |
+| --- | --- | --- |
+| `none` | no routines | none |
+| `signatures` (default) | the signatures, with a body that fails | yes, the same as with `full` |
+| `full` | the signatures with their characteristics and bodies | yes |
+
+Limits of `full` on MySQL:
+
+- The snapshot does not hold the SQL mode of a routine. A body that depends on one, such as `ANSI_QUOTES`, may not load, or may load with another meaning.
+- CRLF line ends in a body become LF, also inside string literals.
+- A routine in another language than SQL, such as JavaScript on MySQL 9, fails the dump. Leave it out with `excludes`, or use `signatures`.
 
 ## Dumping a schema
 
@@ -203,6 +248,8 @@ SchemaDumper dumper = SnapshotDialects.find("mysql").dumper(); // or new MySqlSc
 DumpOptions options = DumpOptions.builder()
     .schemas("app", "app_reporting")             // none: the connection's current database
     .excludes("app\\.flyway_schema_history")      // regular expressions on "schema.object", after the includes
+    .routines(DumpMode.FULL)
+    .views(DumpMode.FULL)
     .viewColumnHeader(ViewColumnHeader.Mode.WHEN_NEEDED)
     .dialectOption(MySqlSchemaDumper.STRIP_TABLE_OPTIONS, "true")
     .build();
@@ -214,9 +261,11 @@ try (Connection connection = DriverManager.getConnection(url, user, password)) {
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `schemas` | the connection's current database | The schemas to dump. |
-| `includes` | every table and view | Regular expressions matched against the whole `schema.object`. |
+| `includes` | every table, view and routine | Regular expressions matched against the whole `schema.object`. |
 | `excludes` | none | Applied after the includes. |
-| `viewColumnHeader` | `ALWAYS` | Which views get a view column header, see above. |
+| `routines` | `SIGNATURES` | How much of the functions and procedures to dump, see [Functions and procedures](#functions-and-procedures). |
+| `views` | `SIGNATURES`; `FULL` with the header mode `NEVER` | How much of the views to dump, see [Views](#views). |
+| `viewColumnHeader` | `ALWAYS` | Which views get a view column header with the view mode `FULL`, see above. |
 | `mysql.stripTableOptions` | `false` | Leaves `ENGINE=`, `DEFAULT CHARSET=`, `COLLATE=` and `ROW_FORMAT=` out of every `CREATE TABLE`, for teams whose servers differ in those defaults. The table comment stays. jOOQ's generated code does not use them. An unknown dialect option fails. |
 
 With the Gradle plugin, the same options go into `jooqSchemaSnapshot { }`, and `exportJooqSnapshot` and `verifyJooqSnapshot` both dump with them, so the verify task's dump compares byte for byte with the committed file:
@@ -227,17 +276,24 @@ jooqSchemaSnapshot {
     dump {
         includes = listOf("app\\..*", "app_reporting\\.report_.*")
         excludes = listOf("app\\.flyway_schema_history")
-        viewColumnHeader = "when-needed" // always | when-needed | never
+        routines = "full" // none | signatures (the default) | full
+        views = "full" // none | signatures (the default) | full
+        viewColumnHeader = "when-needed" // always | when-needed | never; for the view mode full
         dialectOptions.put("mysql.stripTableOptions", "true")
     }
 }
 ```
 
-A dump that holds no table and no view fails, because an empty snapshot would generate an empty jOOQ schema without complaint.
+A dump that holds no objects fails, because an empty snapshot would generate an empty jOOQ schema without complaint.
 
 The file is written through a sibling `.<name>.partial` file and moved over the target once complete, so a failed dump leaves the old snapshot as it was.
 
-The MySQL connection needs to see every view definition of the dumped schemas: `SELECT` and `SHOW VIEW` on them. A root connection to a throwaway container has both; for an existing database, a read-only user with those two privileges is enough.
+A root connection to a throwaway container sees everything the dump needs. For an existing MySQL database, a user that cannot change data is enough, with these privileges on the dumped schemas:
+
+- `SELECT`, for the tables and the columns of views;
+- `SHOW VIEW`, only for the view mode `full`;
+- `EXECUTE`, for the functions and procedures. If MySQL shows the user none of them, the dump has no routines, and nothing fails;
+- `SHOW_ROUTINE`, a global privilege, only for the routine mode `full`. If MySQL hides a body from the user, the dump fails.
 
 ## Database source
 
@@ -253,7 +309,7 @@ The MySQL connection needs to see every view definition of the dumped schemas: `
 | `env`, `command`, `labels` | empty; the label `framefork.jooq-schema-snapshot=<task name>` is always set | `command` replaces the image's command, such as server flags. |
 | `startupTimeout` | Testcontainers' default | |
 
-The dumper connects as the privileged user (MySQL: root, with the container's password), because the application user may not see every view definition.
+The dumper connects as the privileged user (MySQL: root, with the container's password), because the application user may not see every object.
 
 **JDBC** (`database { jdbc { } }`): an existing database by URL, such as a local development database or a CI service container. It needs neither Docker nor Testcontainers: the plugin adds no Testcontainers to the worker classpath for this source and never loads it.
 
@@ -277,10 +333,10 @@ jooqSchemaSnapshot {
 | --- | --- | --- |
 | `url` | none, required | |
 | `username`, `password` | none | Pass the password from an environment variable or a Gradle property, never as a literal: a literal lands in the configuration cache. |
-| `privilegedUsername`, `privilegedPassword` | `username`, `password` | The dumper's user, which must see every view definition (MySQL: `SELECT` and `SHOW VIEW` on the dumped schemas). |
+| `privilegedUsername`, `privilegedPassword` | `username`, `password` | The dumper's user, which must see every object to dump (MySQL: `SELECT` and `EXECUTE` on the dumped schemas, and more for a full dump, see [Dumping a schema](#dumping-a-schema)). |
 | `allowMigrations` | `false` | With migrations configured, the tasks fail unless this is `true`, because the migrations would change whatever database the URL points at. |
 
-With no migrations the tasks only read, so a read-only user is enough. `verifyJooqSnapshot` is never cached and never up to date with this source: the database's state is no task input. The dump of a long-lived database can hold objects no migration creates; `dump { excludes }` keeps them out of the snapshot.
+With no migrations the tasks only read, so a user with the privileges above is enough. `verifyJooqSnapshot` is never cached and never up to date with this source: the database's state is no task input. The dump of a long-lived database can hold objects no migration creates; `dump { excludes }` keeps them out of the snapshot.
 
 ## Migrations (optional)
 
@@ -345,7 +401,7 @@ jooqSchemaSnapshot {
       </forcedTypes>
     </database>
     <generate>
-      <routines>false</routines>
+      <pojos>true</pojos>
     </generate>
   </generator>
 </configuration>
@@ -359,12 +415,14 @@ What the plugin sets on top of the file:
 | `<database><name>` | the dialect's snapshot `Database`, with `scripts` set to the snapshot | jOOQ's live `Database` (`MySQLDatabase`) | same |
 | `<jdbc>` | removed | the source database | same |
 | `<database><schemata>` | `schemas`, when the file names neither schemata nor an input schema | same, or the dumped schemas | the dumped schemas |
-| includes, excludes | the file's | the file's, plus the objects the dump's patterns left out | only the dumped objects |
+| `<database><properties>` | the file's | the file's, plus `dump { dialectOptions }` | `dump { dialectOptions }` |
+| includes, excludes | the file's | the file's, plus the objects the dump's options left out | only the dumped objects |
+| routines | the file's; none with `dump { routines = "none" }` | same | all; none with `dump { routines = "none" }` |
 | forced types, strategy, `<generate>` | the file's | the file's | none: unsigned types kept, nothing forced |
 | `<target>` | `packageName`, `outputDirectory`, `clean = true` | under `reader-check/java/live` | a temporary directory |
 | `<logging>`, `<onError>` | `WARN` and `FAIL`, unless the file sets them | same | same |
 
-The snapshot holds tables and views only. Set `<routines>false</routines>` (or exclude the routines) when the database has stored procedures, or the drift check finds their classes on the live side only.
+To generate no classes of functions and procedures, set `<routines>false</routines>`. They then stay in the snapshot; `dump { routines = "none" }` keeps them out of it too.
 
 The top-level properties override the file: `packageName` (default `<project group>.jooq`), `outputDirectory` (default `build/generated-sources/jooq`), `schemas`, and `sourceSet` (default `main`), which compiles the generated code and whose `compileClasspath` gives `jooqVersion` and `jooqGroup`.
 
@@ -383,7 +441,7 @@ tasks.named<Checkstyle>("checkstyleMain") {
 
 | Task | Does | Docker | Cached |
 | --- | --- | --- | --- |
-| `generateJooqFromSnapshot` | Runs jOOQ's `JavaGenerator` on the dialect's snapshot `Database` over the committed snapshot. Its output is a source directory of `sourceSet`, so `compileJava` runs it. | no | yes, relocatable: the inputs are the snapshot, the codegen file, `dialect`, `schemas`, `packageName`, the jOOQ version and the worker classpath |
+| `generateJooqFromSnapshot` | Runs jOOQ's `JavaGenerator` on the dialect's snapshot `Database` over the committed snapshot. Its output is a source directory of `sourceSet`, so `compileJava` runs it. | no | yes, relocatable: the inputs are the snapshot, the codegen file, `dialect`, `schemas`, `packageName`, `dump { routines }`, the jOOQ version and the worker classpath |
 | `exportJooqSnapshot` | Opens the database source, runs the migrations, dumps with the `dump { }` options, and writes the snapshot through a `.<name>.partial` file moved over it, so a failed run leaves the old snapshot. | Testcontainers source only | never, and never up to date |
 | `verifyJooqSnapshot` | The drift check, below. | Testcontainers source only | with the Testcontainers source; never with the JDBC source |
 
@@ -413,7 +471,7 @@ The plugin creates three configurations: `jooqSchemaSnapshotTooling` for what yo
    and commit src/main/jooq/schema.sql. The expected file is build/jooq-schema-snapshot/schema.sql.
    ```
 
-2. **Reader drift, model.** The reader's model of the fresh dump differs from jOOQ's model of the live database, part by part (a table or view, or the schemata).
+2. **Reader drift, model.** The reader's model of the fresh dump differs from jOOQ's model of the live database, part by part (a table or view, the routines, or the schemata). A dialect can have jOOQ export both models with `XMLGenerator` instead, when that export loses something the reader's model has. When the snapshot holds only the signatures of views, both reader checks leave the views' SQL out.
 3. **Reader drift, Java.** The Java generated from the fresh dump through the snapshot `Database` differs from the Java jOOQ generates from the live database, both with your full generator configuration. This is what the application compiles, so it covers your forced types and naming as well.
 
 The two reader checks report together as "The reader rules have drifted". Exporting again does not fix that: a jOOQ or database upgrade, or a schema construct the reader does not know, changed what jOOQ reads, and the reader has to follow. Both sides are kept for a look and for a bug report:
@@ -524,6 +582,13 @@ Supported versions: Java 21+, jOOQ 3.21 (the open-source edition, `org.jooq`), M
 A consumer with dependency locking pins the library's worker artifacts (the core and the dialect) in its `gradle.lockfile`, so an upgrade of the plugin, or the switch from a SNAPSHOT to a release, changes the lockfile too: run the build with `--write-locks` and commit the lockfile with the version bump.
 
 The library's own version starts at 0.x: the SPI and the per-dialect SQL forms may still change once the second dialect exists. The snapshot file format, including the view header marker, is a contract between the dumper and the reader of the same version. After a change to it, export the snapshot once again.
+
+### Upgrading from 0.1.0
+
+- **Views are in the snapshot without their SQL.** If the database has views, `verifyJooqSnapshot` reports the snapshot as stale and names them. Export it once. The generated view classes then no longer hold the SQL. Until the export, the generated code stays the same. To keep the SQL, set `dump { views = "full" }`.
+- **Functions and procedures are in the snapshot.** If the database has any that the dump's user can see, `verifyJooqSnapshot` reports the snapshot as stale. Export it once. jOOQ then generates their classes, unless your generator configuration leaves routines out. To keep them out of the snapshot, set `dump { routines = "none" }`.
+- **Some generated code changes**, to what jOOQ generates from the live database. The enum class of a column with a comment gets that comment. An invisible auto-increment column is no identity, and an invisible generated column is no generated column.
+- **`SnapshotObject.Kind` has new constants**: `SCHEMA`, `FUNCTION` and `PROCEDURE`. A `switch` expression over it without a `default` needs branches for them.
 
 ## Adding a dialect
 

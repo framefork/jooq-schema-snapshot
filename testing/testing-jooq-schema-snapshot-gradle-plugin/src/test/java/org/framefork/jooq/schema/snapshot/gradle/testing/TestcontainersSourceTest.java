@@ -132,9 +132,54 @@ class TestcontainersSourceTest
 
         BuildResult result = build.buildAndFail("exportJooqSnapshot");
 
-        assertThat(result.getOutput()).contains("The dump of the container " + ConsumerBuild.MYSQL_IMAGE + " holds no table and no view in the schemas [test]",
+        assertThat(result.getOutput()).contains("The dump of the container " + ConsumerBuild.MYSQL_IMAGE + " holds no objects in the schemas [test]",
             "Configure jooqSchemaSnapshot { migrations { } } that create the schema");
         assertThat(build.exists("src/main/jooq/schema.sql")).isFalse();
+    }
+
+    @Test
+    void routinesVerifyInEveryModeAndWhateverTheGeneratorConfigurationSaysOfThem()
+    {
+        ConsumerBuild build = routineConsumer();
+
+        // Signatures, with the routine classes generated.
+        build.build("exportJooqSnapshot");
+        assertThat(build.read("src/main/jooq/schema.sql")).contains("CREATE FUNCTION `app`.`discount`(\n  `rate` decimal(5,2)\n)", "CREATE PROCEDURE `app`.`close_order`(")
+            .doesNotContain("rate * 2", "closing");
+        build.build("verifyJooqSnapshot", "compileJava");
+        assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/routines/Discount.java")).isTrue();
+        assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/routines/CloseOrder.java")).isTrue();
+
+        // The same snapshot with <routines>false</routines>, so without the classes.
+        build.copy("codegen.xml", "src/main/jooq/codegen.xml");
+        build.build("verifyJooqSnapshot", "compileJava");
+        assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/routines")).isFalse();
+    }
+
+    @Test
+    void theRoutineModeNoneKeepsRoutinesOutOfTheSnapshotAndTheGeneratedCode()
+    {
+        ConsumerBuild build = routineConsumer();
+        build.write("build.gradle.kts", build.read("build.gradle.kts").replace("dump {", "dump {\n                        routines = \"none\""));
+
+        build.build("exportJooqSnapshot");
+        assertThat(build.read("src/main/jooq/schema.sql")).doesNotContain("CREATE FUNCTION", "CREATE PROCEDURE").contains("CREATE TABLE `app`.`discount`");
+        build.build("verifyJooqSnapshot", "compileJava");
+
+        assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/routines")).isFalse();
+        // A table that shares its name with a routine stays.
+        assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/tables/Discount.java")).isTrue();
+    }
+
+    @Test
+    void theRoutineModeFullVerifiesToo()
+    {
+        ConsumerBuild build = routineConsumer();
+        build.write("build.gradle.kts", build.read("build.gradle.kts").replace("dump {", "dump {\n                        routines = \"full\""));
+
+        build.build("exportJooqSnapshot");
+        assertThat(build.read("src/main/jooq/schema.sql")).contains("DELIMITER ;;\n", "rate * 2", "'closing;'").doesNotContain("DEFINER=");
+        build.build("verifyJooqSnapshot");
     }
 
     @Test
@@ -167,6 +212,127 @@ class TestcontainersSourceTest
             "com/example/jooq/enums/OrdersStatus.java",
             "Written in build/jooq-schema-snapshot/reader-check/: java/reader, java/live");
         assertThat(result.getOutput()).doesNotContain("  model: ", "does not match the schema the migrations produce");
+    }
+
+    @Test
+    void aDialectThatComparesExportedModelsVerifiesWhateverItsReadersModelHolds()
+    {
+        ConsumerBuild build = driftConsumer("mysql-exported-model");
+
+        BuildResult result = build.build("verifyJooqSnapshot");
+
+        assertThat(result.getOutput()).contains("the committed snapshot matches the schema the migrations produce, and the reader reads it as jOOQ reads the database");
+    }
+
+    @Test
+    void aDifferenceBetweenTheExportedModelsFailsTheVerification()
+    {
+        ConsumerBuild build = driftConsumer("mysql-exported-model-drift");
+
+        BuildResult result = build.buildAndFail("verifyJooqSnapshot");
+
+        assertThat(result.getOutput()).contains(
+            "The reader rules have drifted. The mysql-exported-model-drift snapshot reader reads the dumped schema differently from how jOOQ reads the live database.",
+            "  model: app.orders\n");
+        assertThat(build.read("build/jooq-schema-snapshot/reader-check/model/live/app.orders.xml")).contains("one row per order");
+        assertThat(build.read("build/jooq-schema-snapshot/reader-check/model/reader/app.orders.xml")).doesNotContain("one row per order");
+    }
+
+    @Test
+    void viewsThatTheSnapshotHoldsWithoutTheirSqlAreComparedWithoutItUnlessTheModeIsFull()
+    {
+        ConsumerBuild build = driftConsumer("mysql-view-signatures");
+
+        BuildResult signatures = build.build("verifyJooqSnapshot");
+        assertThat(signatures.getOutput()).contains("the committed snapshot matches the schema the migrations produce, and the reader reads it as jOOQ reads the database");
+
+        build.write("build.gradle.kts", build.read("build.gradle.kts").replace("dump {", "dump {\n                        views = \"full\""));
+        BuildResult full = build.buildAndFail("verifyJooqSnapshot");
+        assertThat(full.getOutput()).contains("The reader rules have drifted.", "  model: app.customer_totals, app.paid_orders\n",
+            "  generated Java: com/example/jooq/tables/CustomerTotals.java, com/example/jooq/tables/PaidOrders.java\n");
+    }
+
+    @Test
+    void viewsVerifyInEveryModeAndASnapshotOfAnotherModeIsStale()
+    {
+        ConsumerBuild build = flywayConsumer("mysql", "");
+        String script = build.read("build.gradle.kts");
+
+        build.write("build.gradle.kts", script.replace("dump {", "dump {\n                        views = \"none\""));
+        BuildResult none = build.buildAndFail("verifyJooqSnapshot");
+        assertThat(none.getOutput()).contains("  not produced any more: app.customer_totals, app.paid_orders\n").doesNotContain("The reader rules have drifted");
+        build.build("exportJooqSnapshot");
+        assertThat(build.read("src/main/jooq/schema.sql")).doesNotContain("VIEW");
+        build.build("verifyJooqSnapshot", "compileJava");
+        assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/tables/PaidOrders.java")).isFalse();
+
+        // The header mode never gives the view mode full. The reader types the plain projection; the other view needs a header.
+        build.write("build.gradle.kts", script.replace("excludes = listOf(", "viewColumnHeader = \"never\"\n                        excludes = listOf(\"app\\\\.customer_totals\", "));
+        build.build("exportJooqSnapshot");
+        assertThat(build.read("src/main/jooq/schema.sql")).contains("VIEW `app`.`paid_orders` AS select `app`.`orders`.`id` AS `id`").doesNotContain("-- @column");
+        build.build("verifyJooqSnapshot");
+
+        build.write("build.gradle.kts", script.replace("dump {", "dump {\n                        views = \"full\""));
+        build.build("exportJooqSnapshot");
+        assertThat(build.read("src/main/jooq/schema.sql")).isEqualTo(build.copy("schema-0.1.0.sql", "expected.sql").read("expected.sql"));
+        build.build("verifyJooqSnapshot");
+    }
+
+    @Test
+    void theSnapshotOfRelease010IsStaleAndTheMessageNamesItsViews()
+    {
+        ConsumerBuild build = flywayConsumer("mysql", "").copy("schema-0.1.0.sql", "src/main/jooq/schema.sql");
+
+        BuildResult result = build.buildAndFail("verifyJooqSnapshot");
+
+        assertThat(result.getOutput()).contains(
+            "The committed jOOQ schema snapshot does not match the schema the migrations produce.",
+            "  changed: app.customer_totals, app.paid_orders\n",
+            "Run:  ./gradlew :exportJooqSnapshot\n").doesNotContain("The reader rules have drifted");
+        build.build("exportJooqSnapshot", "verifyJooqSnapshot");
+    }
+
+    @Test
+    void aChangedColumnOfAViewWithoutItsSqlFailsTheVerification()
+    {
+        BuildResult result = driftConsumer("mysql-view-signatures-drift").buildAndFail("verifyJooqSnapshot");
+
+        assertThat(result.getOutput()).contains("The reader rules have drifted.", "  model: app.customer_totals\n",
+            "  generated Java: com/example/jooq/tables/CustomerTotals.java");
+        assertThat(result.getOutput()).doesNotContain("PaidOrders.java, ", "app.paid_orders\n");
+    }
+
+    @Test
+    void viewsThatTheSnapshotHoldsWithTheirSqlAreComparedWithIt()
+    {
+        // The view mode is the default, signatures, which this dialect's dumper does not follow.
+        BuildResult result = driftConsumer("mysql-view-full-drift").buildAndFail("verifyJooqSnapshot");
+
+        assertThat(result.getOutput()).contains("The reader rules have drifted.", "  model: app.customer_totals, app.paid_orders\n",
+            "  generated Java: com/example/jooq/tables/CustomerTotals.java, com/example/jooq/tables/PaidOrders.java\n");
+    }
+
+    /** A consumer whose migrations create a function and a procedure, and whose generator configuration leaves them to jOOQ's default. */
+    private ConsumerBuild routineConsumer()
+    {
+        ConsumerBuild build = flywayConsumer("mysql", "");
+        // MySQL lets a user without SUPER create a function while binary logging is on only with this flag.
+        build.write("build.gradle.kts", build.read("build.gradle.kts").replace("databaseName = \"app\"", "databaseName = \"app\"\n            command = listOf(\"--log-bin-trust-function-creators=1\")"));
+        build.write("src/main/jooq/codegen.xml", build.read("src/main/jooq/codegen.xml").replace("<routines>false</routines>", ""));
+        return build.write("src/main/resources/db/migration/V2__routines.sql", """
+            CREATE TABLE discount (
+              rate decimal(5,2) NOT NULL
+            );
+
+            CREATE FUNCTION discount(rate decimal(5,2)) RETURNS decimal(12,4) DETERMINISTIC RETURN rate * 2;
+
+            DELIMITER //
+            CREATE PROCEDURE close_order(IN order_id bigint unsigned, OUT note varchar(20))
+            BEGIN
+              SET note = 'closing;';
+            END//
+            DELIMITER ;
+            """);
     }
 
     /** A dialect from the consumer's own tooling: no default coordinates, so the build adds the dialect, the driver, Testcontainers and Flyway. */

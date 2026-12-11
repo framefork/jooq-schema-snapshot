@@ -84,10 +84,17 @@ public final class MySqlSnapshotDialect implements SnapshotDialect
         MySqlLiveComments.restoreWhitespace(liveModel, connection);
     }
 
-    /** From {@code information_schema.TABLES}, without reading any definition, see {@link MySqlSchemaDumper#objectNames}. */
+    /** From {@code information_schema.TABLES} and {@code ROUTINES}, without reading any definition, see {@link MySqlSchemaDumper#objectNames}. */
     @Override
     public SortedSet<String> objectNames(Connection connection, List<String> schemas) throws SQLException
     {
         return MySqlSchemaDumper.objectNames(connection, schemas);
+    }
+
+    /** From {@code information_schema.TABLES}. */
+    @Override
+    public SortedSet<String> viewNames(Connection connection, List<String> schemas) throws SQLException
+    {
+        return MySqlSchemaDumper.viewNames(connection, schemas);
     }
 }
