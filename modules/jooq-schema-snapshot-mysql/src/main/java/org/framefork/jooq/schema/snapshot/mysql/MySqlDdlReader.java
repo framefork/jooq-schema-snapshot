@@ -698,10 +698,10 @@ public final class MySqlDdlReader
         }
     }
 
-    /** information_schema stores expressions with {@code \'} where SHOW CREATE writes {@code '}. */
+    /** information_schema reports an expression with a backslash in front of every {@code '} and {@code \} that SHOW CREATE prints. */
     private static String informationSchemaExpression(String expression)
     {
-        return expression.replace("'", "\\'");
+        return expression.replace("\\", "\\\\").replace("'", "\\'");
     }
 
     private static ForeignKeyRule rule(String action)

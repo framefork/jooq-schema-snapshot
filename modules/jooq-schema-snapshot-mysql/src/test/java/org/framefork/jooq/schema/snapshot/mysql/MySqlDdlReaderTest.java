@@ -167,6 +167,24 @@ class MySqlDdlReaderTest
     }
 
     @Test
+    void expressionsHaveTheirBackslashesAndQuotesEscaped() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `a` varchar(20) DEFAULT (concat(_utf8mb4'x\\\\y',_utf8mb4'it\\'s')),
+              `b` int GENERATED ALWAYS AS (regexp_like(`a`,_utf8mb4'^\\\\d+$')) VIRTUAL,
+              CONSTRAINT `c` CHECK ((`a` <> _utf8mb4'x\\ny'))
+            ) ENGINE=InnoDB;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(column(info, "a").getColumnDefault()).isEqualTo("concat(_utf8mb4\\'x\\\\\\\\y\\',_utf8mb4\\'it\\\\\\'s\\')");
+        assertThat(column(info, "b").getGenerationExpression()).isEqualTo("regexp_like(`a`,_utf8mb4\\'^\\\\\\\\d+$\\')");
+        assertThat(info.getCheckConstraints()).singleElement().satisfies(check -> assertThat(check.getCheckClause()).isEqualTo("(`a` <> _utf8mb4\\'x\\\\ny\\')"));
+    }
+
+    @Test
     void commentsAreReadAsInformationSchemaReportsThemAndEmptyWhereThereIsNone() throws IOException
     {
         write("s.t.sql", """

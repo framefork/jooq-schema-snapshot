@@ -55,7 +55,10 @@ CREATE TABLE `app`.`events` (
   `open` bit(1) NOT NULL DEFAULT b'1',
   `name_length` int GENERATED ALWAYS AS (char_length(`name`)) STORED INVISIBLE,
   `name_lower` varchar(50) GENERATED ALWAYS AS (lower(`name`)) VIRTUAL INVISIBLE,
-  PRIMARY KEY (`seq`)
+  `name_digits` int GENERATED ALWAYS AS (regexp_like(`name`, '^\\d+''$')) VIRTUAL,
+  `path` varchar(20) DEFAULT (replace('a\\b', 'b', '\n')),
+  PRIMARY KEY (`seq`),
+  CONSTRAINT `events_name_digits` CHECK (regexp_like(`name`, '^\\D*''?$'))
 ) ENGINE=InnoDB;
 
 CREATE TABLE `app`.`sites` (
