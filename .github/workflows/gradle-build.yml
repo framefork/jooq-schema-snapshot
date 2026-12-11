@@ -31,13 +31,31 @@ jobs:
           java-version: |
             ${{ matrix.jdk }}
             25
-          cache: gradle
+
+      - name: Cache the Gradle distribution
+        uses: actions/cache@v6
+        with:
+          path: ~/.gradle/wrapper/dists
+          key: gradle-wrapper-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}
+
+      # GitHub never changes a saved cache, so each job kind has its own: in a shared one, the job that saves first decides what is in it.
+      # A changed key starts from the newest earlier cache. Pull requests read master's caches, and only a job that passed saves one.
+      # Without Gradle's build cache: a build that skips tasks downloads less, and would save an incomplete cache.
+      # The second path is the Gradle home of the consumer builds in the TestKit suite.
+      - name: Cache the downloaded dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            testing/testing-jooq-schema-snapshot-gradle-plugin/build/testkit/caches/modules-2
+          key: gradle-dependencies-build-${{ hashFiles('gradle/libs.versions.toml', '**/*.gradle.kts', '**/*.lockfile') }}
+          restore-keys: gradle-dependencies-build-
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          # basic: the MIT-licensed caching on the GitHub Actions cache; the default 'enhanced' loads a proprietary component under Gradle's Terms of Use
-          cache-provider: basic
+          # external: the cache steps above do the caching; the default 'enhanced' loads a proprietary component under Gradle's Terms of Use
+          cache-provider: external
           add-job-summary-as-pr-comment: on-failure
 
       - name: Gradle toolchains info
@@ -73,13 +91,27 @@ jobs:
           distribution: 'temurin'
           # >= 21: the org.framefork.build plugin artifact requires a JVM 21+ runtime to resolve on the buildscript classpath.
           java-version: 25
-          cache: gradle
+
+      - name: Cache the Gradle distribution
+        uses: actions/cache@v6
+        with:
+          path: ~/.gradle/wrapper/dists
+          key: gradle-wrapper-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}
+
+      # Only downloaded files: the job still resolves every version anew. The comment in the job above says how the caches work.
+      - name: Cache the downloaded dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+          key: gradle-dependencies-lockfiles-${{ hashFiles('gradle/libs.versions.toml', '**/*.gradle.kts', '**/*.lockfile') }}
+          restore-keys: gradle-dependencies-lockfiles-
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          # basic: the MIT-licensed caching on the GitHub Actions cache; the default 'enhanced' loads a proprietary component under Gradle's Terms of Use
-          cache-provider: basic
+          # external: the cache steps above do the caching; the default 'enhanced' loads a proprietary component under Gradle's Terms of Use
+          cache-provider: external
 
       # strict locking already fails normal builds when a declared version is bumped above the lock; this job
       # catches the silent remainder (declared-lower-than-locked, removed-but-still-locked) by regenerating and diffing.
