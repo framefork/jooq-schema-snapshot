@@ -40,11 +40,25 @@ class MySqlSchemaDumperTest
     }
 
     @Test
+    void aViewKeepsItsColumnListWhateverItsColumnsAreNamed()
+    {
+        assertThat(MySqlSchemaDumper.withViewDefinition(
+            "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `s`.`v` (`a AS b`,`c`) AS select `x`.`id` AS `id` from `x`",
+            "select `x`.`id` AS `id` from `s`.`x`"))
+            .isEqualTo("CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `s`.`v` (`a AS b`,`c`) AS select `x`.`id` AS `id` from `s`.`x`");
+    }
+
+    @Test
     void theObjectNameGetsItsSchema()
     {
         assertThat(MySqlSchemaDumper.qualify("CREATE TABLE `t` (\n  `t` int NOT NULL\n) ENGINE=InnoDB", new MySqlSchemaDumper.DumpedObject("app-main", "t", false)))
             .isEqualTo("CREATE TABLE `app-main`.`t` (\n  `t` int NOT NULL\n) ENGINE=InnoDB");
         assertThat(MySqlSchemaDumper.qualify("CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select `x`.`v` AS `v` from `s`.`x`", new MySqlSchemaDumper.DumpedObject("s", "v", true)))
+            .isEqualTo("CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` AS select `x`.`v` AS `v` from `s`.`x`");
+        assertThat(MySqlSchemaDumper.qualify("CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` (`a`) AS select `x`.`v` AS `v` from `s`.`x`", new MySqlSchemaDumper.DumpedObject("s", "v", true)))
+            .isEqualTo("CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` (`a`) AS select `x`.`v` AS `v` from `s`.`x`");
+        // SHOW CREATE VIEW qualifies the name of a view outside the connection's current database.
+        assertThat(MySqlSchemaDumper.qualify("CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` AS select `x`.`v` AS `v` from `s`.`x`", new MySqlSchemaDumper.DumpedObject("s", "v", true)))
             .isEqualTo("CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` AS select `x`.`v` AS `v` from `s`.`x`");
     }
 

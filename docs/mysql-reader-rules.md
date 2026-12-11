@@ -29,21 +29,21 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 ## Columns
 
 - `NOT NULL` makes a column not nullable; anything else is nullable.
-- `AUTO_INCREMENT` is an identity column, generated `BY DEFAULT`.
+- `AUTO_INCREMENT` is an identity column, generated `BY DEFAULT`, unless the column is `INVISIBLE`: `MySQLDatabase` reads no identity of an invisible column. MySQL's generated invisible primary key `my_row_id` is one.
 - Defaults are stored as `information_schema.COLUMNS.COLUMN_DEFAULT` stores them:
   - a quoted literal is its value, unquoted, for numbers too (`DEFAULT '0'` is `0`);
   - `DEFAULT NULL` and no default are no default;
   - `CURRENT_TIMESTAMP(n)` and bit literals (`b'0'`) are kept verbatim;
   - an expression default `(json_object(_utf8mb4'a',json_array()))` is the text inside the parentheses, with every `'` escaped as `\'`.
-- A generated column keeps its expression, escaped the same way, and its `VIRTUAL` or `STORED`.
+- A generated column keeps its expression, escaped the same way, and its `VIRTUAL` or `STORED`. An `INVISIBLE` one is an ordinary column: `MySQLDatabase` does not read it as generated.
 - A column's `COMMENT '…'` is its comment; a column without one has the empty comment, as live.
 - Table and column comments are kept verbatim, leading and trailing spaces included, in a table, in a view column that inherits its table column's comment, and in a view column header. `MySQLDatabase` reads them that way and the generated Java keeps the spaces. jOOQ's `MiniJAXB.unmarshal` trims every string it reads back from `XMLGenerator`'s XML (`StringAdapter` calls `String.trim()`), so the drift check puts the spaces back into its live model from `information_schema` (`MySqlLiveComments`) before it compares.
-- `CHARACTER SET`, `COLLATE`, `ON UPDATE`, `INVISIBLE` and `ZEROFILL` are read past; jOOQ does not use them.
+- `CHARACTER SET`, `COLLATE`, `ON UPDATE` and `ZEROFILL` are read past; jOOQ does not use them.
 
 ## Enums
 
 - An ENUM column's `data_type` is its full type, `enum('A','B')`, and its user type is `<schema>.<table>_<column>`, the name `MySQLDatabase` gives the generated enum.
-- jOOQ's information_schema format has no element for enum literals and the open-source `XMLDatabase` declares no enums, so `MySqlSnapshotDatabase` declares one enum per such column, parsing the literals from the data type the way `MySQLDatabase` does.
+- jOOQ's information_schema format has no element for enum literals and the open-source `XMLDatabase` declares no enums, so `MySqlSnapshotDatabase` declares one enum per such column, parsing the literals from the data type the way `MySQLDatabase` does. The enum takes the comment of its column.
 - jOOQ's `XMLGenerator` export of a live database loses the literals; `MySqlEnumColumns` puts them back from `information_schema.COLUMNS` before the drift check compares the two models.
 
 ## Keys and constraints
@@ -65,7 +65,8 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 ## Views
 
 - A view's definition is `` create view `<name>` as <select> ``, the select as `information_schema.VIEWS` stores it, which qualifies every table with its schema. `SHOW CREATE VIEW` leaves out the view's own schema, so the dumper puts the `information_schema.VIEWS` text after `AS`.
-- A view's column types are not in its DDL. The reader takes them from the view column header when there is one, and fails when the header's column names differ from the select's top-level aliases.
+- A view's column types are not in its DDL. The reader takes them from the view column header when there is one, and fails when the header's column names differ from the view's.
+- A view's column names are the ones in its column list (`` CREATE VIEW `app`.`v` (`x`,`y`) AS … ``), else the top-level aliases of its select. MySQL stores the column list apart from the select, so it is not in the view's definition.
 - Without a header, a plain projection of one table (`` select `app`.`orders`.`id` AS `id`, … from `app`.`orders` ``) takes the types of its table's columns, which must be among the files read. Three MySQL quirks apply: a view column over an `AUTO_INCREMENT` column reports `DEFAULT 0` and is no identity, a view column over a generated column is no generated column, and a view column reports the comment of the table column it selects.
 - Any other view without a header fails, and the message names the header lines to add and the `information_schema.COLUMNS` query that gives them.
 - The header payload is MySQL's own column definition, built from `information_schema.COLUMNS` (`COLUMN_TYPE`, `IS_NULLABLE`, `COLUMN_DEFAULT`, `COLUMN_COMMENT`), so the reader reads it with the same column parser as a table's columns.

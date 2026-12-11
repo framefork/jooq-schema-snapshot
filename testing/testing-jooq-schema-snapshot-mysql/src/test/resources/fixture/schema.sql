@@ -18,7 +18,7 @@ CREATE TABLE `app`.`customers` (
 CREATE TABLE `app`.`orders` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `customer_id` bigint unsigned NOT NULL,
-  `status` enum('NEW','PAID','SHIPPED','CANCELLED') NOT NULL DEFAULT 'NEW',
+  `status` enum('NEW','PAID','SHIPPED','CANCELLED') NOT NULL DEFAULT 'NEW' COMMENT 'how far the order''s delivery is ',
   `express` tinyint(1) NOT NULL DEFAULT '0',
   `note` varchar(200) DEFAULT NULL COMMENT ' free text, it''s optional',
   `created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
@@ -48,9 +48,21 @@ CREATE TABLE `app`.`flyway_schema_history` (
   PRIMARY KEY (`installed_rank`)
 ) ENGINE=InnoDB;
 
+CREATE TABLE `app`.`events` (
+  `seq` bigint unsigned NOT NULL AUTO_INCREMENT INVISIBLE,
+  `name` varchar(50) NOT NULL,
+  `name_length` int GENERATED ALWAYS AS (char_length(`name`)) STORED INVISIBLE,
+  `name_lower` varchar(50) GENERATED ALWAYS AS (lower(`name`)) VIRTUAL INVISIBLE,
+  PRIMARY KEY (`seq`)
+) ENGINE=InnoDB;
+
+CREATE VIEW `app`.`event_names` AS SELECT `app`.`events`.`seq` AS `seq`, `app`.`events`.`name` AS `name`, `app`.`events`.`name_length` AS `name_length` FROM `app`.`events`;
+
 CREATE VIEW `app`.`active_orders` AS SELECT `app`.`orders`.`id` AS `id`, `app`.`orders`.`status` AS `status`, `app`.`orders`.`express` AS `express`, `app`.`orders`.`note` AS `note` FROM `app`.`orders`;
 
 CREATE VIEW `app`.`item_lines` AS SELECT `app`.`order_items`.`id` AS `id`, `app`.`order_items`.`sku` AS `sku`, `app`.`order_items`.`total` AS `total` FROM `app`.`order_items`;
+
+CREATE VIEW `app`.`item_prices` (`item`, `price`) AS SELECT `app`.`order_items`.`id`, `app`.`order_items`.`unit_price` FROM `app`.`order_items`;
 
 CREATE VIEW `app`.`order_totals` AS SELECT `o`.`id` AS `order_id`, count(`i`.`id`) AS `items`, sum(`i`.`total`) AS `total`, cast(`o`.`created_at` AS date) AS `ordered_on`
 FROM `app`.`orders` `o` LEFT JOIN `app`.`order_items` `i` ON `i`.`order_id` = `o`.`id` GROUP BY `o`.`id`;
@@ -61,3 +73,18 @@ CREATE TABLE `app_reporting`.`daily_sales` (
   `orders` smallint unsigned NOT NULL DEFAULT '0',
   PRIMARY KEY (`day`)
 ) ENGINE=InnoDB;
+
+CREATE VIEW `app_reporting`.`busy_days` AS SELECT `app_reporting`.`daily_sales`.`day` AS `day`, `app_reporting`.`daily_sales`.`orders` AS `orders` FROM `app_reporting`.`daily_sales`;
+
+CREATE VIEW `app_reporting`.`monthly_sales` AS SELECT extract(YEAR_MONTH FROM `day`) AS `month`, sum(`amount`) AS `amount` FROM `app_reporting`.`daily_sales` GROUP BY extract(YEAR_MONTH FROM `day`);
+
+CREATE VIEW `app_reporting`.`sales_totals` (`days`, `amount`) AS SELECT count(0), sum(`amount`) FROM `app_reporting`.`daily_sales`;
+
+-- MySQL gives a table without a primary key the invisible AUTO_INCREMENT column my_row_id.
+SET SESSION sql_generate_invisible_primary_key = ON;
+
+CREATE TABLE `app_reporting`.`notes` (
+  `note` varchar(100) NOT NULL
+) ENGINE=InnoDB;
+
+SET SESSION sql_generate_invisible_primary_key = OFF;
