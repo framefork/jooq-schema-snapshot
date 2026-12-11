@@ -15,7 +15,7 @@ jOOQ generates its classes from a schema, and it has two ways to do that without
 
 Generating from a live database on every build needs Docker or a database server for every compile, which is what the two options above exist to avoid.
 
-This library takes a third way. A dialect's dumper writes the schema as plain, canonical SQL, as the database itself prints it: one schema-qualified statement per table, view, function and procedure, in a stable order. That file is small enough to review, and a new column is a one-line diff. The dialect's reader turns exactly that SQL into jOOQ's information_schema model, following the rules jOOQ applies when it reads the live database, so the generated code is the same as jOOQ would generate from the database itself. A drift check proves that on every build that can start the database.
+This library takes a third way. A dialect's dumper writes the schema as plain, canonical SQL in the database's own dialect: one schema-qualified statement per table, view, function and procedure, in a stable order. That file is small enough to review, and a new column is a one-line diff. The dialect's reader turns exactly that SQL into jOOQ's information_schema model, following the rules jOOQ applies when it reads the live database, so the generated code is the same as jOOQ would generate from the database itself. A drift check proves that on every build that can start the database.
 
 ## How it works
 
@@ -205,6 +205,8 @@ By default the snapshot holds only the signature of a view: its column header, a
 | `full` | the columns and the SQL | with the view's SQL, as jOOQ generates them from the database |
 
 The header mode `never` contradicts `signatures`. If you set only the header mode, the view mode is `full`; if you set both, the dump fails.
+
+With `none`, the drift check cannot compare a function or procedure that has the name of a view: jOOQ's exclude patterns leave out both, and `verifyJooqSnapshot` reports the routine as drift. Use another view mode then, or leave the routine out too, with `excludes`.
 
 ### Functions and procedures
 
@@ -607,7 +609,7 @@ The library's own version starts at 0.x: the SPI and the per-dialect SQL forms m
 
 ### Upgrading from 0.1.0
 
-- **Views are in the snapshot without their SQL.** If the database has views, `verifyJooqSnapshot` reports the snapshot as stale and names them. Export it once. The generated view classes then no longer hold the SQL. Until the export, the generated code stays the same. To keep the SQL, set `dump { views = "full" }`.
+- **Views are in the snapshot without their SQL.** If the database has views, `verifyJooqSnapshot` reports the snapshot as stale and names them. Export it once. The generated view classes then no longer hold the SQL. Until the export, the generated code stays the same. To keep the SQL, set `dump { views = "full" }`, or `.views(DumpMode.FULL)` on the `DumpOptions` builder of the Java API.
 - **The header mode `when-needed` writes more headers**, above views whose column types the reader could get wrong without one, such as a `UNION` or a view with a `bit` column. Export the snapshot once.
 - **Functions and procedures are in the snapshot.** If the database has any that the dump's user can see, `verifyJooqSnapshot` reports the snapshot as stale. Export it once. jOOQ then generates their classes, unless your generator configuration leaves routines out. To keep them out of the snapshot, set `dump { routines = "none" }`.
 - **Some generated code changes**, to what jOOQ generates from the live database. The enum class of a column with a comment gets that comment. An invisible auto-increment column is no identity, and an invisible generated column is no generated column.

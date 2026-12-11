@@ -290,7 +290,9 @@ public final class MySqlSchemaDumper implements SchemaDumper
     {
         Map<String, String> columns = viewColumns(connection, view.schema(), view.name());
         if (columns.isEmpty()) {
-            throw new SQLException("MySQL reports no columns of the view " + view.schema() + "." + view.name());
+            throw new SQLException("MySQL reports no columns of the view " + view.schema() + "." + view.name()
+                + ". The view may use a table or column that does not exist, or the user may have no SELECT privilege on it."
+                + " Fix the view or grant the privilege, leave the view out with the dump's excludes, or leave out all views with the view mode none");
         }
         String name = MySqlViewColumnHeader.quoteIdentifier(view.schema()) + "." + MySqlViewColumnHeader.quoteIdentifier(view.name());
         return SnapshotObject.view(view.schema(), view.name(), List.copyOf(columns.values()),

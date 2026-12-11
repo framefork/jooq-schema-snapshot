@@ -83,13 +83,17 @@ class MySqlDdlReaderTest
 
             -- @column `id` binary(0) DEFAULT NULL
             CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`w` AS select NULL AS `id` from DUAL;
+
+            -- @column `id` binary(0) DEFAULT NULL
+            -- @column `total` binary(0) DEFAULT NULL
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`x` AS select NULL AS `id`,NULL AS `total` from DUAL  where false;
             """);
 
         InformationSchema info = read();
 
-        assertThat(info.getTables()).extracting(table -> table.getTableName() + " " + table.getTableType()).containsExactly("v VIEW", "w VIEW");
-        assertThat(info.getColumns()).extracting(Column::getColumnName).containsExactly("id", "a`b, ", "id");
-        assertThat(info.getViews()).extracting(View::getTableName).as("the views with a definition").containsExactly("w");
+        assertThat(info.getTables()).extracting(table -> table.getTableName() + " " + table.getTableType()).containsExactly("v VIEW", "w VIEW", "x VIEW");
+        assertThat(info.getColumns()).extracting(Column::getColumnName).containsExactly("id", "a`b, ", "id", "id", "total");
+        assertThat(info.getViews()).extracting(View::getTableName).as("the views with a definition").containsExactly("w", "x");
     }
 
     @Test
