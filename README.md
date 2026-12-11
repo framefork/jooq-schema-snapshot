@@ -71,7 +71,7 @@ pluginManagement {
 // build.gradle.kts
 plugins {
     `java-library`
-    id("org.framefork.jooq-schema-snapshot") version "0.1.0"
+    id("org.framefork.jooq-schema-snapshot") version "0.2.0"
 }
 
 repositories {
@@ -80,40 +80,6 @@ repositories {
 
 dependencies {
     api("org.jooq:jooq:3.21.10") // the jOOQ the generated code compiles against; the plugin generates with the same version
-}
-```
-
-### Trying a local build
-
-`./gradlew publishToMavenLocal` installs the snapshot version from `gradle.properties` into `~/.m2`. To use it from a consumer, add `mavenLocal()` with a content filter, so nothing else resolves from `~/.m2`. The plugin marker, the artifact Gradle resolves the plugin id through, has its own group, `org.framefork.jooq-schema-snapshot`, so a filter on `org.framefork` alone misses it:
-
-```kotlin
-// settings.gradle.kts
-pluginManagement {
-    repositories {
-        mavenLocal {
-            content {
-                includeModule("org.framefork", "jooq-schema-snapshot-gradle-plugin")
-                includeModule("org.framefork.jooq-schema-snapshot", "org.framefork.jooq-schema-snapshot.gradle.plugin") // the plugin marker
-            }
-        }
-        mavenCentral()
-        gradlePluginPortal()
-    }
-}
-```
-
-The workers resolve the core and the dialect from the project's repositories, so those need `mavenLocal()` as well:
-
-```kotlin
-repositories {
-    mavenLocal {
-        content {
-            includeModule("org.framefork", "jooq-schema-snapshot")
-            includeModule("org.framefork", "jooq-schema-snapshot-mysql")
-        }
-    }
-    mavenCentral()
 }
 ```
 
@@ -129,6 +95,11 @@ A MySQL schema created by Flyway migrations, the most common setup:
 jooqSchemaSnapshot {
     dialect = "mysql"
     packageName = "com.example.app.jooq"
+    database {
+        testcontainers {
+            databaseName = "app" // the schema name in the snapshot and in the generated code
+        }
+    }
     migrations {
         flyway {
             locations.from(layout.projectDirectory.dir("src/main/resources/db/migration"))
@@ -166,16 +137,30 @@ A build without Docker runs `./gradlew build -x test`: `check` then leaves `veri
 
 ## The snapshot file
 
-The snapshot is always SQL. Each dialect defines what its statements look like; the core defines how they are laid out, so every snapshot has the same shape:
+The Gradle plugin keeps the snapshot in `src/main/jooq/schema.sql`, unless `snapshotFile` names another file. It is always SQL. Each dialect defines what its statements look like; the core defines how they are laid out, so every snapshot has the same shape:
 
-- objects grouped by kind in load order: schemas, types, domains, sequences, tables, functions, procedures, views, then materialized views. Within a kind the order is by name, not by dependency, as in a `mysqldump` file: load a MySQL snapshot with `SET FOREIGN_KEY_CHECKS = 0`, and a view that selects from a view later in the file does not load in file order. MySQL leaves the schema out of some function calls in a view, so load a view of a snapshot with the view mode `full` with its own schema as the current database;
-- within each kind, ordered by schema and then by name, in Unicode code point order, so the order depends on no database collation (a view over another view is ordered by name only);
+- objects grouped by kind in load order: schemas, types, domains, sequences, tables, functions, procedures, views, then materialized views;
+- within each kind, ordered by schema and then by name, in Unicode code point order, so the order depends on no database collation. It does not follow dependencies, see [Loading a snapshot into MySQL](#loading-a-snapshot-into-mysql);
 - every object name qualified with its schema, so each statement stands alone in a diff and one file holds any number of schemas;
 - each statement ends with `;` (a routine with its body stands in a `DELIMITER` block), objects are separated by one blank line, and the file ends with a line break.
 
 The dumper normalizes what would otherwise depend on the data or on who created an object, for example an auto-increment counter or a view's definer. The same schema always gives the same bytes, which is what lets the stale-snapshot check compare the committed file byte for byte.
 
-### The view column header
+### Views
+
+By default the snapshot holds only the signature of a view: its [column header](#the-view-column-header), and a placeholder that returns no rows in place of its SQL. A change to the SQL then makes the snapshot stale only if the columns change. The view mode decides how much of the views the snapshot holds:
+
+| Mode | The snapshot holds | Generated view classes |
+| --- | --- | --- |
+| `none` | no views | none |
+| `signatures` (default) | the columns, with a placeholder select | without the view's SQL |
+| `full` | the columns and the SQL | with the view's SQL, as jOOQ generates them from the database |
+
+Use `full` if changes to the SQL of a view should show in the snapshot's diff, or if your code reads the SQL from the generated classes. To keep the views in the snapshot but generate no classes of them, set `generateViews = false` next to `dump { }`.
+
+With `none`, or with `generateViews = false`, the drift check cannot compare a function or procedure that has the name of a view: jOOQ's exclude patterns leave out both. With `none`, `verifyJooqSnapshot` reports the routine as drift. Use another view mode then, or leave the routine out too, with `excludes`. With `generateViews = false`, it skips the routine in the comparison of the generated Java.
+
+#### The view column header
 
 No SQL dialect states a view's column types in `CREATE VIEW`: the database derives them from the select. So the dumper writes them above the view, one comment line per column, in the view's column order:
 
@@ -195,19 +180,7 @@ With the view mode `signatures`, the default, every view gets a header. With `fu
 | `when-needed` | only views whose column types the reader cannot derive from the select alone, which keeps the file shorter |
 | `never` | no view; the reader then [cannot type](#views-without-column-types) some of them |
 
-### Views
-
-By default the snapshot holds only the signature of a view: its column header, and a placeholder that returns no rows in place of its SQL. A change to the SQL then makes the snapshot stale only if the columns change. The view mode decides how much of the views the snapshot holds:
-
-| Mode | The snapshot holds | Generated view classes |
-| --- | --- | --- |
-| `none` | no views | none |
-| `signatures` (default) | the columns, with a placeholder select | without the view's SQL |
-| `full` | the columns and the SQL | with the view's SQL, as jOOQ generates them from the database |
-
 The header mode `never` contradicts `signatures`. If you set only the header mode, the view mode is `full`; if you set both, the dump fails.
-
-With `none`, or with `generateViews = false`, the drift check cannot compare a function or procedure that has the name of a view: jOOQ's exclude patterns leave out both. With `none`, `verifyJooqSnapshot` reports the routine as drift. Use another view mode then, or leave the routine out too, with `excludes`. With `generateViews = false`, it skips the routine in the comparison of the generated Java.
 
 #### Views without column types
 
@@ -252,11 +225,21 @@ The routine mode decides how much of the functions and procedures the snapshot h
 | `signatures` (default) | the signatures, with a body that fails | yes, the same as with `full` |
 | `full` | the signatures with their characteristics and bodies | yes |
 
+To keep the signatures in the snapshot but generate no classes, leave the routines out in your [generator configuration](#generator-configuration).
+
 Limits of `full` on MySQL:
 
 - The snapshot does not hold the SQL mode of a routine. A body that depends on one, such as `ANSI_QUOTES`, may not load, or may load with another meaning.
 - CRLF line ends in a body become LF, also inside string literals.
 - A routine in another language than SQL, such as JavaScript on MySQL 9, fails the dump. Leave it out with `excludes`, or use `signatures`.
+
+### Loading a snapshot into MySQL
+
+A snapshot is meant for the code generator, but MySQL can load it, with these limits:
+
+- Set `FOREIGN_KEY_CHECKS = 0` first, because a table can refer to one later in the file.
+- A view that selects from a view later in the file does not load in file order.
+- With the view mode `full`, load a view with its own schema as the current database: MySQL leaves the schema out of some function calls in a view.
 
 ### A mysqldump file as the snapshot
 
@@ -285,7 +268,6 @@ The schema of a table:
 - **A dump of one database:** you do nothing. mysqldump names the database in a comment at the top of the file (`-- Host: …    Database: app`). A dump with `--skip-comments` or `--compact` has no such comment. Then set `schemas = listOf("app")`, or dump with `--databases app`.
 - **A dump of several databases** (`--databases app reporting`, `--all-databases`): you do nothing. The file has a `USE` for each database. MySQL's own databases are left out.
 - **Dumps joined by hand into one file:** you do nothing if each part still has its comment or its `USE`. Otherwise, write a `USE app;` line above each part.
-
 - **A dump of a database with another name than in the generated code:** set the dump's name as the input schema and the other one as jOOQ's `outputSchema`, in your [generator configuration](#generator-configuration). Leave `schemas` unset.
 
   ```xml
@@ -362,7 +344,7 @@ try (Connection connection = DriverManager.getConnection(url, user, password)) {
 | `excludes` | none | Applied after the includes. |
 | `routines` | `SIGNATURES` | How much of the functions and procedures to dump, see [Functions and procedures](#functions-and-procedures). |
 | `views` | `SIGNATURES`; `FULL` with the header mode `NEVER` | How much of the views to dump, see [Views](#views). |
-| `viewColumnHeader` | `ALWAYS` | Which views get a view column header with the view mode `FULL`, see above. |
+| `viewColumnHeader` | `ALWAYS` | Which views get a view column header with the view mode `FULL`, see [The view column header](#the-view-column-header). |
 | `mysql.stripTableOptions` | `false` | Leaves `ENGINE=`, `DEFAULT CHARSET=`, `COLLATE=` and `ROW_FORMAT=` out of every `CREATE TABLE`, for teams whose servers differ in those defaults. The table comment stays, and so does a character set that decides the length of text columns: `ucs2`, `utf16`, `utf16le` or `utf32`. jOOQ's generated code does not use the rest. An unknown dialect option fails. |
 
 With the Gradle plugin, the same options go into `jooqSchemaSnapshot { }`, and `exportJooqSnapshot` and `verifyJooqSnapshot` both dump with them, so the verify task's dump compares byte for byte with the committed file:
@@ -402,7 +384,7 @@ A root connection to a throwaway container sees everything the dump needs. For a
 | --- | --- | --- |
 | `image` | the dialect's image, `mysql:8.4` | Pin a patch tag or a digest: the tag is part of the cache key, so a floating tag lets a cached verify result go stale. A prebuilt image with the schema in it works too. |
 | `tmpfs` | `true` | Mounts the data directory on tmpfs. |
-| `databaseName`, `username`, `password` | Testcontainers' defaults (`test`) | A prebuilt image needs the ones baked into it. |
+| `databaseName`, `username`, `password` | Testcontainers' defaults (`test`) | `databaseName` is also the schema name in the snapshot and in the generated code. A prebuilt image needs the values baked into it. |
 | `env`, `command`, `labels` | empty; the label `framefork.jooq-schema-snapshot=<task name>` is always set | `command` replaces the image's command, such as server flags. |
 | `startupTimeout` | Testcontainers' default | |
 
@@ -470,6 +452,19 @@ dependencies {
 - **Flyway locations from Spring Boot**: see [below](#flyway-locations-from-a-spring-boot-configuration-file).
 - **SQL scripts**: run when there is at least one script. Files, and the `.sql` files directly in the given directories, run ordered by file name, each file as one JDBC `execute`. MySQL connections allow several statements per file.
 - **Custom**: runs when `runnerClass` is set. A class implementing `org.framefork.jooq.schema.snapshot.migration.MigrationRunner` with a public no-arg constructor, from the `jooqSchemaSnapshotTooling` configuration. It gets the JDBC URL and credentials of the application user, the `schemas`, the project directory and its `properties`. A Liquibase runner, or the application's own migration code, plugs in here. Its `properties` are task inputs as strings only: a file they name, such as a changelog, is no input, so a change to it does not make a cached `verifyJooqSnapshot` run again.
+- **Functions and triggers on MySQL**: a migration with `CREATE FUNCTION` or `CREATE TRIGGER` fails in the default container with `You do not have the SUPER privilege and binary logging is enabled`. Run the migrations as root:
+
+  ```kotlin
+  jooqSchemaSnapshot {
+      database {
+          testcontainers {
+              username = "root"
+          }
+      }
+  }
+  ```
+
+  MySQL refuses a function without `DETERMINISTIC`, `NO SQL` or `READS SQL DATA` even from root. If your migrations have one, set `command = listOf("--log-bin-trust-function-creators=1")` there instead.
 
 The worker classpath follows the build's versions through `jooqSchemaSnapshotTooling`: the plugin adds Flyway, SnakeYAML, the JDBC driver and Testcontainers at versions it is tested with, but only as preferred versions, so a platform wins:
 
@@ -562,7 +557,7 @@ tasks.named<Checkstyle>("checkstyleMain") {
 | Task | Does | Docker | Cached |
 | --- | --- | --- | --- |
 | `generateJooqFromSnapshot` | Runs jOOQ's `JavaGenerator` on the dialect's snapshot `Database` over the committed snapshot. Its output is a source directory of `sourceSet`, so `compileJava` runs it. | no | yes, relocatable: the inputs are the snapshot, the codegen file, `dialect`, `schemas`, `packageName`, `generateViews`, `dump { routines }`, the jOOQ version and the worker classpath |
-| `exportJooqSnapshot` | Opens the database source, runs the migrations, dumps with the `dump { }` options, and writes the snapshot through a `.<name>.partial` file moved over it, so a failed run leaves the old snapshot. | Testcontainers source only | never, and never up to date |
+| `exportJooqSnapshot` | Opens the database source, runs the migrations, dumps with the `dump { }` options, and writes the snapshot. | Testcontainers source only | never, and never up to date |
 | `verifyJooqSnapshot` | The drift check, below. | Testcontainers source only | with the Testcontainers source; never with the JDBC source |
 
 `check` depends on `verifyJooqSnapshot`, unless `verify { addToCheck = false }`, or the build excludes `test` (`-x test`) while `verify { skipWhenTestExcluded }` is on, the default. All three tasks work with the configuration cache.
@@ -576,6 +571,18 @@ tasks.named<Checkstyle>("checkstyleMain") {
 | `exportCommand` | `./gradlew <path of exportJooqSnapshot>`, prefixed with `cd <directory> && ` when the Gradle root project is below the directory that holds the repository's `.git` | Quoted in the stale-snapshot message, so it runs from the repository root. |
 
 The plugin creates three configurations: `jooqSchemaSnapshotTooling` for what you add, and the resolvable worker classpaths `jooqSchemaSnapshotGenerateClasspath` and `jooqSchemaSnapshotDatabaseClasspath`. For the `mysql` dialect the plugin adds `org.framefork:jooq-schema-snapshot-mysql` at its own version, `jooq-codegen` at the detected version, the MySQL JDBC driver, and Testcontainers' MySQL module and Flyway only when the source and the migrations need them, and SnakeYAML only with `locationsFromSpringConfig`. For a dialect id it does not know, it adds only `jooq-codegen`, and `jooqSchemaSnapshotTooling` brings the rest. Every jOOQ module on the worker classpaths is pinned to the detected group and version with `strictly`, so neither the dialect artifact nor a platform can raise it; a conflicting requirement fails the resolution instead.
+
+### Memory of the Gradle daemon
+
+Each run of one of these tasks leaves 20 to 30 MB of metaspace in use in the Gradle daemon. A task that is up to date or comes from the build cache leaves nothing. With Gradle's default limit of 384 MB, a build can fail after about ten runs, in one build or in several with the same daemon. The error then is `Metaspace` or `Error in code generator`.
+
+Raise the limit in `gradle.properties`. This line replaces Gradle's default, so it also sets the heap size:
+
+```properties
+org.gradle.jvmargs=-Xmx512m -XX:MaxMetaspaceSize=1g
+```
+
+`./gradlew --stop` frees the memory.
 
 ## The drift check
 
@@ -612,7 +619,7 @@ Run it in CI on every change, and always on a jOOQ or database upgrade.
 
 `MySqlSnapshotDatabase` is an ordinary jOOQ `Database`. Name it in any jOOQ code generator configuration, with the property `scripts` set to the snapshot: a file, a directory of `.sql` files or a pattern, resolved against jOOQ's basedir, as for jOOQ's own `DDLDatabase`. No `dialect` property and no JDBC connection are needed. This route only generates; it has no dump and no drift check.
 
-With jOOQ's Gradle plugin (tested by the Gradle plugin's TestKit suite), the artifact goes on the build script's classpath, not into the `jooqCodegen` configuration. jOOQ's plugin loads `jooqCodegen` in a class loader of its own below the one that holds its jooq-meta, and the split package described under "Versioning and compatibility" works only within one class loader; from `jooqCodegen`, generation fails with an `IllegalAccessError` on `XMLDatabase.info`.
+With jOOQ's Gradle plugin (tested by the Gradle plugin's TestKit suite), the artifact goes on the build script's classpath, not into the `jooqCodegen` configuration. jOOQ's plugin loads `jooqCodegen` in a class loader of its own below the one that holds its jooq-meta, and the split package described under [Versioning and compatibility](#versioning-and-compatibility) works only within one class loader; from `jooqCodegen`, generation fails with an `IllegalAccessError` on `XMLDatabase.info`.
 
 ```kotlin
 buildscript {
@@ -620,7 +627,7 @@ buildscript {
         mavenCentral()
     }
     dependencies {
-        classpath("org.framefork:jooq-schema-snapshot-mysql:0.1.0")
+        classpath("org.framefork:jooq-schema-snapshot-mysql:0.2.0")
     }
 }
 
@@ -660,7 +667,7 @@ With jOOQ's Maven plugin (untested), the artifact goes into the plugin's depende
         <dependency>
             <groupId>org.framefork</groupId>
             <artifactId>jooq-schema-snapshot-mysql</artifactId>
-            <version>0.1.0</version>
+            <version>0.2.0</version>
         </dependency>
     </dependencies>
     <configuration>
@@ -692,7 +699,7 @@ The reader does not ask the database. It encodes two sets of rules that each can
 - what the database prints for a schema, and what it reports in its information schema for the same schema;
 - which of that jOOQ's own live `Database` reads, and how: which indexes it skips, how it names constraints, how it maps types.
 
-A database upgrade can change the first, and a jOOQ upgrade the second. In both cases the generated code still compiles, but it may no longer match what jOOQ would generate from the database. That is what the drift check is for (`verifyJooqSnapshot`, whose comparisons live in the core module's `check` package, so other build tools can reuse them). It compares the reader's model and the Java generated from it with jOOQ's own result on a live database of the same schema, and names the tables and files that differ. The recommendation is to run it in CI, and always on a jOOQ or database upgrade.
+A database upgrade can change the first, and a jOOQ upgrade the second. In both cases the generated code still compiles, but it may no longer match what jOOQ would generate from the database. That is what [the drift check](#the-drift-check) is for. Its comparisons live in the core module's `check` package, so other build tools can reuse them.
 
 `SnapshotXMLDatabase` hands the reader's model to jOOQ in memory through `org.jooq.meta.xml.FrameforkInMemoryXMLDatabase`, a small class in jOOQ's own package that sets the model field jOOQ's `XMLDatabase` reads. This has two consequences:
 
@@ -728,6 +735,8 @@ Even before the export, the generated code can differ from 0.1.0's in places whe
 **Schemas that are not in the snapshot fail the generation**, if it holds none of the schemas that `schemas` or your generator configuration names. Correct the names. They are case-sensitive.
 
 In the Java API, **`SnapshotObject.Kind` has new constants**: `SCHEMA`, `FUNCTION` and `PROCEDURE`. A `switch` expression over it without a `default` needs branches for them.
+
+**A third-party dialect written against 0.1.0 can report drift in `_routines`**. That happens when the database has functions or procedures and your generator configuration turns routines off, because the drift check compares them anyway. Set `dump { routines = "none" }`.
 
 ## Adding a dialect
 
