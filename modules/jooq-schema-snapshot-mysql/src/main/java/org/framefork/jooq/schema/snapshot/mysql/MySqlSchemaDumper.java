@@ -41,7 +41,7 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>Dialect options: {@value #STRIP_TABLE_OPTIONS} ({@code true} or {@code false}, the default) leaves {@code ENGINE=}, {@code DEFAULT CHARSET=},
  * {@code COLLATE=} and {@code ROW_FORMAT=} out of every {@code CREATE TABLE}, for teams whose servers differ in those defaults. jOOQ's generated code
- * does not use them.
+ * does not use them. A {@code DEFAULT CHARSET=} that decides the length of text columns, such as {@code utf16}, stays.
  *
  * <p>The connection needs to see the tables and views of the schemas: {@code SELECT} on them, and for the view mode {@link DumpMode#FULL} {@code SHOW VIEW}.
  * {@code EXECUTE} on the schemas lets it see their routines; the dump has none, and does not fail, when the connection sees none. The global
@@ -55,8 +55,9 @@ public final class MySqlSchemaDumper implements SchemaDumper
     public static final String STRIP_TABLE_OPTIONS = "mysql.stripTableOptions";
 
     private static final Set<String> DIALECT_OPTIONS = Set.of(STRIP_TABLE_OPTIONS);
-    private static final Pattern AUTO_INCREMENT = Pattern.compile(" AUTO_INCREMENT=\\d+");
-    private static final Pattern DEFINER = Pattern.compile(" DEFINER=`[^`]+`@`[^`]+`");
+    /** The definer of a view, in front of which only the algorithm stands. */
+    private static final Pattern DEFINER = Pattern.compile("^(CREATE(?: ALGORITHM=\\w+)?) DEFINER=`(?:[^`]|``)*`@`(?:[^`]|``)*`");
+    private static final Set<String> AUTO_INCREMENT = Set.of("AUTO_INCREMENT=");
     private static final Set<String> STRIPPED_TABLE_OPTIONS = Set.of("ENGINE=", "DEFAULT CHARSET=", "COLLATE=", "ROW_FORMAT=");
 
     @Override
@@ -84,7 +85,9 @@ public final class MySqlSchemaDumper implements SchemaDumper
             } else if (object.view()) {
                 String definition = viewDefinition(connection, object.schema(), object.name());
                 String statement = qualify(normalize(withViewDefinition(showCreate(connection, "VIEW", object.schema(), object.name()), definition)), object);
-                List<String> header = needsHeader(options.viewColumnHeader(), definition, tables) ? viewColumnHeader(connection, object.schema(), object.name()) : List.of();
+                List<String> header = needsHeader(options.viewColumnHeader(), definition, tables)
+                    || (options.viewColumnHeader() == ViewColumnHeader.Mode.WHEN_NEEDED && hasBitColumn(connection, object.schema(), object.name()))
+                    ? viewColumnHeader(connection, object.schema(), object.name()) : List.of();
                 result.add(SnapshotObject.view(object.schema(), object.name(), header, statement));
             } else {
                 String statement = qualify(normalize(showCreate(connection, "TABLE", object.schema(), object.name())), object);
@@ -113,7 +116,7 @@ public final class MySqlSchemaDumper implements SchemaDumper
 
     /**
      * Whether a view gets a header in this mode. {@link ViewColumnHeader.Mode#WHEN_NEEDED} leaves it out only for a plain projection of a table that is
-     * in the dump, the one kind of view {@link MySqlDdlReader} types by itself.
+     * in the dump, without a {@code bit} column, the one kind of view {@link MySqlDdlReader} types by itself.
      */
     static boolean needsHeader(ViewColumnHeader.Mode mode, String select, Set<SchemaObject> dumpedTables)
     {
@@ -156,7 +159,7 @@ public final class MySqlSchemaDumper implements SchemaDumper
     /** {@code SHOW CREATE} output without what depends on the data or on who created the object. */
     static String normalize(String showCreate)
     {
-        return DEFINER.matcher(AUTO_INCREMENT.matcher(showCreate).replaceAll("")).replaceAll("");
+        return showCreate.startsWith("CREATE TABLE ") ? withoutTableOptions(showCreate, AUTO_INCREMENT) : DEFINER.matcher(showCreate).replaceFirst("$1");
     }
 
     /** The {@code SHOW CREATE VIEW} statement with its select replaced by {@code definition}. */
@@ -171,17 +174,22 @@ public final class MySqlSchemaDumper implements SchemaDumper
      */
     static String stripTableOptions(String createTable)
     {
+        return withoutTableOptions(createTable, STRIPPED_TABLE_OPTIONS);
+    }
+
+    private static String withoutTableOptions(String createTable, Set<String> options)
+    {
         String[] lines = createTable.split("\n", -1);
         for (int i = 1; i < lines.length; i++) {
             if (lines[i].startsWith(")")) {
-                lines[i] = stripTableOptionsOfClosingLine(lines[i]);
+                lines[i] = withoutTableOptionsOfClosingLine(lines[i], options);
                 break;
             }
         }
         return String.join("\n", lines);
     }
 
-    private static String stripTableOptionsOfClosingLine(String line)
+    private static String withoutTableOptionsOfClosingLine(String line, Set<String> options)
     {
         MySqlLexer lexer = new MySqlLexer(line);
         StringBuilder result = new StringBuilder();
@@ -192,9 +200,12 @@ public final class MySqlSchemaDumper implements SchemaDumper
             String token = lexer.next();
             if (token.equalsIgnoreCase("DEFAULT") && lexer.peek().toUpperCase(Locale.ROOT).startsWith("CHARSET=")) {
                 token = "DEFAULT " + lexer.next();
+                if (MySqlTextTypes.affectsLength(token.substring("DEFAULT CHARSET=".length()))) {
+                    continue;
+                }
             }
             int equals = token.indexOf('=');
-            if (equals < 0 || !STRIPPED_TABLE_OPTIONS.contains(token.substring(0, equals + 1).toUpperCase(Locale.ROOT))) {
+            if (equals < 0 || !options.contains(token.substring(0, equals + 1).toUpperCase(Locale.ROOT))) {
                 continue;
             }
             if (equals == token.length() - 1) {
@@ -287,11 +298,28 @@ public final class MySqlSchemaDumper implements SchemaDumper
     {
         Map<String, String> columns = viewColumns(connection, view.schema(), view.name());
         if (columns.isEmpty()) {
-            throw new SQLException("MySQL reports no columns of the view " + view.schema() + "." + view.name());
+            throw new SQLException("MySQL reports no columns of the view " + view.schema() + "." + view.name()
+                + ". The view may use a table or column that does not exist, or the user may have no SELECT privilege on it."
+                + " Fix the view or grant the privilege, leave the view out with the dump's excludes, or leave out all views with the view mode none");
         }
         String name = MySqlViewColumnHeader.quoteIdentifier(view.schema()) + "." + MySqlViewColumnHeader.quoteIdentifier(view.name());
         return SnapshotObject.view(view.schema(), view.name(), List.copyOf(columns.values()),
             "CREATE VIEW " + name + " AS " + MySqlViewPlaceholder.select(List.copyOf(columns.keySet())));
+    }
+
+    /**
+     * Whether the view has a {@code bit} column. Through a view, MySQL 8.4 reports the default of such a table column and MySQL 9.7 another one, so the
+     * reader cannot know it.
+     */
+    private static boolean hasBitColumn(Connection connection, String schema, String view) throws SQLException
+    {
+        try (PreparedStatement statement = connection.prepareStatement("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND DATA_TYPE = 'bit'")) {
+            statement.setString(1, schema);
+            statement.setString(2, view);
+            try (ResultSet rs = statement.executeQuery()) {
+                return rs.next();
+            }
+        }
     }
 
     private static List<String> viewColumnHeader(Connection connection, String schema, String view) throws SQLException
@@ -304,13 +332,18 @@ public final class MySqlSchemaDumper implements SchemaDumper
     {
         Map<String, String> lines = new LinkedHashMap<>();
         try (PreparedStatement statement = connection.prepareStatement(
-            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION")) {
+            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_COMMENT, CHARACTER_SET_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION")) {
             statement.setString(1, schema);
             statement.setString(2, view);
             try (ResultSet rs = statement.executeQuery()) {
                 while (rs.next()) {
                     String name = requireValue(rs.getString(1), "COLUMN_NAME");
-                    lines.put(name, MySqlViewColumnHeader.line(name, requireValue(rs.getString(2), "COLUMN_TYPE"),
+                    String type = requireValue(rs.getString(2), "COLUMN_TYPE");
+                    String characterSet = rs.getString(6);
+                    if (type.endsWith("text") && MySqlTextTypes.affectsLength(characterSet)) {
+                        type += " CHARACTER SET " + characterSet;
+                    }
+                    lines.put(name, MySqlViewColumnHeader.line(name, type,
                         "YES".equals(rs.getString(3)), rs.getString(4), Objects.requireNonNullElse(rs.getString(5), "")));
                 }
             }

@@ -42,6 +42,8 @@ class MySqlDdlReaderTest
               `price` decimal(10,2) unsigned NOT NULL,
               `ratio` double DEFAULT NULL,
               `bits` bit(3) DEFAULT NULL,
+              `width` float(7,4) DEFAULT NULL,
+              `height` double(10,2) unsigned DEFAULT NULL,
               `created_at` datetime(6) NOT NULL,
               `name` varchar(255) COLLATE utf8mb4_unicode_ci NOT NULL COMMENT 'it''s a name',
               `body` mediumtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
@@ -62,11 +64,13 @@ class MySqlDdlReaderTest
         assertColumn(info, "count", "intunsigned", 0, 10, 0);
         assertColumn(info, "price", "decimal", 0, 10, 2);
         assertColumn(info, "ratio", "double", 0, 22, 0);
+        assertColumn(info, "width", "float", 0, 7, 4);
+        assertColumn(info, "height", "double", 0, 10, 2);
         assertColumn(info, "bits", "bit", 0, 3, 0);
         assertColumn(info, "created_at", "datetime", 0, 6, 0);
         assertColumn(info, "name", "varchar", 255, 0, 0);
         assertColumn(info, "body", "mediumtext", 16777215, 0, 0);
-        assertThat(info.getColumns()).extracting(Column::getOrdinalPosition).containsExactly(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
+        assertThat(info.getColumns()).extracting(Column::getOrdinalPosition).containsExactly(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13);
     }
 
     @Test
@@ -79,13 +83,52 @@ class MySqlDdlReaderTest
 
             -- @column `id` binary(0) DEFAULT NULL
             CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`w` AS select NULL AS `id` from DUAL;
+
+            -- @column `id` binary(0) DEFAULT NULL
+            -- @column `total` binary(0) DEFAULT NULL
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`x` AS select NULL AS `id`,NULL AS `total` from DUAL  where false;
             """);
 
         InformationSchema info = read();
 
-        assertThat(info.getTables()).extracting(table -> table.getTableName() + " " + table.getTableType()).containsExactly("v VIEW", "w VIEW");
-        assertThat(info.getColumns()).extracting(Column::getColumnName).containsExactly("id", "a`b, ", "id");
-        assertThat(info.getViews()).extracting(View::getTableName).as("the views with a definition").containsExactly("w");
+        assertThat(info.getTables()).extracting(table -> table.getTableName() + " " + table.getTableType()).containsExactly("v VIEW", "w VIEW", "x VIEW");
+        assertThat(info.getColumns()).extracting(Column::getColumnName).containsExactly("id", "a`b, ", "id", "id", "total");
+        assertThat(info.getViews()).extracting(View::getTableName).as("the views with a definition").containsExactly("w", "x");
+    }
+
+    @Test
+    void typesThatJooqReadsOnlyByTheirNameHaveTheUserTypeMySqlDatabaseGivesThem() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `flags` set('a','it''s') NOT NULL DEFAULT 'a',
+              `founded` year DEFAULT '2020',
+              `tiny` tinytext CHARACTER SET latin1,
+              `icon` tinyblob,
+              `photo` blob DEFAULT (_utf8mb4'x'),
+              `plan` mediumblob NOT NULL,
+              `anywhere` geometry DEFAULT NULL,
+              `position` point NOT NULL /*!80003 SRID 4326 */ COMMENT 'where',
+              `embedding` vector(3) DEFAULT NULL
+            ) ENGINE=InnoDB;
+            """);
+
+        InformationSchema info = read();
+
+        assertColumn(info, "flags", "set", 6, 0, 0);
+        assertColumn(info, "founded", "year", 0, 0, 0);
+        assertThat(column(info, "founded").getColumnDefault()).isEqualTo("2020");
+        assertColumn(info, "tiny", "tinytext", 255, 0, 0);
+        assertColumn(info, "icon", "tinyblob", 255, 0, 0);
+        assertColumn(info, "photo", "blob", 65535, 0, 0);
+        assertThat(column(info, "photo").getColumnDefault()).isEqualTo("_utf8mb4\\'x\\'");
+        assertColumn(info, "plan", "mediumblob", 16777215, 0, 0);
+        assertColumn(info, "anywhere", "geometry", 0, 0, 0);
+        assertColumn(info, "position", "point", 0, 0, 0);
+        assertThat(column(info, "position").getComment()).isEqualTo("where");
+        assertColumn(info, "embedding", "vector", 12, 0, 0);
+        assertThat(info.getColumns()).filteredOn(c -> c.getUdtName() != null).extracting(c -> c.getUdtSchema() + "." + c.getUdtName())
+            .containsExactly("s.t_position", "s.t_embedding");
     }
 
     @Test
@@ -124,6 +167,97 @@ class MySqlDdlReaderTest
     }
 
     @Test
+    void expressionsHaveTheirBackslashesAndQuotesEscaped() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `a` varchar(20) DEFAULT (concat(_utf8mb4'x\\\\y',_utf8mb4'it\\'s')),
+              `b` int GENERATED ALWAYS AS (regexp_like(`a`,_utf8mb4'^\\\\d+$')) VIRTUAL,
+              CONSTRAINT `c` CHECK ((`a` <> _utf8mb4'x\\ny'))
+            ) ENGINE=InnoDB;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(column(info, "a").getColumnDefault()).isEqualTo("concat(_utf8mb4\\'x\\\\\\\\y\\',_utf8mb4\\'it\\\\\\'s\\')");
+        assertThat(column(info, "b").getGenerationExpression()).isEqualTo("regexp_like(`a`,_utf8mb4\\'^\\\\\\\\d+$\\')");
+        assertThat(info.getCheckConstraints()).singleElement().satisfies(check -> assertThat(check.getCheckClause()).isEqualTo("(`a` <> _utf8mb4\\'x\\\\ny\\')"));
+    }
+
+    @Test
+    void binaryDefaultsAreReadAsHexadecimalUpToTheFirstZeroByte() throws IOException
+    {
+        write("s.sql", """
+            CREATE TABLE `s`.`t` (
+              `padded` binary(4) NOT NULL DEFAULT 'ab\\0\\0',
+              `text` varbinary(9) DEFAULT 'ž\\\\''\\n',
+              `hex` varbinary(9) DEFAULT 0xFF410042,
+              `zero` varbinary(9) DEFAULT 0x00FF,
+              `empty` varbinary(9) DEFAULT '',
+              `none` varbinary(9) DEFAULT NULL,
+              `expression` varbinary(9) DEFAULT (_utf8mb4'ab')
+            ) ENGINE=InnoDB;
+
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` AS select `s`.`t`.`padded` AS `copied` from `s`.`t`;
+
+            -- @column `typed` binary(4) NOT NULL DEFAULT '0x6162'
+            CREATE VIEW `s`.`w` AS select NULL AS `typed` from DUAL where false;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(info.getColumns()).extracting(Column::getColumnName, Column::getColumnDefault).containsExactly(tuple("padded", "0x6162"), tuple("text", "0xC5BE5C270A"),
+            tuple("hex", "0xFF41"), tuple("zero", "0x"), tuple("empty", ""), tuple("none", null), tuple("expression", "_utf8mb4\\'ab\\'"), tuple("copied", "0x6162"), tuple("typed", "0x6162"));
+    }
+
+    @Test
+    void theLengthOfATextColumnIsInCharactersOfItsCharacterSet() throws IOException
+    {
+        write("s.sql", """
+            CREATE TABLE `s`.`t` (
+              `a` tinytext,
+              `b` text COLLATE utf16_bin,
+              `c` mediumtext CHARACTER SET utf32 COLLATE utf32_general_ci,
+              `d` longtext,
+              `e` longtext CHARACTER SET utf8mb4,
+              `f` text CHARACTER SET latin1,
+              `g` blob
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf16 COLLATE=utf16_bin;
+
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` AS select `s`.`t`.`a` AS `copied` from `s`.`t`;
+
+            -- @column `typed` longtext CHARACTER SET ucs2 DEFAULT NULL
+            CREATE VIEW `s`.`w` AS select NULL AS `typed` from DUAL where false;
+            """);
+
+        assertThat(read().getColumns()).extracting(Column::getCharacterMaximumLength).containsExactly(127, 32767, 4194303, 2147483647, -1, 65535, 65535, 127, 2147483647);
+    }
+
+    @Test
+    void storageAttributesOfAColumnAreReadPast() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `a` int /*!50606 STORAGE DISK */ /*!50606 COLUMN_FORMAT FIXED */ NOT NULL DEFAULT '1' COMMENT 'COLUMN_FORMAT',
+              `b` point NOT NULL /*!80003 SRID 4326 */ /*!50606 COLUMN_FORMAT DYNAMIC */ /*!50606 STORAGE MEMORY */,
+              `c` int DEFAULT NULL COMMENT 'x' /*!80021 ENGINE_ATTRIBUTE '{"a": 1}' */ /*!80021 SECONDARY_ENGINE_ATTRIBUTE '{"a": "it''s"}' */,
+              `d` int NOT SECONDARY NOT NULL AUTO_INCREMENT,
+              `e` int GENERATED ALWAYS AS ((`a` + 1)) VIRTUAL NOT SECONDARY
+            ) ENGINE=InnoDB;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(info.getColumns()).extracting(Column::getColumnName).containsExactly("a", "b", "c", "d", "e");
+        assertThat(column(info, "a").getColumnDefault()).isEqualTo("1");
+        assertThat(column(info, "a").getComment()).isEqualTo("COLUMN_FORMAT");
+        assertThat(column(info, "c").getComment()).isEqualTo("x");
+        // MySQLDatabase reads the column's EXTRA, where MySQL adds NOT SECONDARY, as neither of them.
+        assertThat(column(info, "d").isIsIdentity()).isNull();
+        assertThat(column(info, "e").isIsGenerated()).isNull();
+    }
+
+    @Test
     void commentsAreReadAsInformationSchemaReportsThemAndEmptyWhereThereIsNone() throws IOException
     {
         write("s.t.sql", """
@@ -145,6 +279,27 @@ class MySqlDdlReaderTest
         // MySQLDatabase reads no index comment.
         assertThat(info.getIndexes()).extracting(i -> i.getIndexName() + "=" + i.getComment()).containsExactly("ix_note=", "ix_plain=");
         assertThat(info.getTableConstraints()).singleElement().satisfies(constraint -> assertThat(constraint.getComment()).isEmpty());
+    }
+
+    @Test
+    void aVersionCommentInQuotedTextIsText() throws IOException
+    {
+        write("s.t.sql", """
+            CREATE TABLE `t` (
+              `a /*!80000 x */` int DEFAULT NULL COMMENT 'a /*!80023 INVISIBLE */ b',
+              `b` varchar(50) DEFAULT '\\'/*!80000 x */' /*!80023 INVISIBLE */ COMMENT 'it''s /*!80000 x */',
+              `c` enum('/*!80000 x */') DEFAULT NULL,
+              KEY `i` (`b`) /*!80000 INVISIBLE */
+            ) ENGINE=InnoDB;
+            """);
+
+        InformationSchema info = read();
+
+        assertThat(info.getColumns()).extracting(Column::getColumnName).containsExactly("a /*!80000 x */", "b", "c");
+        assertThat(info.getColumns()).extracting(Column::getComment).containsExactly("a /*!80023 INVISIBLE */ b", "it's /*!80000 x */", "");
+        assertThat(column(info, "b").getColumnDefault()).isEqualTo("'/*!80000 x */");
+        assertThat(column(info, "c").getDataType()).isEqualTo("enum('/*!80000 x */')");
+        assertThat(info.getIndexes()).hasSize(1);
     }
 
     @Test
@@ -530,7 +685,7 @@ class MySqlDdlReaderTest
         write("s.t.sql", """
             CREATE TABLE `t` (
               `id` int NOT NULL,
-              `tags` set('a','b') NOT NULL
+              `tags` hyper('a','b') NOT NULL
             ) ENGINE=InnoDB;
             """);
         write("s.u.sql", """
@@ -541,7 +696,7 @@ class MySqlDdlReaderTest
             """);
 
         assertThatThrownBy(() -> MySqlDdlReader.read(List.of(dir.resolve("s.t.sql")))).isInstanceOf(MySqlDdlException.class)
-            .hasMessageContaining("s.t.sql").hasMessageContaining("set");
+            .hasMessageContaining("s.t.sql").hasMessageContaining("hyper");
         assertThatThrownBy(() -> MySqlDdlReader.read(List.of(dir.resolve("s.u.sql")))).isInstanceOf(MySqlDdlException.class)
             .hasMessageStartingWith("s.u.sql:3: ").hasMessageContaining("SOMETHING_NEW");
     }
@@ -660,6 +815,59 @@ class MySqlDdlReaderTest
 
         assertThat(statements).extracting(SnapshotStatement::qualifiedName, SnapshotStatement::line).containsExactly(tuple("s.t", 1), tuple("s.v", 5));
         assertThat(statements.get(1).text()).startsWith("-- @column `id` int NOT NULL\nCREATE ALGORITHM").endsWith("`s`.`t`;");
+    }
+
+    @Test
+    void theDefinitionOfAViewThatStartsWithAParenthesisIsInUpperCase() throws IOException
+    {
+        write("s.v.sql", """
+            -- @column `x` bigint NOT NULL
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` (`x`) AS (select 1 AS `1` limit 1) union select 2 AS `2`;
+            """);
+
+        assertThat(read().getViews()).extracting(View::getViewDefinition).containsExactly("CREATE VIEW `v` AS (select 1 AS `1` limit 1) union select 2 AS `2`");
+    }
+
+    @Test
+    void onlyASelectOfTheColumnsOfOneTableIsAPlainProjection()
+    {
+        assertThat(MySqlDdlReader.plainProjection("select `s`.`t`.`id` AS `id`,`s`.`t`.`a``b` AS `c``d, ` from `s`.`t`")).satisfies(projection -> {
+            assertThat(projection.source()).isEqualTo(new MySqlDdlReader.SchemaObject("s", "t"));
+            assertThat(projection.columns()).containsExactly(new String[] {"id", "id"}, new String[] {"a`b", "c`d, "});
+        });
+        assertThat(MySqlDdlReader.plainProjection("select distinct `s`.`t`.`id` AS `id` from `s`.`t`")).isNotNull();
+        for (String select : List.of(
+            "select `s`.`t`.`id` AS `id` from `s`.`t` union select count(0) AS `count(0)` from `s`.`u`",
+            "select `s`.`t`.`id` AS `id` from `s`.`t` union select `s`.`u`.`id` AS `id` from `s`.`u`",
+            "select (select `s`.`u`.`id` AS `id` from `s`.`u` limit 1) AS `s`,`s`.`t`.`id` AS `id` from `s`.`t`",
+            "select (select `s`.`u`.`x` AS `x` from `s`.`u`) AS `s` from `s`.`t`",
+            "select `s`.`t`.`id` AS `id` from `s`.`t` where (`s`.`t`.`id` in (select `s`.`u`.`id` from `s`.`u`",
+            "select (`s`.`t`.`id` + `s`.`t`.`n`) AS `id` from `s`.`t`",
+            "select `s`.`u`.`id` AS `id` from `s`.`t`",
+            "select `o`.`id` AS `id` from `s`.`t` `o`",
+            "select `s`.`t`.`id` AS `id` from `s`.`t` limit 3",
+            "select -`s`.`t`.`id` AS `id` from `s`.`t`",
+            "with `x` as (select 1 AS `1`) select `s`.`t`.`id` AS `id` from `s`.`t`",
+            "(select `s`.`t`.`id` AS `id` from `s`.`t`)")) {
+            assertThat(MySqlDdlReader.plainProjection(select)).as(select).isNull();
+        }
+    }
+
+    @Test
+    void selectAliasesAreTheOnesOfTheFirstSelect()
+    {
+        assertThat(MySqlDdlReader.selectAliases("with `x` as (select `a` AS `no` from `t` where (`b` = ')')), `y` (`q`) as (select 1 AS `1`) select `x`.`a` AS `a`,`y`.`q` AS `q` from (`x` join `y`)"))
+            .containsExactly("a", "q");
+        assertThat(MySqlDdlReader.selectAliases("with recursive `r` (`n`) as (select 1 AS `1` union all select (`r`.`n` + 1) AS `n+1` from `r`) select `r`.`n` AS `n` from `r`")).containsExactly("n");
+        assertThat(MySqlDdlReader.selectAliases("(select `t`.`a` AS `a`,(select 1 from `u`) AS `s` from `t` limit 1) union all select 3 AS `3`,4 AS `4` order by `a`")).containsExactly("a", "s");
+        assertThat(MySqlDdlReader.selectAliases("((select `t`.`a` AS `a` from `t` limit 1) union (select 3 AS `3`))")).containsExactly("a");
+        assertThat(MySqlDdlReader.selectAliases("select 1 AS `one`,'from' AS `text` union select 2 AS `2`,'x' AS `x`")).containsExactly("one", "text");
+        assertThat(MySqlDdlReader.selectAliases("select 1 AS `one` limit 1")).containsExactly("one");
+        assertThat(MySqlDdlReader.selectAliases("select NULL AS `one` from DUAL  where false")).containsExactly("one");
+        assertThat(MySqlDdlReader.selectAliases("values row(1,concat('a,',2)),row(3,4)")).containsExactly("column_0", "column_1");
+        assertThat(MySqlDdlReader.selectAliases("(values row(1) limit 1) union select 2 AS `2`")).containsExactly("column_0");
+        assertThat(MySqlDdlReader.selectAliases("values 1")).isNull();
+        assertThat(MySqlDdlReader.selectAliases("with `x` as select 1")).isNull();
     }
 
     @Test

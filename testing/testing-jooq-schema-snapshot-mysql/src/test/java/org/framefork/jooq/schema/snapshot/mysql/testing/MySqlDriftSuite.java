@@ -102,7 +102,13 @@ abstract class MySqlDriftSuite
                 }
             }
         }
+        extendTheFixture();
         liveModel = liveModel(liveDir, SCHEMAS);
+    }
+
+    /** Adds what only this version of MySQL has. */
+    void extendTheFixture() throws SQLException
+    {
     }
 
     private JdbcDatabaseContainer<?> newContainer()
@@ -155,7 +161,7 @@ abstract class MySqlDriftSuite
         assertThat(Files.readString(signatures)).contains("CREATE VIEW `app`.`order_totals` AS select NULL AS `order_id`, NULL AS `items`, NULL AS `total`, NULL AS `ordered_on` from DUAL where false;\n")
             .doesNotContain("count(", "sum(", "SQL SECURITY DEFINER VIEW");
         assertThat(dialect.reader().statements("schema.sql", Files.readString(signatures)).stream().filter(statement -> statement.text().contains("CREATE VIEW ")))
-            .hasSize(10).allMatch(statement -> ViewColumnHeader.isHeaderLine(statement.text()));
+            .hasSize(20).allMatch(statement -> ViewColumnHeader.isHeaderLine(statement.text()));
         assertModelsEqual(signatures, liveWithoutSources);
 
         String views = viewNames();
@@ -204,6 +210,32 @@ abstract class MySqlDriftSuite
     private Database snapshotDatabase(Path snapshot)
     {
         return new Database().withName(dialect.snapshotDatabaseClass()).withProperties(new Property().withKey("scripts").withValue(snapshot.toString()));
+    }
+
+    @Test
+    void aFloatingPointColumnThatAnExpressionCreatedIsNoDriftAndAChangeOfOneIs(@TempDir Path target) throws Exception
+    {
+        try (Connection connection = root(); Statement statement = connection.createStatement()) {
+            statement.execute("CREATE DATABASE `floats`");
+            try {
+                statement.execute("CREATE TABLE `floats`.`copied` AS SELECT sum(`depth`) AS `a`, ifnull(max(`depth`), 1) AS `b`, 1e3 AS `c`, sum(`height`) AS `d`, max(`width`) AS `e` FROM `app`.`sites`");
+                Path snapshot = dump(DumpOptions.builder().schemas("floats").build(), "floats.sql");
+                assertModelsEqual(snapshot, liveModel(target.resolve("unchanged"), List.of("floats")));
+
+                InformationSchema readerModel = dialect.reader().read(List.of(snapshot)).informationSchema();
+                for (String change : List.of("`a` float", "`a` double(10,2)", "`b` double NOT NULL DEFAULT '0'", "`b` float(7,3) NOT NULL DEFAULT '0'", "`d` double", "`e` float")) {
+                    statement.execute("RENAME TABLE `floats`.`copied` TO `floats`.`kept`");
+                    statement.execute("CREATE TABLE `floats`.`copied` LIKE `floats`.`kept`");
+                    statement.execute("ALTER TABLE `floats`.`copied` MODIFY " + change);
+                    InformationSchema changed = liveModel(target.resolve("changed"), List.of("floats"), "kept");
+                    assertThat(ModelDiff.compare(readerModel, changed).differentParts()).as(change).containsExactly("floats.copied");
+                    statement.execute("DROP TABLE `floats`.`copied`");
+                    statement.execute("RENAME TABLE `floats`.`kept` TO `floats`.`copied`");
+                }
+            } finally {
+                statement.execute("DROP DATABASE `floats`");
+            }
+        }
     }
 
     @Test
@@ -334,7 +366,7 @@ abstract class MySqlDriftSuite
     {
         Path snapshot = dump(DumpOptions.builder().schemas(SCHEMAS).views(DumpMode.FULL).dialectOption(MySqlSchemaDumper.STRIP_TABLE_OPTIONS, "true").build(), "stripped.sql");
 
-        assertThat(Files.readString(snapshot)).doesNotContain("ENGINE=", "DEFAULT CHARSET=", "COLLATE=utf8mb4_0900_ai_ci").contains("COLLATE utf8mb4_bin");
+        assertThat(Files.readString(snapshot)).doesNotContain("ENGINE=", "DEFAULT CHARSET=utf8mb4", "COLLATE=utf8mb4_0900_ai_ci").contains("COLLATE utf8mb4_bin", "DEFAULT CHARSET=utf16");
         assertModelsEqual(snapshot);
     }
 
@@ -414,11 +446,11 @@ abstract class MySqlDriftSuite
     void theDumpHoldsTheObjectsInLoadOrder() throws Exception
     {
         assertThat(objects(DumpOptions.builder().schemas(SCHEMAS).build())).containsExactly(
-            "app.customers", "app.events", "app.flyway_schema_history", "app.order_items", "app.orders", "app_reporting.daily_sales", "app_reporting.notes",
+            "app.customers", "app.events", "app.flyway_schema_history", "app.order_items", "app.orders", "app.sites", "app_reporting.daily_sales", "app_reporting.notes",
             "app.Order_Label", "app.discount", "app.is_open", "app.orderLabels", "app.orders", "app.origin", "app.recalculate", "app.seen_at", "app.settings", "app.total_items",
             "app_reporting.day_label", "app_reporting.day_labels",
             "app.all_types", "app.ansi", "app.close_order", "app.close_orders", "app.it's a `proc`; žluť", "app.recalculate", "app_reporting.recalculate",
-            "app.active_orders", "app.event_names", "app.item_lines", "app.item_prices", "app.order_labels", "app.order_totals",
+            "app.active_orders", "app.big_orders", "app.counts", "app.event_marks", "app.event_names", "app.first_ids", "app.item_lines", "app.item_prices", "app.measures", "app.numbers", "app.odd_names", "app.order_labels", "app.order_totals", "app.site_extremes", "app.site_list", "app.value_rows",
             "app_reporting.busy_days", "app_reporting.labelled_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
     }
 
@@ -430,7 +462,7 @@ abstract class MySqlDriftSuite
             "app_reporting.day_label", "app_reporting.day_labels", "app_reporting.recalculate",
             "app_reporting.busy_days", "app_reporting.labelled_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
         assertThat(objects(DumpOptions.builder().schemas(SCHEMAS).excludes("app\\.flyway_schema_history", "app_reporting\\..*").routines(DumpMode.NONE).build()))
-            .containsExactly("app.customers", "app.events", "app.order_items", "app.orders", "app.active_orders", "app.event_names", "app.item_lines", "app.item_prices", "app.order_labels", "app.order_totals");
+            .containsExactly("app.customers", "app.events", "app.order_items", "app.orders", "app.sites", "app.active_orders", "app.big_orders", "app.counts", "app.event_marks", "app.event_names", "app.first_ids", "app.item_lines", "app.item_prices", "app.measures", "app.numbers", "app.odd_names", "app.order_labels", "app.order_totals", "app.site_extremes", "app.site_list", "app.value_rows");
         // A pattern selects the table, the function and the procedure of one name alike.
         assertThat(objects(DumpOptions.builder().schemas(SCHEMAS).includes("app\\.(order.*|recalculate)").excludes("app\\.(order_totals|orderLabels)").build()))
             .containsExactly("app.order_items", "app.orders", "app.orders", "app.recalculate", "app.recalculate", "app.order_labels");
@@ -447,18 +479,19 @@ abstract class MySqlDriftSuite
     @Test
     void theHeaderModesDecideWhichViewsGetAHeader() throws Exception
     {
-        assertThat(headedViews(ViewColumnHeader.Mode.ALWAYS)).containsExactly("app.active_orders", "app.event_names", "app.item_lines", "app.item_prices", "app.order_labels", "app.order_totals", "app_reporting.busy_days", "app_reporting.labelled_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
-        assertThat(headedViews(ViewColumnHeader.Mode.WHEN_NEEDED)).containsExactly("app.order_labels", "app.order_totals", "app_reporting.labelled_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
+        assertThat(headedViews(ViewColumnHeader.Mode.ALWAYS)).containsExactly("app.active_orders", "app.big_orders", "app.counts", "app.event_marks", "app.event_names", "app.first_ids", "app.item_lines", "app.item_prices", "app.measures", "app.numbers", "app.odd_names", "app.order_labels", "app.order_totals", "app.site_extremes", "app.site_list", "app.value_rows", "app_reporting.busy_days", "app_reporting.labelled_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
+        assertThat(headedViews(ViewColumnHeader.Mode.WHEN_NEEDED)).containsExactly("app.big_orders", "app.counts", "app.event_marks", "app.first_ids", "app.measures", "app.numbers",
+            "app.order_labels", "app.order_totals", "app.site_extremes", "app.value_rows", "app_reporting.labelled_days", "app_reporting.monthly_sales", "app_reporting.sales_totals");
         assertThat(headedViews(ViewColumnHeader.Mode.NEVER)).isEmpty();
 
         Path never = dump(DumpOptions.builder().schemas(SCHEMAS).viewColumnHeader(ViewColumnHeader.Mode.NEVER).build(), "never.sql");
         assertThatThrownBy(() -> dialect.reader().read(List.of(never)))
             .isInstanceOf(MySqlDdlException.class)
-            .hasMessageContaining("the column types of view app.order_labels cannot be inferred")
+            .hasMessageContaining("the column types of view app.big_orders cannot be inferred")
             .hasMessageContaining(ViewColumnHeader.MARKER);
         // Without the views the reader cannot type, a snapshot without headers reads.
-        Path neverWithoutComputedViews = dump(DumpOptions.builder().schemas(SCHEMAS).viewColumnHeader(ViewColumnHeader.Mode.NEVER).excludes("app\\.(order_totals|order_labels)", "app_reporting\\.(labelled_days|monthly_sales|sales_totals)").build(), "never-2.sql");
-        assertThat(dialect.reader().read(List.of(neverWithoutComputedViews)).informationSchema().getViews()).hasSize(5);
+        Path neverWithoutComputedViews = dump(DumpOptions.builder().schemas(SCHEMAS).viewColumnHeader(ViewColumnHeader.Mode.NEVER).excludes("app\\.(big_orders|counts|first_ids|measures|numbers|order_totals|order_labels|site_extremes|value_rows)", "app_reporting\\.(labelled_days|monthly_sales|sales_totals)").build(), "never-2.sql");
+        assertThat(dialect.reader().read(List.of(neverWithoutComputedViews)).informationSchema().getViews()).hasSize(8);
     }
 
     private void assertModelsEqual(Path snapshot) throws IOException

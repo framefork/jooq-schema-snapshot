@@ -31,6 +31,26 @@ class MySqlSchemaDumperTest
     }
 
     @Test
+    void normalizingLeavesTextThatLooksLikeAnAutoIncrementCounter()
+    {
+        assertThat(MySqlSchemaDumper.normalize("CREATE TABLE `t` (\n  `id` int NOT NULL COMMENT 'x AUTO_INCREMENT=5'\n) ENGINE=InnoDB AUTO_INCREMENT=7 COMMENT='y AUTO_INCREMENT=6'"))
+            .isEqualTo("CREATE TABLE `t` (\n  `id` int NOT NULL COMMENT 'x AUTO_INCREMENT=5'\n) ENGINE=InnoDB COMMENT='y AUTO_INCREMENT=6'");
+        String view = "CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select ' AUTO_INCREMENT=5' AS `a`";
+        assertThat(MySqlSchemaDumper.normalize(view)).isEqualTo(view);
+    }
+
+    @Test
+    void normalizingDropsEveryFormOfADefinerButNoTextThatLooksLikeOne()
+    {
+        String expected = "CREATE ALGORITHM=MERGE SQL SECURITY INVOKER VIEW `v` AS select ' DEFINER=`a`@`b`' AS `a`";
+        for (String definer : List.of("`we``ird`@`%`", "``@`localhost`", "`a`@``", "`a@b SQL SECURITY`@`10.0.0.%`", "`a VIEW `` x`@`%`")) {
+            assertThat(MySqlSchemaDumper.normalize(expected.replace("SQL SECURITY INVOKER", "DEFINER=" + definer + " SQL SECURITY INVOKER"))).as(definer).isEqualTo(expected);
+        }
+        String table = "CREATE TABLE `t` (\n  `id` int NOT NULL COMMENT 'x DEFINER=`a`@`b`'\n) ENGINE=InnoDB";
+        assertThat(MySqlSchemaDumper.normalize(table)).isEqualTo(table);
+    }
+
+    @Test
     void aViewTakesTheSchemaQualifiedSelectInformationSchemaStores()
     {
         assertThat(MySqlSchemaDumper.withViewDefinition(
@@ -107,6 +127,13 @@ class MySqlSchemaDumperTest
         // A quoted value before the options is not searched for them.
         assertThat(MySqlSchemaDumper.stripTableOptions("CREATE TABLE `app`.`t` (\n  `id` int NOT NULL\n) CONNECTION='x ENGINE=y' ENGINE=FEDERATED COLLATE=utf8mb4_bin"))
             .isEqualTo("CREATE TABLE `app`.`t` (\n  `id` int NOT NULL\n) CONNECTION='x ENGINE=y'");
+    }
+
+    @Test
+    void strippingTableOptionsKeepsACharacterSetThatTheLengthOfATextColumnDependsOn()
+    {
+        assertThat(MySqlSchemaDumper.stripTableOptions("CREATE TABLE `app`.`t` (\n  `a` text\n) ENGINE=InnoDB DEFAULT CHARSET=utf16 COLLATE=utf16_bin"))
+            .isEqualTo("CREATE TABLE `app`.`t` (\n  `a` text\n) DEFAULT CHARSET=utf16");
     }
 
     @Test

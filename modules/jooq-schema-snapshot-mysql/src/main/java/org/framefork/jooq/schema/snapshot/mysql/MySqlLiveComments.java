@@ -8,6 +8,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.regex.Pattern;
 import org.jooq.util.xml.jaxb.Column;
 import org.jooq.util.xml.jaxb.InformationSchema;
 import org.jooq.util.xml.jaxb.Routine;
@@ -15,16 +16,18 @@ import org.jooq.util.xml.jaxb.Table;
 import org.jspecify.annotations.Nullable;
 
 /**
- * Puts back the leading and trailing whitespace of table, column and routine comments in an information_schema model that jOOQ's XMLGenerator exported
- * from a live MySQL. MySQLDatabase reads the comments verbatim and XMLGenerator writes them verbatim, but jOOQ's {@code MiniJAXB.unmarshal} reads
- * every comment back through {@code StringAdapter}, which calls {@link String#trim()}. The generated Java keeps the whitespace, and so does
- * {@link MySqlDdlReader}; this makes the live model keep it too.
+ * Puts back the whitespace of table, column and routine comments in an information_schema model that jOOQ's XMLGenerator exported from a live MySQL.
+ * MySQLDatabase reads the comments verbatim, but the export changes them: XMLGenerator's writer turns tabs into spaces, an XML parser turns CRLF into
+ * LF, and jOOQ's {@code MiniJAXB.unmarshal} trims every comment. The generated Java comes from the verbatim comments, and {@link MySqlDdlReader} keeps
+ * them verbatim too; this makes the live model hold them as well.
  *
- * <p>A comment is only replaced when the live model holds exactly the trimmed {@code information_schema} value, so anything else jOOQ does to a
+ * <p>A comment is only replaced when the live model holds the {@code information_schema} value with other whitespace, so anything else jOOQ does to a
  * comment still shows in the drift check.
  */
 public final class MySqlLiveComments
 {
+
+    private static final Pattern WHITESPACE = Pattern.compile("\\s+");
 
     private MySqlLiveComments()
     {
@@ -87,12 +90,18 @@ public final class MySqlLiveComments
         }
     }
 
-    /** The live comment with its whitespace, or {@code null} when the model's comment is not just its trimmed form. */
+    /** The live comment with its whitespace, or {@code null} when the model's comment differs from it in more than whitespace. */
     static @Nullable String restored(@Nullable String modelComment, @Nullable String liveComment)
     {
         if (liveComment == null || liveComment.equals(modelComment)) {
             return null;
         }
-        return liveComment.trim().equals(Objects.requireNonNullElse(modelComment, "")) ? liveComment : null;
+        return withSingleSpaces(liveComment).equals(withSingleSpaces(Objects.requireNonNullElse(modelComment, ""))) ? liveComment : null;
+    }
+
+    /** Without the whitespace at either end, and with every other run of it as one space. */
+    private static String withSingleSpaces(String comment)
+    {
+        return WHITESPACE.matcher(comment.trim()).replaceAll(" ");
     }
 }

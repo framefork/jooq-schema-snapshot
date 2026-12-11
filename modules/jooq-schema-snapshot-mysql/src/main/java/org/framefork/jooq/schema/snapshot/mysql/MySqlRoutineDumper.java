@@ -307,10 +307,12 @@ final class MySqlRoutineDumper
 
     /**
      * A type in MySQL's own spelling, with the character set and collation unless they are the default of every schema in the dump. A type without them
-     * takes the default of the database that is current when the routine is created, whatever schema the routine goes into.
+     * takes the default of the database that is current when the routine is created, whatever schema the routine goes into. A character set that affects
+     * the length of a text type is always there, for {@link MySqlRoutineReader}.
      */
     private static String type(String dtdIdentifier, @Nullable String characterSet, @Nullable String collation, @Nullable String defaultCollation)
     {
-        return characterSet == null || collation == null || collation.equals(defaultCollation) ? dtdIdentifier : dtdIdentifier + " CHARACTER SET " + characterSet + " COLLATE " + collation;
+        boolean isDefault = Objects.equals(collation, defaultCollation) && !MySqlTextTypes.affectsLength(characterSet);
+        return characterSet == null || collation == null || isDefault ? dtdIdentifier : dtdIdentifier + " CHARACTER SET " + characterSet + " COLLATE " + collation;
     }
 }

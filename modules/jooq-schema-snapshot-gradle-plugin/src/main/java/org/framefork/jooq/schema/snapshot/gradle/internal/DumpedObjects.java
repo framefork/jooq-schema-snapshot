@@ -34,6 +34,7 @@ final class DumpedObjects
      * A regular expression of the objects of the dumped schemas that the options leave out, which jOOQ's live side of the drift check leaves out as
      * well, or {@code null} when there are none. It does not look into the dump, whose names may hold a routine's argument types. Nor does it cover
      * routines left out by their mode: jOOQ has a switch of its own for them, where a pattern would also hit a table of the same name.
+     * Names match with their case, which jOOQ's patterns ignore by default and the dump's do not.
      */
     static @Nullable String leftOut(SnapshotDialect dialect, Connection connection, DumpOptions options) throws SQLException
     {
@@ -44,7 +45,7 @@ final class DumpedObjects
         if (options.views() == DumpMode.NONE) {
             names.addAll(dialect.viewNames(connection, options.schemas()));
         }
-        return names.isEmpty() ? null : names.stream().map(Pattern::quote).collect(Collectors.joining("|"));
+        return names.isEmpty() ? null : names.stream().map(name -> "(?-i:" + Pattern.quote(name) + ")").collect(Collectors.joining("|"));
     }
 
     private static boolean selects(DumpOptions options, String qualifiedName)

@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -55,9 +56,9 @@ import org.jspecify.annotations.Nullable;
  * <p>A file holds any number of statements, each ending with {@code ;} at the end of a line or standing in a {@code DELIMITER} block.
  * Each object's schema comes from its qualified name ({@code CREATE TABLE `s`.`t`}), else from the last {@code USE `s`;} in the file,
  * else from a file name {@code <schema>.<object>.sql}. Supported types of a column: the integer types,
- * {@code decimal}, {@code double}, {@code float}, {@code bit}, {@code date}, {@code datetime}, {@code timestamp}, {@code time},
- * {@code char}, {@code varchar}, {@code binary}, {@code varbinary}, {@code text}, {@code mediumtext}, {@code longtext},
- * {@code longblob}, {@code json} and {@code enum}.
+ * {@code decimal}, {@code double}, {@code float}, {@code bit}, {@code date}, {@code datetime}, {@code timestamp}, {@code time}, {@code year},
+ * {@code char}, {@code varchar}, {@code binary}, {@code varbinary}, the text and blob types, {@code json}, {@code enum}, {@code set}, the spatial
+ * types and {@code vector}.
  *
  * <p>What it encodes is MySQL's, not jOOQ's: what {@code information_schema} reports for what {@code SHOW CREATE} prints, and which of
  * it MySQLDatabase reads. Both can change with a MySQL or jOOQ release, so a build that can start the database should compare this
@@ -76,9 +77,8 @@ public final class MySqlDdlReader
 {
 
     private static final String SQL_SUFFIX = ".sql";
-    private static final Pattern VERSION_COMMENT = Pattern.compile("/\\*!\\d{5} (.*?) ?\\*/");
-    private static final Pattern PLAIN_PROJECTION = Pattern.compile("^select (.*) from `([^`]+)`\\.`([^`]+)`$", Pattern.DOTALL);
-    private static final Pattern PLAIN_PROJECTION_COLUMN = Pattern.compile("`[^`]+`\\.`[^`]+`\\.`([^`]+)` AS `([^`]+)`");
+    /** A version comment, or quoted text, which can hold what looks like one. */
+    private static final Pattern VERSION_COMMENT = Pattern.compile("/\\*!\\d{5} (.*?) ?\\*/|'(?:[^'\\\\]++|\\\\.|'')*+'|`(?:[^`]++|``)*+`", Pattern.DOTALL);
 
     private MySqlDdlReader()
     {
@@ -140,8 +140,11 @@ public final class MySqlDdlReader
         final boolean unsigned;
         boolean nullable = true;
         @Nullable String defaultValue;
+        /** Null when the definition names none. */
+        @Nullable String characterSet;
         boolean autoIncrement;
-        boolean invisible;
+        /** Whether MySQL adds INVISIBLE or NOT SECONDARY to the column's EXTRA. */
+        boolean otherExtra;
         @Nullable String generated;
         @Nullable String generationOption;
         String comment = "";
@@ -255,8 +258,10 @@ public final class MySqlDdlReader
         for (int i = 1; i < lines.length; i++) {
             String line = lines[i].strip();
             if (line.startsWith(")")) {
-                // The table options and partitioning: nothing jOOQ reads but the table comment.
+                // The table options and partitioning: nothing jOOQ reads but the table comment, and the character set where it decides the length of text columns.
                 table.comment = tableComment(line);
+                String characterSet = tableCharacterSet(line);
+                table.columns.stream().filter(column -> column.characterSet == null).forEach(column -> column.characterSet = characterSet);
                 closed = true;
                 break;
             }
@@ -264,7 +269,7 @@ public final class MySqlDdlReader
                 line = line.substring(0, line.length() - 1);
             }
             try {
-                parseElement(table, VERSION_COMMENT.matcher(line).replaceAll("$1"));
+                parseElement(table, unwrapVersionComments(line));
             } catch (IllegalArgumentException | IllegalStateException e) {
                 throw new MySqlDdlException(table.file + ":" + (firstLineIndex + i + 1) + ": " + e.getMessage(), e);
             }
@@ -274,11 +279,16 @@ public final class MySqlDdlReader
         }
     }
 
+    private static String unwrapVersionComments(String line)
+    {
+        return VERSION_COMMENT.matcher(line).replaceAll(match -> Matcher.quoteReplacement(match.group(1) != null ? match.group(1) : match.group()));
+    }
+
     private static void parseElement(ParsedTable table, String line)
     {
         MySqlLexer lexer = new MySqlLexer(line);
         if (line.startsWith("`")) {
-            table.columns.add(parseColumn(lexer));
+            table.columns.add(parseColumn(lexer, false));
         } else if (line.startsWith("PRIMARY KEY")) {
             lexer.expect("PRIMARY");
             lexer.expect("KEY");
@@ -329,6 +339,19 @@ public final class MySqlDdlReader
         return "";
     }
 
+    /** The default character set among the table options of a {@code CREATE TABLE}'s closing line, or null when there is none. */
+    private static @Nullable String tableCharacterSet(String closingLine)
+    {
+        MySqlLexer lexer = new MySqlLexer(closingLine);
+        while (!lexer.done()) {
+            String token = lexer.next();
+            if (token.regionMatches(true, 0, "CHARSET=", 0, "CHARSET=".length())) {
+                return token.substring("CHARSET=".length());
+            }
+        }
+        return null;
+    }
+
     private static ParsedForeignKey parseForeignKey(ParsedTable table, MySqlLexer lexer)
     {
         lexer.expect("CONSTRAINT");
@@ -362,7 +385,8 @@ public final class MySqlDdlReader
         return new ParsedForeignKey(name, columns, refSchema, refTable, refColumns, onDelete, onUpdate);
     }
 
-    private static ParsedColumn parseColumn(MySqlLexer lexer)
+    /** @param header whether the definition is a line of a {@link ViewColumnHeader}, which holds a default as information_schema reports it */
+    private static ParsedColumn parseColumn(MySqlLexer lexer, boolean header)
     {
         String name = lexer.identifier();
         String type = lexer.word().toLowerCase(Locale.ROOT);
@@ -378,15 +402,21 @@ public final class MySqlDdlReader
             switch (attribute) {
                 case "ZEROFILL", "VISIBLE" -> {
                 }
-                case "INVISIBLE" -> column.invisible = true;
+                case "INVISIBLE" -> column.otherExtra = true;
                 case "CHARACTER" -> {
                     lexer.expect("SET");
-                    lexer.word();
+                    column.characterSet = lexer.word();
                 }
-                case "COLLATE" -> lexer.word();
+                case "COLLATE", "SRID", "COLUMN_FORMAT", "STORAGE" -> lexer.word();
+                case "ENGINE_ATTRIBUTE", "SECONDARY_ENGINE_ATTRIBUTE" -> lexer.string();
                 case "NOT" -> {
-                    lexer.expect("NULL");
-                    column.nullable = false;
+                    if (lexer.peekIs("SECONDARY")) {
+                        lexer.next();
+                        column.otherExtra = true;
+                    } else {
+                        lexer.expect("NULL");
+                        column.nullable = false;
+                    }
                 }
                 case "NULL" -> column.nullable = true;
                 case "AUTO_INCREMENT" -> column.autoIncrement = true;
@@ -404,7 +434,7 @@ public final class MySqlDdlReader
                     column.generated = informationSchemaExpression(lexer.parenthesised());
                     column.generationOption = lexer.word().toUpperCase(Locale.ROOT);
                 }
-                case "DEFAULT" -> column.defaultValue = parseDefault(lexer);
+                case "DEFAULT" -> column.defaultValue = type.endsWith("binary") && !header ? parseBinaryDefault(lexer) : parseDefault(lexer);
                 default -> throw lexer.fail("unexpected column attribute " + attribute);
             }
         }
@@ -434,6 +464,31 @@ public final class MySqlDdlReader
             return "b" + lexer.string();
         }
         return lexer.word();
+    }
+
+    /**
+     * The default of a {@code binary} or {@code varbinary} column. SHOW CREATE TABLE prints it as a string, or as {@code 0x00FF} when it is no UTF-8, and
+     * information_schema reports its bytes in hexadecimal, up to the first zero byte.
+     */
+    private static @Nullable String parseBinaryDefault(MySqlLexer lexer)
+    {
+        String next = lexer.peek();
+        byte[] bytes;
+        if (next.startsWith("'")) {
+            bytes = MySqlLexer.unquoteString(lexer.string()).getBytes(StandardCharsets.UTF_8);
+        } else if (next.startsWith("0x")) {
+            bytes = HexFormat.of().parseHex(lexer.word().substring(2));
+        } else {
+            return parseDefault(lexer);
+        }
+        if (bytes.length == 0) {
+            return "";
+        }
+        int length = 0;
+        while (length < bytes.length && bytes[length] != 0) {
+            length++;
+        }
+        return "0x" + HexFormat.of().withUpperCase().formatHex(bytes, 0, length);
     }
 
     private record KeyParts(List<String> columns, boolean functional, Set<String> descending)
@@ -493,14 +548,15 @@ public final class MySqlDdlReader
         List<String> names = head.columns() != null ? head.columns() : selectAliases(select);
         table.view = true;
         if (names == null || !select.equals(MySqlViewPlaceholder.select(names))) {
-            // information_schema.VIEWS.VIEW_DEFINITION is the select; MySQLDatabase prefixes it with `create view <name> as`.
-            table.viewDefinition = "create view `" + table.name + "` as " + select;
+            // information_schema.VIEWS.VIEW_DEFINITION is the select; MySQLDatabase prefixes it with `create view <name> as`, in upper case when the
+            // select starts with no lower-case letter, such as with a parenthesis.
+            table.viewDefinition = Character.isLowerCase(select.charAt(0)) ? "create view `" + table.name + "` as " + select : "CREATE VIEW `" + table.name + "` AS " + select;
         }
 
         if (!header.isEmpty()) {
             for (int i = 0; i < header.size(); i++) {
                 try {
-                    table.columns.add(parseColumn(new MySqlLexer(header.get(i))));
+                    table.columns.add(parseColumn(new MySqlLexer(header.get(i)), true));
                 } catch (IllegalArgumentException e) {
                     throw new MySqlDdlException(table.file + ":" + headerLines.get(i) + ": " + e.getMessage(), e);
                 }
@@ -580,20 +636,41 @@ public final class MySqlDdlReader
     /** The select as a {@link PlainProjection}, or null when it is none. */
     static @Nullable PlainProjection plainProjection(String select)
     {
-        Matcher projection = PLAIN_PROJECTION.matcher(select);
-        if (!projection.find()) {
+        MySqlLexer lexer = new MySqlLexer(select);
+        try {
+            lexer.expect("select");
+            if (lexer.peekIs("distinct")) {
+                lexer.next();
+            }
+            SchemaObject source = null;
+            List<String[]> columns = new ArrayList<>();
+            while (true) {
+                SchemaObject table = qualifiedName(lexer);
+                lexer.expect(".");
+                String column = lexer.identifier();
+                lexer.expect("AS");
+                columns.add(new String[] {column, lexer.identifier()});
+                if (source != null && !source.equals(table)) {
+                    return null;
+                }
+                source = table;
+                if (lexer.peek().equals(",")) {
+                    lexer.next();
+                    continue;
+                }
+                lexer.expect("from");
+                return source.equals(qualifiedName(lexer)) && lexer.done() ? new PlainProjection(source, columns) : null;
+            }
+        } catch (IllegalArgumentException e) {
             return null;
         }
-        List<String[]> columns = new ArrayList<>();
-        Matcher column = PLAIN_PROJECTION_COLUMN.matcher(projection.group(1));
-        while (column.find()) {
-            columns.add(new String[] {column.group(1), column.group(2)});
-        }
-        List<String> aliases = selectAliases(select);
-        if (aliases == null || columns.size() != aliases.size()) {
-            return null;
-        }
-        return new PlainProjection(new SchemaObject(projection.group(2), projection.group(3)), columns);
+    }
+
+    private static SchemaObject qualifiedName(MySqlLexer lexer)
+    {
+        String schema = lexer.identifier();
+        lexer.expect(".");
+        return new SchemaObject(schema, lexer.identifier());
     }
 
     private static String missingHeader(ParsedTable table, String reason)
@@ -603,32 +680,44 @@ public final class MySqlDdlReader
             + "WHERE TABLE_SCHEMA = '" + table.schema + "' AND TABLE_NAME = '" + table.name + "' ORDER BY ORDINAL_POSITION reports them";
     }
 
-    /** The top-level {@code AS `alias`} of every item of the select list, or null when an item has none. */
+    /**
+     * The aliases of a view's select, the {@code AS `alias`} at the end of every item of its select list, or null when an item has none. A view that
+     * combines several selects takes the names of the first one, which MySQL can print in parentheses, and a {@code with} clause comes before it. The
+     * columns of {@code values} have the names MySQL gives them.
+     */
     static @Nullable List<String> selectAliases(String select)
     {
         MySqlLexer lexer = new MySqlLexer(select);
+        try {
+            skipWithClause(lexer);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        while (lexer.peek().equals("(")) {
+            lexer.next();
+        }
+        if (lexer.peekIs("values")) {
+            return rowColumns(lexer);
+        }
         if (!lexer.peekIs("select")) {
             return null;
         }
         lexer.next();
         List<String> aliases = new ArrayList<>();
         int depth = 0;
-        String previous = null;
-        String last = null;
+        String previous = "";
+        String last = "";
         while (true) {
             String token = lexer.next();
-            boolean end = token.isEmpty() || (depth == 0 && (token.equals(",") || token.equalsIgnoreCase("from")));
-            if (end) {
-                if (last == null || !"AS".equalsIgnoreCase(previous) || !last.startsWith("`")) {
-                    return null;
-                }
+            // Nothing but an item's end has an alias outside of parentheses.
+            boolean alias = depth == 0 && previous.equalsIgnoreCase("AS") && last.startsWith("`");
+            if (alias) {
                 aliases.add(MySqlLexer.unquoteIdentifier(last));
                 if (!token.equals(",")) {
                     return aliases;
                 }
-                previous = null;
-                last = null;
-                continue;
+            } else if (token.isEmpty() || (depth == 0 && (token.equals(",") || token.equals(")") || token.equalsIgnoreCase("from")))) {
+                return null;
             }
             if (token.equals("(")) {
                 depth++;
@@ -640,10 +729,55 @@ public final class MySqlDdlReader
         }
     }
 
-    /** information_schema stores expressions with {@code \'} where SHOW CREATE writes {@code '}. */
+    /** The names MySQL gives the columns of {@code values row(1,2),row(3,4)}: column_0, column_1 and so on. Null when the first row does not read. */
+    private static @Nullable List<String> rowColumns(MySqlLexer lexer)
+    {
+        try {
+            lexer.expect("values");
+            lexer.expect("row");
+            MySqlLexer row = new MySqlLexer(lexer.parenthesised());
+            List<String> columns = new ArrayList<>(List.of("column_0"));
+            while (!row.done()) {
+                if (row.peek().equals("(")) {
+                    row.parenthesised();
+                } else if (row.next().equals(",")) {
+                    columns.add("column_" + columns.size());
+                }
+            }
+            return columns;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /** Reads past {@code with recursive `a` (`x`) as (…), `b` as (…)}, when the select starts with it. */
+    private static void skipWithClause(MySqlLexer lexer)
+    {
+        if (!lexer.peekIs("with")) {
+            return;
+        }
+        lexer.next();
+        if (lexer.peekIs("recursive")) {
+            lexer.next();
+        }
+        while (true) {
+            lexer.identifier();
+            if (lexer.peek().equals("(")) {
+                lexer.parenthesised();
+            }
+            lexer.expect("as");
+            lexer.parenthesised();
+            if (!lexer.peek().equals(",")) {
+                return;
+            }
+            lexer.next();
+        }
+    }
+
+    /** information_schema reports an expression with a backslash in front of every {@code '} and {@code \} that SHOW CREATE prints. */
     private static String informationSchemaExpression(String expression)
     {
-        return expression.replace("'", "\\'");
+        return expression.replace("\\", "\\\\").replace("'", "\\'");
     }
 
     private static ForeignKeyRule rule(String action)
@@ -715,8 +849,13 @@ public final class MySqlDdlReader
                     .orElseThrow(() -> new MySqlDdlException(view.location() + ": the view selects " + pair[0] + ", which " + source.qualifiedName() + " does not define"));
                 ParsedColumn column = new ParsedColumn(pair[1], sourceColumn.type, sourceColumn.args, sourceColumn.unsigned);
                 column.nullable = sourceColumn.nullable;
+                column.characterSet = sourceColumn.characterSet;
                 // A view column over an AUTO_INCREMENT column reports DEFAULT 0.
                 column.defaultValue = sourceColumn.autoIncrement ? "0" : sourceColumn.defaultValue;
+                if (column.type.endsWith("blob") || column.type.endsWith("text")) {
+                    // A view column over one of these reports no default.
+                    column.defaultValue = null;
+                }
                 // A view column over a generated column is no generated column: MySQL reports no generation expression for it.
                 // A view column reports the comment of the table column it selects.
                 column.comment = sourceColumn.comment;
@@ -847,15 +986,17 @@ public final class MySqlDdlReader
                 case "decimal" -> {
                     dataType = "decimal";
                     precision = n == null ? 10 : n;
-                    scale = c.args.size() > 1 ? Objects.requireNonNull(integerOrNull(c.args.get(1)), "decimal scale") : 0;
+                    scale = decimals(c);
                 }
                 case "double" -> {
                     dataType = "double";
-                    precision = 22;
+                    precision = n == null ? MySqlFloats.DOUBLE_PRECISION : n;
+                    scale = decimals(c);
                 }
                 case "float" -> {
                     dataType = "float";
-                    precision = 12;
+                    precision = n == null ? MySqlFloats.FLOAT_PRECISION : n;
+                    scale = decimals(c);
                 }
                 case "bit" -> {
                     dataType = "bit";
@@ -872,15 +1013,23 @@ public final class MySqlDdlReader
                     dataType = c.type;
                     length = n;
                 }
-                case "text" -> {
-                    dataType = "text";
+                case "tinytext", "text", "mediumtext", "longtext" -> {
+                    dataType = c.type;
+                    length = MySqlTextTypes.length(c.type, c.characterSet);
+                }
+                case "tinyblob" -> {
+                    dataType = c.type;
+                    length = 255;
+                }
+                case "blob" -> {
+                    dataType = c.type;
                     length = 65535;
                 }
-                case "mediumtext" -> {
-                    dataType = "mediumtext";
+                case "mediumblob" -> {
+                    dataType = c.type;
                     length = 16777215;
                 }
-                case "longtext", "longblob" -> {
+                case "longblob" -> {
                     dataType = c.type;
                     length = -1;
                 }
@@ -888,7 +1037,17 @@ public final class MySqlDdlReader
                     dataType = "enum(" + String.join(",", c.args) + ")";
                     length = c.args.stream().mapToInt(literal -> MySqlLexer.unquoteString(literal).length()).max().orElse(0);
                 }
-                case "date", "json" -> dataType = c.type;
+                case "set" -> {
+                    // All the literals with commas between them.
+                    dataType = "set";
+                    length = c.args.stream().mapToInt(literal -> MySqlLexer.unquoteString(literal).length()).sum() + c.args.size() - 1;
+                }
+                case "vector" -> {
+                    // The length in bytes, 4 for each element.
+                    dataType = "vector";
+                    length = 4 * (n == null ? 2048 : n);
+                }
+                case "date", "year", "json", "geometry", "point", "linestring", "polygon", "multipoint", "multilinestring", "multipolygon", "geomcollection" -> dataType = c.type;
                 default -> throw new MySqlDdlException(table.location() + ": column " + c.name + " has the type " + c.type + ", which the reader does not support");
             }
             Column column = new Column().withTableCatalog("").withTableSchema(table.schema).withTableName(table.name).withColumnName(c.name)
@@ -898,11 +1057,12 @@ public final class MySqlDdlReader
                 // The user type MySQLDatabase gives an ENUM column; MySqlSnapshotDatabase declares the enum under it.
                 column.withUdtSchema(table.schema).withUdtName(table.name + "_" + c.name);
             }
-            // MySQLTableDefinition compares EXTRA with exactly auto_increment, STORED GENERATED and VIRTUAL GENERATED, and MySQL adds INVISIBLE to it.
-            if (c.autoIncrement && !c.invisible) {
+            MySqlUserTypes.addTo(column);
+            // MySQLTableDefinition compares EXTRA with exactly auto_increment, STORED GENERATED and VIRTUAL GENERATED, and MySQL adds INVISIBLE or NOT SECONDARY to it.
+            if (c.autoIncrement && !c.otherExtra) {
                 column.withIsIdentity(true).withIdentityGeneration(IdentityGeneration.BY_DEFAULT);
             }
-            if (c.generated != null && !c.invisible) {
+            if (c.generated != null && !c.otherExtra) {
                 column.withIsGenerated(true).withGenerationExpression(c.generated).withGenerationOption(c.generationOption);
             }
             return column;
@@ -911,6 +1071,12 @@ public final class MySqlDdlReader
         private static String integerType(ParsedColumn c)
         {
             return c.type + (c.unsigned ? "unsigned" : "") + (c.args.isEmpty() ? "" : "(" + c.args.getFirst() + ")");
+        }
+
+        /** The second argument of the type, 0 without one. */
+        private static int decimals(ParsedColumn c)
+        {
+            return c.args.size() > 1 ? Objects.requireNonNull(integerOrNull(c.args.get(1)), "the decimals of " + c.name) : 0;
         }
 
         private static @Nullable Integer integerOrNull(String value)

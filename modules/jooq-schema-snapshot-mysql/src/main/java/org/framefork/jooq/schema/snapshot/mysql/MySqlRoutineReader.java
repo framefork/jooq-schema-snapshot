@@ -105,6 +105,7 @@ final class MySqlRoutineReader
         String name = lexer.word().toLowerCase(Locale.ROOT);
         List<String> args = lexer.peek().equals("(") ? lexer.parenthesisedList() : List.of();
         boolean unsigned = false;
+        String characterSet = null;
         while (true) {
             if (lexer.peekIs("unsigned")) {
                 lexer.next();
@@ -114,12 +115,12 @@ final class MySqlRoutineReader
             } else if (lexer.peekIs("CHARACTER")) {
                 lexer.next();
                 lexer.expect("SET");
-                lexer.word();
+                characterSet = lexer.word();
             } else if (lexer.peekIs("COLLATE")) {
                 lexer.next();
                 lexer.word();
             } else {
-                return type(name, args, unsigned);
+                return type(name, args, unsigned, characterSet);
             }
         }
     }
@@ -128,7 +129,7 @@ final class MySqlRoutineReader
      * The lengths, precisions and scales MySQL reports for a parameter. It reports no precision of a date or time type, which it does for a column.
      * MySQLRoutineDefinition reads neither the display width of {@code tinyint(1)} nor the literals of an enum.
      */
-    private static ParsedType type(String name, List<String> args, boolean unsigned)
+    private static ParsedType type(String name, List<String> args, boolean unsigned, @Nullable String characterSet)
     {
         return switch (name) {
             case "tinyint" -> integer(name, unsigned, 3);
@@ -148,11 +149,12 @@ final class MySqlRoutineReader
             }
             // The length in bytes, 4 for each element.
             case "vector" -> new ParsedType(name, 4 * number(name, args, 0, 2048), 0, 0);
-            case "tinytext", "tinyblob" -> new ParsedType(name, 255, 0, 0);
-            case "text", "blob" -> new ParsedType(name, 65535, 0, 0);
-            case "mediumtext", "mediumblob" -> new ParsedType(name, 16777215, 0, 0);
+            case "tinytext", "text", "mediumtext", "longtext" -> new ParsedType(name, MySqlTextTypes.length(name, characterSet), 0, 0);
+            case "tinyblob" -> new ParsedType(name, 255, 0, 0);
+            case "blob" -> new ParsedType(name, 65535, 0, 0);
+            case "mediumblob" -> new ParsedType(name, 16777215, 0, 0);
             // 4294967295 as jOOQ's int.
-            case "longtext", "longblob" -> new ParsedType(name, -1, 0, 0);
+            case "longblob" -> new ParsedType(name, -1, 0, 0);
             case "enum" -> new ParsedType(name, args.stream().mapToInt(MySqlRoutineReader::characters).max().orElse(0), 0, 0);
             // All the literals with commas between them.
             case "set" -> new ParsedType(name, args.stream().mapToInt(MySqlRoutineReader::characters).sum() + args.size() - 1, 0, 0);

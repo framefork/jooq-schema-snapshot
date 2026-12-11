@@ -24,6 +24,15 @@ class MySql9DriftTest extends MySqlDriftSuite
         return "mysql:9.7.4";
     }
 
+    @Override
+    void extendTheFixture() throws SQLException
+    {
+        try (Connection connection = root(); Statement statement = connection.createStatement()) {
+            statement.execute("ALTER TABLE `app`.`sites` ADD COLUMN `embedding` vector(3) DEFAULT NULL, ADD COLUMN `any_embedding` vector NOT NULL COMMENT 'of any size'");
+            statement.execute("CREATE OR REPLACE VIEW `app`.`site_list` AS SELECT * FROM `app`.`sites`");
+        }
+    }
+
     @Test
     void aJavaScriptRoutineHasASignatureButNoBodyInADump(@TempDir Path liveDir) throws Exception
     {

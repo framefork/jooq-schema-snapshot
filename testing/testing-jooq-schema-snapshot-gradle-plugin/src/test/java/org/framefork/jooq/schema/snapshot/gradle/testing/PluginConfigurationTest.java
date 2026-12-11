@@ -82,6 +82,22 @@ class PluginConfigurationTest
     }
 
     @Test
+    void theViewModeOfATaskTheBuildRegistersFollowsItsHeaderMode()
+    {
+        ConsumerBuild build = consumer("""
+            fun viewsOf(header: String?): String {
+                val task = tasks.create<org.framefork.jooq.schema.snapshot.gradle.ExportJooqSnapshot>("export" + header)
+                header?.let { task.viewColumnHeader.set(it) }
+                return header + "=" + task.views.get()
+            }
+
+            println("VIEWS " + listOf(null, "always", "when-needed", "never").map { viewsOf(it) })
+            """);
+
+        assertThat(build.build("help").getOutput()).contains("VIEWS [null=signatures, always=signatures, when-needed=signatures, never=full]");
+    }
+
+    @Test
     void bothSourcesFailWhileTheBuildScriptIsEvaluated()
     {
         ConsumerBuild build = consumer("""
