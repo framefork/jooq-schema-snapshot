@@ -43,7 +43,7 @@ Every rule below was found by diffing the reader's model against a live `XMLGene
 ## Enums
 
 - An ENUM column's `data_type` is its full type, `enum('A','B')`, and its user type is `<schema>.<table>_<column>`, the name `MySQLDatabase` gives the generated enum.
-- jOOQ's information_schema format has no element for enum literals and the open-source `XMLDatabase` declares no enums, so `MySqlSnapshotDatabase` declares one enum per such column, parsing the literals from the data type the way `MySQLDatabase` does.
+- jOOQ's information_schema format has no element for enum literals and the open-source `XMLDatabase` declares no enums, so `MySqlSnapshotDatabase` declares one enum per such column, parsing the literals from the data type the way `MySQLDatabase` does. The enum takes the comment of its column.
 - jOOQ's `XMLGenerator` export of a live database loses the literals; `MySqlEnumColumns` puts them back from `information_schema.COLUMNS` before the drift check compares the two models.
 
 ## Keys and constraints

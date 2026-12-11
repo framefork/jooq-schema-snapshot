@@ -18,7 +18,7 @@ CREATE TABLE `app`.`customers` (
 CREATE TABLE `app`.`orders` (
   `id` bigint unsigned NOT NULL AUTO_INCREMENT,
   `customer_id` bigint unsigned NOT NULL,
-  `status` enum('NEW','PAID','SHIPPED','CANCELLED') NOT NULL DEFAULT 'NEW',
+  `status` enum('NEW','PAID','SHIPPED','CANCELLED') NOT NULL DEFAULT 'NEW' COMMENT 'how far the order''s delivery is ',
   `express` tinyint(1) NOT NULL DEFAULT '0',
   `note` varchar(200) DEFAULT NULL COMMENT ' free text, it''s optional',
   `created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),

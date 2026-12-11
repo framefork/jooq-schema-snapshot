@@ -35,7 +35,7 @@ import org.jooq.tools.csv.CSVReader;
  *
  * <p>jOOQ's information_schema format has no element for enum literals, and OSS {@code XMLDatabase} declares no enums. So {@link MySqlDdlReader}
  * writes an ENUM column with its full type ({@code enum('A','B')}) as the data type and {@code <table>_<column>} as its user type, the name
- * {@code MySQLDatabase} gives it, and this class declares an enum of that name with the literals parsed from the data type, as
+ * {@code MySQLDatabase} gives it, and this class declares an enum of that name with the literals parsed from the data type and the column's comment, as
  * {@code MySQLDatabase} does, so JavaGenerator links the column to it.
  */
 public class MySqlSnapshotDatabase extends SnapshotXMLDatabase
@@ -68,7 +68,7 @@ public class MySqlSnapshotDatabase extends SnapshotXMLDatabase
                     if (!literals.matches() || userType == null) {
                         continue;
                     }
-                    DefaultEnumDefinition definition = new DefaultEnumDefinition(schema, userType.last(), null, true);
+                    DefaultEnumDefinition definition = new DefaultEnumDefinition(schema, userType.last(), column.getComment(), true);
                     // The same parsing as MySQLDatabase.getEnums0(): comma separated, single-quoted, strict quotes.
                     try {
                         for (String literal : new CSVReader(new StringReader(literals.group(1)), ',', '\'', true).readNext()) {
