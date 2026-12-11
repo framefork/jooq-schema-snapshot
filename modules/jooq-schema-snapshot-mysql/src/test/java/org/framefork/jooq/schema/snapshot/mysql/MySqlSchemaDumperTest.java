@@ -46,6 +46,9 @@ class MySqlSchemaDumperTest
             .isEqualTo("CREATE TABLE `app-main`.`t` (\n  `t` int NOT NULL\n) ENGINE=InnoDB");
         assertThat(MySqlSchemaDumper.qualify("CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select `x`.`v` AS `v` from `s`.`x`", new MySqlSchemaDumper.DumpedObject("s", "v", true)))
             .isEqualTo("CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` AS select `x`.`v` AS `v` from `s`.`x`");
+        // SHOW CREATE VIEW qualifies the name of a view outside the connection's current database.
+        assertThat(MySqlSchemaDumper.qualify("CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` AS select `x`.`v` AS `v` from `s`.`x`", new MySqlSchemaDumper.DumpedObject("s", "v", true)))
+            .isEqualTo("CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `s`.`v` AS select `x`.`v` AS `v` from `s`.`x`");
     }
 
     @Test

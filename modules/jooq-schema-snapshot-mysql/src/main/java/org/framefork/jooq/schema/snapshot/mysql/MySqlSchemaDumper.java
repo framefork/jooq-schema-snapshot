@@ -114,17 +114,25 @@ public final class MySqlSchemaDumper implements SchemaDumper
         };
     }
 
-    /** {@code CREATE TABLE `t`} and {@code VIEW `v` AS} as SHOW CREATE prints them, with the schema added to the name. */
+    /**
+     * {@code CREATE TABLE `t`} and {@code VIEW `v` AS} as {@code SHOW CREATE} prints them, with the schema added to the name. {@code SHOW CREATE VIEW}
+     * adds it by itself to a view outside the connection's current database.
+     */
     static String qualify(String statement, DumpedObject object)
     {
         String unqualified = MySqlViewColumnHeader.quoteIdentifier(object.name());
         String qualified = MySqlViewColumnHeader.quoteIdentifier(object.schema()) + "." + unqualified;
         String prefix = object.view() ? " VIEW " : "CREATE TABLE ";
-        int at = statement.indexOf(prefix + unqualified + (object.view() ? " AS " : " ("));
-        if (at < 0) {
-            throw new IllegalArgumentException("Not a SHOW CREATE statement of " + object.schema() + "." + object.name() + ": " + statement);
+        String suffix = object.view() ? " AS " : " (";
+        int at = statement.indexOf(prefix);
+        int name = at + prefix.length();
+        if (at >= 0 && statement.startsWith(qualified + suffix, name)) {
+            return statement;
         }
-        return statement.substring(0, at + prefix.length()) + qualified + statement.substring(at + prefix.length() + unqualified.length());
+        if (at >= 0 && statement.startsWith(unqualified + suffix, name)) {
+            return statement.substring(0, name) + qualified + statement.substring(name + unqualified.length());
+        }
+        throw new IllegalArgumentException("Not a SHOW CREATE statement of " + object.schema() + "." + object.name() + ": " + statement);
     }
 
     /** {@code SHOW CREATE} output without what depends on the data or on who created the object. */

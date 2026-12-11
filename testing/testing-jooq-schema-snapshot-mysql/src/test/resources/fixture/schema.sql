@@ -61,3 +61,7 @@ CREATE TABLE `app_reporting`.`daily_sales` (
   `orders` smallint unsigned NOT NULL DEFAULT '0',
   PRIMARY KEY (`day`)
 ) ENGINE=InnoDB;
+
+CREATE VIEW `app_reporting`.`busy_days` AS SELECT `app_reporting`.`daily_sales`.`day` AS `day`, `app_reporting`.`daily_sales`.`orders` AS `orders` FROM `app_reporting`.`daily_sales`;
+
+CREATE VIEW `app_reporting`.`monthly_sales` AS SELECT extract(YEAR_MONTH FROM `day`) AS `month`, sum(`amount`) AS `amount` FROM `app_reporting`.`daily_sales` GROUP BY extract(YEAR_MONTH FROM `day`);
