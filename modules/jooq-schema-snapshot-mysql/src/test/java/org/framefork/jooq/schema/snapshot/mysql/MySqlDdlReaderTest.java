@@ -864,7 +864,9 @@ class MySqlDdlReaderTest
         assertThat(MySqlDdlReader.selectAliases("select 1 AS `one`,'from' AS `text` union select 2 AS `2`,'x' AS `x`")).containsExactly("one", "text");
         assertThat(MySqlDdlReader.selectAliases("select 1 AS `one` limit 1")).containsExactly("one");
         assertThat(MySqlDdlReader.selectAliases("select NULL AS `one` from DUAL  where false")).containsExactly("one");
-        assertThat(MySqlDdlReader.selectAliases("values row(1,2)")).isNull();
+        assertThat(MySqlDdlReader.selectAliases("values row(1,concat('a,',2)),row(3,4)")).containsExactly("column_0", "column_1");
+        assertThat(MySqlDdlReader.selectAliases("(values row(1) limit 1) union select 2 AS `2`")).containsExactly("column_0");
+        assertThat(MySqlDdlReader.selectAliases("values 1")).isNull();
         assertThat(MySqlDdlReader.selectAliases("with `x` as select 1")).isNull();
     }
 

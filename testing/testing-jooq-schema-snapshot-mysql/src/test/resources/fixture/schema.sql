@@ -126,6 +126,8 @@ SELECT `big`.`id`, `steps`.`n` FROM `big` JOIN `steps`;
 
 CREATE VIEW `app`.`first_ids` (`first`) AS (SELECT `id` FROM `app`.`orders` LIMIT 1) UNION ALL (SELECT `id` FROM `app`.`order_items` LIMIT 1);
 
+CREATE VIEW `app`.`value_rows` AS VALUES ROW(1, concat('a, ', 'b')), ROW(2, 'c');
+
 CREATE VIEW `app`.`numbers` AS SELECT 1 AS `one`, 'from' AS `text` UNION SELECT 2, 'x' LIMIT 1;
 
 CREATE VIEW `app`.`counts` AS SELECT `app`.`orders`.`id` AS `id` FROM `app`.`orders` UNION SELECT count(0) FROM `app`.`customers`;

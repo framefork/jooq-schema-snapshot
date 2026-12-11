@@ -682,7 +682,8 @@ public final class MySqlDdlReader
 
     /**
      * The aliases of a view's select, the {@code AS `alias`} at the end of every item of its select list, or null when an item has none. A view that
-     * combines several selects takes the names of the first one, which MySQL can print in parentheses, and a {@code with} clause comes before it.
+     * combines several selects takes the names of the first one, which MySQL can print in parentheses, and a {@code with} clause comes before it. The
+     * columns of {@code values} have the names MySQL gives them.
      */
     static @Nullable List<String> selectAliases(String select)
     {
@@ -694,6 +695,9 @@ public final class MySqlDdlReader
         }
         while (lexer.peek().equals("(")) {
             lexer.next();
+        }
+        if (lexer.peekIs("values")) {
+            return rowColumns(lexer);
         }
         if (!lexer.peekIs("select")) {
             return null;
@@ -722,6 +726,27 @@ public final class MySqlDdlReader
             }
             previous = last;
             last = token;
+        }
+    }
+
+    /** The names MySQL gives the columns of {@code values row(1,2),row(3,4)}: column_0, column_1 and so on. Null when the first row does not read. */
+    private static @Nullable List<String> rowColumns(MySqlLexer lexer)
+    {
+        try {
+            lexer.expect("values");
+            lexer.expect("row");
+            MySqlLexer row = new MySqlLexer(lexer.parenthesised());
+            List<String> columns = new ArrayList<>(List.of("column_0"));
+            while (!row.done()) {
+                if (row.peek().equals("(")) {
+                    row.parenthesised();
+                } else if (row.next().equals(",")) {
+                    columns.add("column_" + columns.size());
+                }
+            }
+            return columns;
+        } catch (IllegalArgumentException e) {
+            return null;
         }
     }
 
