@@ -85,7 +85,9 @@ public final class MySqlSchemaDumper implements SchemaDumper
             } else if (object.view()) {
                 String definition = viewDefinition(connection, object.schema(), object.name());
                 String statement = qualify(normalize(withViewDefinition(showCreate(connection, "VIEW", object.schema(), object.name()), definition)), object);
-                List<String> header = needsHeader(options.viewColumnHeader(), definition, tables) ? viewColumnHeader(connection, object.schema(), object.name()) : List.of();
+                List<String> header = needsHeader(options.viewColumnHeader(), definition, tables)
+                    || (options.viewColumnHeader() == ViewColumnHeader.Mode.WHEN_NEEDED && hasBitColumn(connection, object.schema(), object.name()))
+                    ? viewColumnHeader(connection, object.schema(), object.name()) : List.of();
                 result.add(SnapshotObject.view(object.schema(), object.name(), header, statement));
             } else {
                 String statement = qualify(normalize(showCreate(connection, "TABLE", object.schema(), object.name())), object);
@@ -114,7 +116,7 @@ public final class MySqlSchemaDumper implements SchemaDumper
 
     /**
      * Whether a view gets a header in this mode. {@link ViewColumnHeader.Mode#WHEN_NEEDED} leaves it out only for a plain projection of a table that is
-     * in the dump, the one kind of view {@link MySqlDdlReader} types by itself.
+     * in the dump, without a {@code bit} column, the one kind of view {@link MySqlDdlReader} types by itself.
      */
     static boolean needsHeader(ViewColumnHeader.Mode mode, String select, Set<SchemaObject> dumpedTables)
     {
@@ -293,6 +295,21 @@ public final class MySqlSchemaDumper implements SchemaDumper
         String name = MySqlViewColumnHeader.quoteIdentifier(view.schema()) + "." + MySqlViewColumnHeader.quoteIdentifier(view.name());
         return SnapshotObject.view(view.schema(), view.name(), List.copyOf(columns.values()),
             "CREATE VIEW " + name + " AS " + MySqlViewPlaceholder.select(List.copyOf(columns.keySet())));
+    }
+
+    /**
+     * Whether the view has a {@code bit} column. Through a view, MySQL 8.4 reports the default of such a table column and MySQL 9.7 another one, so the
+     * reader cannot know it.
+     */
+    private static boolean hasBitColumn(Connection connection, String schema, String view) throws SQLException
+    {
+        try (PreparedStatement statement = connection.prepareStatement("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND DATA_TYPE = 'bit'")) {
+            statement.setString(1, schema);
+            statement.setString(2, view);
+            try (ResultSet rs = statement.executeQuery()) {
+                return rs.next();
+            }
+        }
     }
 
     private static List<String> viewColumnHeader(Connection connection, String schema, String view) throws SQLException

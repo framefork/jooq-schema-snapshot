@@ -51,6 +51,8 @@ CREATE TABLE `app`.`flyway_schema_history` (
 CREATE TABLE `app`.`events` (
   `seq` bigint unsigned NOT NULL AUTO_INCREMENT INVISIBLE,
   `name` varchar(50) NOT NULL DEFAULT '/*!80000 x */' COMMENT 'it''s /*!80023 INVISIBLE */ or \\'' not',
+  `marks` bit(3) DEFAULT b'101',
+  `open` bit(1) NOT NULL DEFAULT b'1',
   `name_length` int GENERATED ALWAYS AS (char_length(`name`)) STORED INVISIBLE,
   `name_lower` varchar(50) GENERATED ALWAYS AS (lower(`name`)) VIRTUAL INVISIBLE,
   PRIMARY KEY (`seq`)
@@ -113,6 +115,8 @@ CREATE VIEW `app`.`numbers` AS SELECT 1 AS `one`, 'from' AS `text` UNION SELECT 
 CREATE VIEW `app`.`counts` AS SELECT `app`.`orders`.`id` AS `id` FROM `app`.`orders` UNION SELECT count(0) FROM `app`.`customers`;
 
 CREATE VIEW `app`.`odd_names` AS SELECT `app`.`events`.`name` AS `we``ird, name`, `app`.`events`.`seq` AS `AS` FROM `app`.`events`;
+
+CREATE VIEW `app`.`event_marks` AS SELECT `app`.`events`.`marks` AS `marks`, `app`.`events`.`open` AS `open` FROM `app`.`events`;
 
 CREATE VIEW `app`.`event_names` AS SELECT `app`.`events`.`seq` AS `seq`, `app`.`events`.`name` AS `name`, `app`.`events`.`name_length` AS `name_length` FROM `app`.`events`;
 
