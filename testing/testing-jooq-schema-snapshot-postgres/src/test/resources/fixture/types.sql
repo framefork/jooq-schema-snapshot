@@ -139,3 +139,15 @@ COMMENT ON TYPE elsewhere.state IS 'not generated';
 CREATE SEQUENCE app.counter;
 CREATE TYPE app.counter AS ENUM ('one');
 COMMENT ON TYPE app.counter IS 'the enum, on the sequence';
+
+-- The same types in views, and in materialized views, whose columns jOOQ reads differently.
+-- live app_reporting/tables/SummaryView.java: DSL.name("amount_array"), Domains.AMOUNTS.getDataType().array()
+CREATE VIEW app_reporting.summary_view AS SELECT * FROM app_reporting.summary;
+CREATE VIEW app.odd_arrays_view AS SELECT * FROM app.odd_arrays;
+CREATE VIEW app.states_view AS SELECT * FROM app.states;
+-- live app_reporting/tables/StoredSummary.java: DSL.name("amount"), SQLDataType.NUMERIC(12, 2)
+-- live app_reporting/tables/StoredSummary.java: DSL.name("over_checked"), Domains.CHECKED.getDataType()
+-- live app_reporting/tables/StoredSummary.java: DSL.name("over_enum"), SQLDataType.VARCHAR.asEnumDataType(State.class)
+CREATE MATERIALIZED VIEW app_reporting.stored_summary AS SELECT * FROM app_reporting.summary;
+CREATE MATERIALIZED VIEW app.stored_odd_arrays AS SELECT * FROM app.odd_arrays;
+CREATE MATERIALIZED VIEW app.stored_states AS SELECT * FROM app.states;

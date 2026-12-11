@@ -105,10 +105,17 @@ public final class PostgresSnapshotDialect implements SnapshotDialect
         }
     }
 
-    /** From {@code pg_class}, without reading any definition, see {@link PostgresSchemaDumper#objectNames}. */
+    /** From {@code pg_class} and {@code pg_type}, without reading any definition, see {@link PostgresSchemaDumper#objectNames}. */
     @Override
     public SortedSet<String> objectNames(Connection connection, List<String> schemas) throws SQLException
     {
         return PostgresSchemaDumper.objectNames(connection, schemas);
+    }
+
+    /** From {@code pg_class}, without reading any definition, see {@link PostgresSchemaDumper#viewNames}. */
+    @Override
+    public SortedSet<String> viewNames(Connection connection, List<String> schemas) throws SQLException
+    {
+        return PostgresSchemaDumper.viewNames(connection, schemas);
     }
 }

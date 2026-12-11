@@ -22,6 +22,8 @@ import org.jooq.util.xml.jaxb.ReferentialConstraint;
 import org.jooq.util.xml.jaxb.Schema;
 import org.jooq.util.xml.jaxb.Sequence;
 import org.jooq.util.xml.jaxb.Table;
+import org.jooq.util.xml.jaxb.TableType;
+import org.jooq.util.xml.jaxb.View;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -356,7 +358,7 @@ class PostgresDdlReaderTest
     {
         assertError("CREATE TABLE app.t (\n  a integer,\n  b integer AUTO_INCREMENT\n);\n", "schema.sql:3: the reader does not know the type integer auto_increment");
         assertError("CREATE TABLE app.t (\n  a integer,\n  b integer NOT NULL PRIMARY KEY\n);\n", "schema.sql:3: expected DEFAULT, got PRIMARY");
-        assertError("CREATE SCHEMA app;\n\nDROP TABLE app.t;\n", "schema.sql:3: expected a statement of a snapshot, which starts with CREATE, ALTER TABLE ONLY or COMMENT ON, got DROP");
+        assertError("CREATE SCHEMA app;\n\nDROP TABLE app.t;\n", "schema.sql:3: expected a statement of a snapshot, which starts with CREATE, ALTER TABLE ONLY, ALTER VIEW or COMMENT ON, got DROP");
         assertError("\nCREATE TRIGGER t BEFORE INSERT ON app.t EXECUTE FUNCTION app.f();\n", "schema.sql:2: expected what a snapshot creates, such as a TABLE, got TRIGGER");
         assertError("CREATE TABLE t (\n  a integer\n);\n", "schema.sql:1: expected the name with its schema, t and a dot, got (");
         assertError("CREATE TABLE app.t (\n  a integer\n)", "schema.sql:1: the statement that starts here has no ; at its end");
@@ -414,11 +416,11 @@ class PostgresDdlReaderTest
     void enumsAndCompositeTypesAreRead() throws IOException
     {
         PostgresSnapshotModel model = (PostgresSnapshotModel) read("""
-            -- @array-type _state_1
             CREATE TYPE app.state AS ENUM ('new', 'it''s, x)', E'a\\\\b\\r', '');
 
             CREATE TYPE app.no_labels AS ENUM ();
 
+            -- @array-type app.state _state_1
             CREATE TYPE app.address AS (
               street text COLLATE pg_catalog."C",
               "a, b" app.state[],
@@ -443,6 +445,166 @@ class PostgresDdlReaderTest
     }
 
     @Test
+    void aViewTakesItsColumnsFromTheHeaderAndItsSelectAsItIs() throws IOException
+    {
+        InformationSchema model = read("""
+            -- @column id integer
+            -- @column "a b" character varying(5)
+            CREATE VIEW app."A ""view" AS
+             SELECT id,
+                'x;
+              -- y''"' AS "a b"
+               FROM app.t;
+            ALTER VIEW app."A ""view" ALTER COLUMN "a b" SET DEFAULT\s
+            CASE
+                WHEN true THEN 'it''s; x'
+            END;
+            COMMENT ON VIEW app."A ""view" IS 'a view';
+            COMMENT ON COLUMN app."A ""view".id IS 'a column';
+
+            -- @column id integer
+            CREATE MATERIALIZED VIEW app.stored AS
+             SELECT 1 AS id;
+            CREATE UNIQUE INDEX stored_id ON app.stored USING btree (id);
+            COMMENT ON MATERIALIZED VIEW app.stored IS 'stored';
+            """);
+
+        assertThat(model.getTables()).extracting(Table::getTableName, Table::getTableType, Table::getComment).containsExactly(
+            tuple("A \"view", TableType.VIEW, "a view"), tuple("stored", TableType.MATERIALIZED_VIEW, "stored"));
+        assertThat(model.getViews()).extracting(View::getTableName, View::getViewDefinition).containsExactly(
+            tuple("A \"view", "CREATE VIEW \"A \"view\" AS  SELECT id,\n    'x;\n  -- y''\"' AS \"a b\"\n   FROM app.t;"),
+            tuple("stored", "CREATE MATERIALIZED VIEW \"stored\" AS  SELECT 1 AS id;"));
+        assertThat(model.getColumns()).extracting(Column::getTableName, Column::getColumnName, Column::getDataType, Column::getCharacterMaximumLength, Column::getColumnDefault, Column::getComment)
+            .containsExactly(tuple("A \"view", "id", "integer", 0, null, "a column"),
+                tuple("A \"view", "a b", "character varying", 5, "\nCASE\n    WHEN true THEN 'it''s; x'\nEND", null), tuple("stored", "id", "integer", 0, null, null));
+        assertThat(model.getIndexes()).extracting(Index::getTableName).containsExactly("stored");
+    }
+
+    @Test
+    void aMaterializedViewHasOtherTypesThanAView() throws IOException
+    {
+        String columns = """
+            -- @column a app.amount
+            -- @column b app.texts
+            -- @column c timestamp(3) without time zone
+            -- @column d interval year to month
+            -- @column e integer[]
+            -- @column f app.over_enum
+            -- @column g extensions.geometry(Point,4326)
+            -- @column h app.over_geometry
+            """;
+        InformationSchema model = read("""
+            CREATE DOMAIN app.amount AS numeric(5,1) NOT NULL;
+
+            CREATE DOMAIN app.over_enum AS other.state;
+
+            CREATE DOMAIN app.over_geometry AS extensions.geometry;
+
+            CREATE DOMAIN app.texts AS character varying(4)[];
+
+            """ + columns + "CREATE VIEW app.a AS\n SELECT;\n\n" + columns + "CREATE MATERIALIZED VIEW app.b AS\n SELECT;\n");
+
+        assertThat(model.getColumns()).filteredOn(column -> column.getTableName().equals("a"))
+            .extracting(Column::getDataType, Column::getUdtSchema, Column::getUdtName, Column::getNumericPrecision, Column::isIsNullable).containsExactly(
+                tuple("numeric", "app", "amount", 5, false), tuple("exts ARRAY", "app", "texts", 0, true), tuple("timestamp without time zone", "pg_catalog", "timestamp", 3, true),
+                tuple("INTERVAL YEAR TO MONTH", "pg_catalog", "interval", 6, true), tuple("int4 ARRAY", "pg_catalog", "int4", 0, true), tuple("USER-DEFINED", "app", "over_enum", 0, true),
+                tuple("geometry", "extensions", "geometry", 0, true), tuple("geometry", "app", "over_geometry", 0, true));
+        assertThat(model.getColumns()).filteredOn(column -> column.getTableName().equals("b"))
+            .extracting(Column::getDataType, Column::getUdtSchema, Column::getUdtName, Column::getNumericPrecision, Column::isIsNullable).containsExactly(
+                tuple("numeric", "pg_catalog", "numeric", 5, false), tuple("varchar ARRAY", "pg_catalog", "varchar", 0, true), tuple("timestamp without time zone", "pg_catalog", "timestamp", 0, true),
+                tuple("interval", "pg_catalog", "interval", 0, true), tuple("int4 ARRAY", "pg_catalog", "int4", 0, true), tuple("USER-DEFINED", "other", "state", 0, true),
+                tuple("geometry", "extensions", "geometry", 0, true), tuple("USER-DEFINED", "extensions", "geometry", 0, true));
+    }
+
+    @Test
+    void aPlaceholderIsNoDefinition() throws IOException
+    {
+        InformationSchema model = read("""
+            -- @column "a, b" character varying(5)[]
+            -- @column c app."T"
+            CREATE VIEW app.v AS
+            /* body not dumped */
+            SELECT
+              NULL::character varying(5)[] AS "a, b",
+              NULL::app."T" AS c
+            WHERE false;
+
+            -- @no-columns
+            CREATE VIEW app.w AS
+            /* body not dumped */
+            SELECT
+            WHERE false;
+            """);
+
+        assertThat(model.getViews()).isEmpty();
+        assertThat(model.getTables()).extracting(Table::getTableName).containsExactly("v", "w");
+    }
+
+    @Test
+    void aViewTheReaderCannotReadFails()
+    {
+        String column = "-- @column a integer\n";
+        assertError("CREATE VIEW app.v AS\n SELECT 1;\n", "schema.sql:1: the columns of the view app.v are unknown. Dump it with a -- @column header per column");
+        assertError(column + "-- @no-columns\nCREATE VIEW app.v AS\n SELECT;\n", "schema.sql:3: the view app.v has both a -- @no-columns and a -- @column header");
+        assertError(column + column + "CREATE VIEW app.v AS\n SELECT 1;\n", "schema.sql:2: the view has the column a twice");
+        assertError("-- @column a integer NOT NULL\nCREATE VIEW app.v AS\n SELECT 1;\n", "schema.sql:1: expected nothing more, got NOT");
+        assertError("-- @column a\nCREATE VIEW app.v AS\n SELECT 1;\n", "schema.sql:1: expected a type, got the end");
+        assertError("-- @no-columns x\nCREATE VIEW app.v AS\n SELECT;\n", "schema.sql:1: expected nothing more, got x");
+        assertError(column + "CREATE VIEW app.v (a) AS\n SELECT 1;\n", "schema.sql:2: expected AS, got (");
+        assertError(column + "CREATE VIEW app.v AS SELECT 1;\n", "schema.sql:2: expected a line break and the view's select after AS");
+        assertError(column + "CREATE VIEW app.v AS\n/* body not dumped */\nSELECT\n  NULL::text AS a\nWHERE false;\n", "schema.sql:2: the select of the view app.v, which stands for the one left out");
+        assertError(column + "CREATE TABLE app.t (\n  a integer\n);\n", "schema.sql:1: the header @column does not belong above this statement");
+        assertError(column + "CREATE VIEW app.v AS\n SELECT 1;\nALTER VIEW app.v ALTER COLUMN b SET DEFAULT 1;\n", "schema.sql:4: no statement above this one creates the column b of app.v");
+        assertError("CREATE TABLE app.t (\n  a integer\n);\nALTER VIEW app.t ALTER COLUMN a SET DEFAULT 1;\n", "schema.sql:4: no statement above this one creates the view app.t");
+        assertError("CREATE TABLE app.t ();\nCOMMENT ON VIEW app.t IS 'x';\n", "schema.sql:2: no statement above this one creates the view app.t");
+        assertError(column + "CREATE VIEW app.v AS\n SELECT 1;\nCOMMENT ON TABLE app.v IS 'x';\n", "schema.sql:4: no statement above this one creates the table app.v");
+        assertError(column + "CREATE VIEW app.v AS\n SELECT 1;\nCREATE INDEX i ON app.v USING btree (a);\n", "schema.sql:4: no statement above this one creates the table app.v");
+        assertError(column + "CREATE VIEW app.v AS\n SELECT 1;\n\nCREATE TYPE app.v AS ();\n", "app.v is defined twice: schema.sql:2 and schema.sql:5");
+    }
+
+    @Test
+    void aDamagedViewFails()
+    {
+        String view = "-- @column a integer\nCREATE VIEW app.v AS\n";
+        assertError(view + "SELECT 1 AS a;\n", "schema.sql:3: expected a view's select as PostgreSQL prints it, with a space or a parenthesis at its start");
+        assertError(view + "/* body not dumpd */\nSELECT\n  NULL::integer AS a\nWHERE false;\n", "schema.sql:3: expected a view's select as PostgreSQL prints it");
+        assertError(view + " /* body not dumped */\nSELECT\n  NULL::integer AS a\nWHERE false;\n", "schema.sql:3: expected no comment in a view's select");
+        assertError(view + " SELECT '--' AS a,\n    1 -- b\n;\n", "schema.sql:4: expected no comment in a view's select");
+        assertError(view + "<<<<<<< HEAD\n SELECT 1 AS a;\n", "schema.sql:3: this line starts inside the statement of line 2, which has no ; at its end");
+        assertError(view + " SELECT 1 AS a\n=======\n SELECT 2 AS a;\n", "schema.sql:4: this line starts inside the statement of line 2");
+        assertError(view + " SELECT 1 AS a\n\n-- @column a integer\nCREATE VIEW app.w AS\n SELECT 1 AS a;\n", "schema.sql:5: this line starts inside the statement of line 2");
+        assertError(view + " SELECT 1 AS a\nCOMMENT ON VIEW app.v IS 'x';\n", "schema.sql:4: this line starts inside the statement of line 2");
+    }
+
+    @Test
+    void aStatementWithoutItsEndFails()
+    {
+        assertError("CREATE TABLE app.t (\n  a integer\n) PARTITION BY LIST (a)\n\nCREATE TABLE app.u ();\n", "schema.sql:5: this line starts inside the statement of line 1");
+        assertError("CREATE DOMAIN app.a AS integer\n  DEFAULT 1\n\nCREATE DOMAIN app.b AS integer;\n", "schema.sql:4: this line starts inside the statement of line 1");
+        assertError("CREATE TABLE app.t (\n  a integer\n);\nCREATE INDEX i ON app.t USING btree (a) WHERE (a > 0)\nALTER TABLE ONLY app.p ATTACH PARTITION app.t DEFAULT;\n",
+            "schema.sql:5: this line starts inside the statement of line 4");
+    }
+
+    @Test
+    void whatIsThereTwiceFails()
+    {
+        String twice = ": a statement above this one comments the same object";
+        assertError("CREATE SCHEMA app;\nCOMMENT ON SCHEMA app IS 'x';\nCOMMENT ON SCHEMA app IS 'x';\n", "schema.sql:3" + twice);
+        assertError("CREATE TYPE app.t AS ENUM ();\nCOMMENT ON TYPE app.t IS 'x';\nCOMMENT ON TYPE app.t IS 'y';\n", "schema.sql:3" + twice);
+        assertError("CREATE TYPE app.t AS (\n  a integer\n);\nCOMMENT ON TYPE app.t IS 'x';\nCOMMENT ON COLUMN app.t.a IS 'x';\nCOMMENT ON TYPE app.t IS 'y';\n", "schema.sql:6" + twice);
+        assertError("CREATE TYPE app.t AS (\n  a integer\n);\nCOMMENT ON COLUMN app.t.a IS 'x';\nCOMMENT ON COLUMN app.t.a IS 'x';\n", "schema.sql:5" + twice);
+        assertError("CREATE DOMAIN app.t AS integer;\nCOMMENT ON DOMAIN app.t IS 'x';\nCOMMENT ON DOMAIN app.t IS 'y';\n", "schema.sql:3" + twice);
+        assertError("CREATE SEQUENCE app.s AS integer START 1 INCREMENT 1 MINVALUE 1 MAXVALUE 2;\nCOMMENT ON SEQUENCE app.s IS 'x';\nCOMMENT ON SEQUENCE app.s IS 'y';\n", "schema.sql:3" + twice);
+        assertError("CREATE TABLE app.t (\n  a integer\n);\nCOMMENT ON TABLE app.t IS 'x';\nCOMMENT ON FOREIGN TABLE app.t IS 'y';\n", "schema.sql:5" + twice);
+        assertError("CREATE TABLE app.t (\n  a integer\n);\nCOMMENT ON COLUMN app.t.a IS 'x';\nCOMMENT ON COLUMN app.t.a IS 'y';\n", "schema.sql:5" + twice);
+        String view = "-- @column a integer\nCREATE VIEW app.v AS\n SELECT 1 AS a;\n";
+        assertError(view + "COMMENT ON VIEW app.v IS 'x';\nCOMMENT ON VIEW app.v IS 'y';\n", "schema.sql:5" + twice);
+        assertError(view.replace("CREATE VIEW", "CREATE MATERIALIZED VIEW") + "COMMENT ON MATERIALIZED VIEW app.v IS 'x';\nCOMMENT ON MATERIALIZED VIEW app.v IS 'y';\n", "schema.sql:5" + twice);
+        assertError(view + "ALTER VIEW app.v ALTER COLUMN a SET DEFAULT 1;\nALTER VIEW app.v ALTER COLUMN a SET DEFAULT 2;\n",
+            "schema.sql:5: a statement above this one sets the default of the column a of app.v already");
+    }
+
+    @Test
     void typesNoDatabaseCanHoldFail()
     {
         assertError("CREATE TYPE app.t AS ENUM ('a',\n  'a');\n", "schema.sql:2: the enum has the label a twice");
@@ -463,7 +625,8 @@ class PostgresDdlReaderTest
         assertError("CREATE TYPE app.t AS ();\nCOMMENT ON COLUMN app.t.a IS 'x';\n", "schema.sql:2: no statement above this one creates the attribute a of app.t");
         assertError("-- @not-generated x\nCREATE DOMAIN app.t AS integer;\n", "schema.sql:1: expected nothing more, got x");
         assertError("-- @not-generated\n-- @not-generated\nCREATE DOMAIN app.t AS integer;\n", "schema.sql:2: the header is there twice");
-        assertError("-- @array-type a\n-- @array-type b\nCREATE TYPE app.t AS ();\n", "schema.sql:2: expected one name of the array type");
+        assertError("-- @array-type app.x a\n-- @array-type app.x b\nCREATE TYPE app.t AS ();\n", "schema.sql:2: the arrays of app.x have another type in a header above this one");
+        assertError("-- @array-type x\nCREATE TYPE app.t AS ();\n", "schema.sql:1: expected the name with its schema, x and a dot, got the end");
         assertError("-- @not-generated\nCREATE TYPE app.t AS ();\n", "schema.sql:1: the header @not-generated does not belong above this statement");
     }
 

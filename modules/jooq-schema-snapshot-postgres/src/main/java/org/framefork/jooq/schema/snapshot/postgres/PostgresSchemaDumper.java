@@ -7,30 +7,37 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import org.framefork.jooq.schema.snapshot.DumpMode;
 import org.framefork.jooq.schema.snapshot.DumpOptions;
 import org.framefork.jooq.schema.snapshot.SchemaDumper;
 import org.framefork.jooq.schema.snapshot.SnapshotFile;
 import org.framefork.jooq.schema.snapshot.SnapshotObject;
+import org.framefork.jooq.schema.snapshot.ViewColumnHeader;
 import org.jspecify.annotations.Nullable;
 
 /**
  * Dumps a live PostgreSQL schema into the snapshot {@link PostgresDdlReader} reads: the schemas' comments, the enums, composite types and domains,
- * the sequences, and the tables with their constraints, indexes and comments, as DDL laid out by {@link SnapshotFile}. The output is deterministic: the
- * same schema gives the same bytes.
+ * the sequences, the tables with their constraints, indexes and comments, and the views and materialized views, as DDL laid out by
+ * {@link SnapshotFile}. The output is deterministic: the same schema gives the same bytes.
  *
  * <p>Names of objects and of types outside {@code pg_catalog} come with their schema. Expressions, such as defaults and checks, are the text PostgreSQL
  * prints for them. That text names the objects of the connection's {@code search_path} without their schema, and so does the code jOOQ generates from
  * the same database. The dumper therefore never changes the {@code search_path}.
  *
- * <p>What jOOQ does not read is left out: the options of identity columns and their sequences, storage parameters, triggers, rules, policies, and the
- * comments of indexes and constraints.
+ * <p>What jOOQ does not read is left out: the options of identity columns and their sequences, storage parameters, the options of views and their
+ * {@code WITH CHECK OPTION}, triggers, rules, policies, and the comments of indexes and constraints.
  *
- * <p>It dumps no views, functions, procedures or range types.
+ * <p>A view gets a header line per column with its type ({@link ViewColumnHeader}), which no DDL states. With the view mode {@link DumpMode#SIGNATURES}, a
+ * placeholder stands for its select, see {@link PostgresViewPlaceholder}; with {@link DumpMode#FULL}, the select is the one PostgreSQL prints. The header
+ * mode {@link ViewColumnHeader.Mode#WHEN_NEEDED} is the same as {@link ViewColumnHeader.Mode#ALWAYS}, since the reader never knows the types without.
+ *
+ * <p>It dumps no functions, procedures or range types.
  *
  * <p>It uses {@code java.sql} only; the caller brings the JDBC driver.
  */
@@ -42,6 +49,12 @@ public final class PostgresSchemaDumper implements SchemaDumper
 
     /** Above a table: the index of the referenced table that a foreign key uses, where several cover its columns. */
     static final String REFERENCES_HEADER = "@references";
+
+    /** Above a view: the name and the type of a column. */
+    static final String COLUMN_HEADER = "@column";
+
+    /** Above a view that has no columns, since a view without {@link #COLUMN_HEADER} looks like one whose columns were left out of the dump. */
+    static final String NO_COLUMNS_HEADER = "@no-columns";
 
     private static final Set<String> DIALECT_OPTIONS = Set.of();
 
@@ -62,16 +75,21 @@ public final class PostgresSchemaDumper implements SchemaDumper
             AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'i')
         """;
 
-    /** Ordinary, partitioned and foreign tables. */
+    /** Ordinary, partitioned and foreign tables, views and materialized views. */
     private static final String TABLES = """
         SELECT c.oid, n.nspname, c.relname, quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS quoted, obj_description(c.oid, 'pg_class') AS comment,
             c.relkind, c.relpersistence, c.relispartition, pg_get_expr(c.relpartbound, c.oid) AS partition_bound,
             CASE WHEN c.relkind = 'p' THEN pg_get_partkeydef(c.oid) END AS partition_key,
-            (SELECT quote_ident(a.typname) FROM pg_type t JOIN pg_type a ON a.oid = t.typarray WHERE t.oid = c.reltype AND a.typname <> '_' || t.typname) AS array_type,
             (SELECT quote_ident(fs.srvname) FROM pg_foreign_table ft JOIN pg_foreign_server fs ON fs.oid = ft.ftserver WHERE ft.ftrelid = c.oid) AS server
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = ANY (?) AND c.relkind IN ('r', 'p', 'f')
+        WHERE n.nspname = ANY (?) AND c.relkind IN ('r', 'p', 'f', 'v', 'm')
+        """;
+
+    private static final String SELECTS = """
+        SELECT oid, pg_get_viewdef(oid) AS definition
+        FROM pg_class
+        WHERE oid = ANY (?)
         """;
 
     /** The types with the schema of any type outside pg_catalog, and with the dimensions of an array, neither of which format_type prints. */
@@ -80,6 +98,7 @@ public final class PostgresSchemaDumper implements SchemaDumper
             a.atttypid, format_type(a.atttypid, a.atttypmod) AS formatted_type,
             CASE WHEN en.nspname <> 'pg_catalog' THEN quote_ident(en.nspname) || '.' || quote_ident(e.typname) END AS qualified_type,
             CASE WHEN e.oid <> t.oid THEN greatest(1, a.attndims) ELSE 0 END AS dimensions,
+            CASE WHEN e.oid <> t.oid AND t.typname <> '_' || e.typname THEN quote_ident(t.typname) END AS array_type,
             CASE WHEN a.attcollation <> t.typcollation THEN quote_ident(cn.nspname) || '.' || quote_ident(co.collname) END AS collation,
             a.attnotnull, a.attidentity, a.attgenerated, pg_get_expr(d.adbin, d.adrelid) AS expression
         FROM pg_attribute a
@@ -135,7 +154,7 @@ public final class PostgresSchemaDumper implements SchemaDumper
         """;
 
     private static final String DEFAULTS = """
-        SELECT n.nspname, c.relname, a.attname, pg_get_expr(d.adbin, d.adrelid) AS expression
+        SELECT n.nspname, c.relname, c.relkind, a.attname, pg_get_expr(d.adbin, d.adrelid) AS expression
         FROM pg_attrdef d
         JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
         JOIN pg_class c ON c.oid = d.adrelid
@@ -148,7 +167,7 @@ public final class PostgresSchemaDumper implements SchemaDumper
         FROM (
             SELECT c.relnamespace AS namespace, c.relname AS name
             FROM pg_class c
-            WHERE c.relkind IN ('r', 'p', 'f')
+            WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm')
                 OR (c.relkind = 'S' AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'i'))
             UNION
             SELECT t.typnamespace, t.typname
@@ -158,6 +177,13 @@ public final class PostgresSchemaDumper implements SchemaDumper
         ) o
         JOIN pg_namespace n ON n.oid = o.namespace
         WHERE n.nspname = ANY (?)
+        """;
+
+    private static final String VIEW_NAMES = """
+        SELECT n.nspname, c.relname
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = ANY (?) AND c.relkind IN ('v', 'm')
         """;
 
     @Override
@@ -177,7 +203,8 @@ public final class PostgresSchemaDumper implements SchemaDumper
         objects.addAll(PostgresTypeDumper.objects(catalog, types, columns));
         objects.addAll(PostgresTypeDumper.domains(catalog, schemas, options, columnTypes));
         objects.addAll(sequences(catalog, schemas, options));
-        objects.addAll(tableObjects(catalog, tables, columns));
+        objects.addAll(tableObjects(catalog, tables.stream().filter(table -> !table.isView()).toList(), columns));
+        objects.addAll(viewObjects(catalog, options, tables.stream().filter(Table::isView).toList(), columns));
         return SnapshotFile.join(objects);
     }
 
@@ -193,12 +220,18 @@ public final class PostgresSchemaDumper implements SchemaDumper
     }
 
     /**
-     * The qualified names ({@code schema.name}) of the tables, sequences, enums, composite types and domains of the schemas, the objects {@link #dump}
-     * dumps when no include or exclude pattern applies, without reading their definitions.
+     * The qualified names ({@code schema.name}) of the tables, views, sequences, enums, composite types and domains of the schemas, the objects
+     * {@link #dump} dumps when no include or exclude pattern applies, without reading their definitions.
      */
     public static SortedSet<String> objectNames(Connection connection, List<String> schemas) throws SQLException
     {
         return new TreeSet<>(new PostgresCatalog(connection).inSchemas(OBJECT_NAMES, schemas, row -> row.getString("nspname") + "." + row.getString("name")));
+    }
+
+    /** The qualified names ({@code schema.name}) of the views and materialized views of the schemas. */
+    static SortedSet<String> viewNames(Connection connection, List<String> schemas) throws SQLException
+    {
+        return new TreeSet<>(new PostgresCatalog(connection).inSchemas(VIEW_NAMES, schemas, row -> row.getString("nspname") + "." + row.getString("relname")));
     }
 
     private static List<SnapshotObject> schemas(PostgresCatalog catalog, List<String> schemas) throws SQLException
@@ -234,30 +267,37 @@ public final class PostgresSchemaDumper implements SchemaDumper
         Set<PostgresName> hidden = new HashSet<>();
         catalog.inSchemas(DEFAULTS, schemas, row -> {
             PostgresName table = new PostgresName(row.getString("nspname"), row.getString("relname"));
-            return options.selects(table.schema(), table.name())
+            return selects(options, table.schema(), table.name(), row.getString("relkind"))
                 || SerialSequence.hiddenBy(table, row.getString("attname"), row.getString("expression")).map(hidden::add).orElse(false);
         });
         return hidden;
     }
 
-    /** A table of {@link #TABLES}. */
+    /** A table or view of {@link #TABLES}. */
     private record Table(long oid, String schema, String name, String quoted, @Nullable String comment, String kind, boolean unlogged, boolean partition,
-        @Nullable String partitionBound, @Nullable String partitionKey, @Nullable String arrayType, @Nullable String server)
+        @Nullable String partitionBound, @Nullable String partitionKey, @Nullable String server)
     {
 
         boolean foreign()
         {
             return kind.equals("f");
         }
+
+        boolean isView()
+        {
+            return PostgresSchemaDumper.isView(kind);
+        }
     }
 
     /**
-     * A column of a table, or an attribute of a composite type.
+     * A column of a table or view, or an attribute of a composite type.
      *
      * @param type the OID of its type
+     * @param arrayTypeHeader the header line for its type, or null when it needs none
+     * @param expression its default, or how it is generated, or null
      * @param item the line of the CREATE TABLE or CREATE TYPE
      */
-    record Column(String quoted, long type, String item, @Nullable String comment)
+    record Column(String quoted, long type, String typeName, @Nullable String arrayTypeHeader, @Nullable String expression, String item, @Nullable String comment)
     {
     }
 
@@ -275,8 +315,19 @@ public final class PostgresSchemaDumper implements SchemaDumper
     {
         return catalog.inSchemas(TABLES, schemas, row -> new Table(row.getLong("oid"), row.getString("nspname"), row.getString("relname"), row.getString("quoted"),
                 row.getString("comment"), row.getString("relkind"), row.getString("relpersistence").equals("u"), row.getBoolean("relispartition"),
-                row.getString("partition_bound"), row.getString("partition_key"), row.getString("array_type"), row.getString("server")))
-            .stream().filter(table -> options.selects(table.schema(), table.name())).toList();
+                row.getString("partition_bound"), row.getString("partition_key"), row.getString("server")))
+            .stream().filter(table -> selects(options, table.schema(), table.name(), table.kind())).toList();
+    }
+
+    /** Whether the dump holds the table or view. */
+    private static boolean selects(DumpOptions options, String schema, String name, String kind)
+    {
+        return options.selects(schema, name) && !(isView(kind) && options.views() == DumpMode.NONE);
+    }
+
+    private static boolean isView(String kind)
+    {
+        return kind.equals("v") || kind.equals("m");
     }
 
     private static List<SnapshotObject> tableObjects(PostgresCatalog catalog, List<Table> tables, Map<Long, List<Column>> columns) throws SQLException
@@ -289,7 +340,7 @@ public final class PostgresSchemaDumper implements SchemaDumper
         List<SnapshotObject> result = new ArrayList<>();
         for (Table table : tables) {
             List<Constraint> ofTable = constraints.getOrDefault(table.oid(), List.of());
-            List<String> headers = new ArrayList<>(PostgresTypeDumper.arrayTypeHeader(table.arrayType()));
+            List<String> headers = new ArrayList<>(arrayTypeHeaders(columns.getOrDefault(table.oid(), List.of())));
             ofTable.forEach(constraint -> headers.addAll(constraint.headers()));
             String statement = tableStatement(table, columns.getOrDefault(table.oid(), List.of()), ofTable, indexes.getOrDefault(table.oid(), List.of()),
                 parents.getOrDefault(table.oid(), List.of()));
@@ -298,13 +349,68 @@ public final class PostgresSchemaDumper implements SchemaDumper
         return result;
     }
 
+    private static List<SnapshotObject> viewObjects(PostgresCatalog catalog, DumpOptions options, List<Table> views, Map<Long, List<Column>> columns) throws SQLException
+    {
+        List<Long> oids = views.stream().map(Table::oid).toList();
+        Map<Long, List<String>> indexes = catalog.byOid(INDEXES, oids, row -> row.getString("definition"));
+        Map<Long, List<String>> selects = options.views() == DumpMode.FULL ? catalog.byOid(SELECTS, oids, row -> row.getString("definition")) : Map.of();
+
+        List<SnapshotObject> result = new ArrayList<>();
+        for (Table view : views) {
+            List<Column> ofView = columns.getOrDefault(view.oid(), List.of());
+            List<String> headers = new ArrayList<>(arrayTypeHeaders(ofView));
+            if (options.viewColumnHeader() != ViewColumnHeader.Mode.NEVER) {
+                for (Column column : ofView) {
+                    headers.add(viewColumnHeader(view.quoted(), column.quoted(), column.typeName()));
+                }
+                if (ofView.isEmpty()) {
+                    headers.add("-- " + NO_COLUMNS_HEADER);
+                }
+            }
+            String select = options.views() == DumpMode.FULL
+                ? Objects.requireNonNull(selects.get(view.oid()), "the select of a view").getFirst()
+                : PostgresViewPlaceholder.select(ofView.stream().map(column -> new PostgresViewPlaceholder.Column(column.quoted(), column.typeName())).toList());
+            result.add(new SnapshotObject(view.schema(), view.name(), view.kind().equals("v") ? SnapshotObject.Kind.VIEW : SnapshotObject.Kind.MATERIALIZED_VIEW, headers,
+                viewStatement(view, select, ofView, indexes.getOrDefault(view.oid(), List.of()))));
+        }
+        return result;
+    }
+
+    static String viewColumnHeader(String view, String column, String type) throws SQLException
+    {
+        try {
+            return ViewColumnHeader.line(column + " " + type);
+        } catch (IllegalArgumentException e) {
+            throw new SQLException("The view " + view + " has a column whose name or type has a line break in its name, " + column + " " + type
+                + ", which the snapshot cannot hold. Exclude the view from the dump, or set the view mode none", e);
+        }
+    }
+
+    private static String viewStatement(Table view, String select, List<Column> columns, List<String> indexes)
+    {
+        String kind = view.kind().equals("v") ? "VIEW" : "MATERIALIZED VIEW";
+        StringBuilder statement = new StringBuilder("CREATE ").append(kind).append(' ').append(view.quoted()).append(" AS\n")
+            .append(select.endsWith(";") ? select.substring(0, select.length() - 1) : select);
+        for (Column column : columns) {
+            if (column.expression() != null) {
+                statement.append(";\nALTER VIEW ").append(view.quoted()).append(" ALTER COLUMN ").append(column.quoted()).append(" SET DEFAULT ").append(column.expression());
+            }
+        }
+        for (String index : indexes) {
+            statement.append(";\n").append(index);
+        }
+        statement.append(comment(kind, view.quoted(), view.comment()));
+        statement.append(columnComments(view.quoted(), columns));
+        return statement.toString();
+    }
+
     private static Column column(ResultSet row) throws SQLException
     {
         String quoted = row.getString("quoted");
         String expression = row.getString("expression");
         String generated = row.getString("attgenerated");
-        StringBuilder item = new StringBuilder(quoted).append(' ')
-            .append(PostgresTypeDumper.type(row.getString("formatted_type"), row.getString("qualified_type"), row.getInt("dimensions")));
+        String type = PostgresTypeDumper.type(row.getString("formatted_type"), row.getString("qualified_type"), row.getInt("dimensions"));
+        StringBuilder item = new StringBuilder(quoted).append(' ').append(type);
         String collation = row.getString("collation");
         if (collation != null) {
             item.append(" COLLATE ").append(collation);
@@ -325,7 +431,7 @@ public final class PostgresSchemaDumper implements SchemaDumper
             // Last, so the reader does not have to parse the expression to find its end.
             item.append(" DEFAULT ").append(expression);
         }
-        return new Column(quoted, row.getLong("atttypid"), item.toString(), row.getString("comment"));
+        return new Column(quoted, row.getLong("atttypid"), type, PostgresTypeDumper.arrayTypeHeader(row.getString("qualified_type"), row.getString("array_type")), expression, item.toString(), row.getString("comment"));
     }
 
     private static Constraint constraint(ResultSet row) throws SQLException
@@ -387,6 +493,12 @@ public final class PostgresSchemaDumper implements SchemaDumper
         statement.append(comment(table.foreign() ? "FOREIGN TABLE" : "TABLE", table.quoted(), table.comment()));
         statement.append(columnComments(table.quoted(), columns));
         return statement.toString();
+    }
+
+    /** The header lines for the types of the columns. */
+    static List<String> arrayTypeHeaders(List<Column> columns)
+    {
+        return columns.stream().flatMap(column -> Stream.ofNullable(column.arrayTypeHeader())).distinct().toList();
     }
 
     /** The items in parentheses, one per line. */

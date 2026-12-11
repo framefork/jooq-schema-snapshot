@@ -21,14 +21,16 @@ final class PostgresTypeDumper
     /** Above a domain that is in the file only because a column or another domain is of it, and that jOOQ generates nothing for. */
     static final String NOT_GENERATED_HEADER = "@not-generated";
 
-    /** Above a type or table whose array type is not named {@code _<type>}, which jOOQ shows in the code: that name. */
+    /**
+     * Above what has a column or base type of arrays: the type of their elements, and the name of the array type, when that is not {@code _<type>}. jOOQ
+     * shows the name in the code.
+     */
     static final String ARRAY_TYPE_HEADER = "@array-type";
 
     /** Enums and composite types, without the row types of tables. */
     private static final String TYPES = """
         SELECT t.oid, n.nspname, t.typname, quote_ident(n.nspname) || '.' || quote_ident(t.typname) AS quoted, obj_description(t.oid, 'pg_type') AS comment,
-            t.typtype, t.typrelid,
-            (SELECT quote_ident(a.typname) FROM pg_type a WHERE a.oid = t.typarray AND a.typname <> '_' || t.typname) AS array_type
+            t.typtype, t.typrelid
         FROM pg_type t
         JOIN pg_namespace n ON n.oid = t.typnamespace
         LEFT JOIN pg_class c ON c.oid = t.typrelid
@@ -49,8 +51,8 @@ final class PostgresTypeDumper
             CASE WHEN en.nspname <> 'pg_catalog' THEN quote_ident(en.nspname) || '.' || quote_ident(e.typname) END AS qualified_type,
             CASE WHEN e.oid <> b.oid THEN greatest(1, t.typndims) ELSE 0 END AS dimensions,
             CASE WHEN t.typcollation <> b.typcollation THEN quote_ident(cn.nspname) || '.' || quote_ident(co.collname) END AS collation,
-            t.typnotnull, t.typdefault,
-            (SELECT quote_ident(a.typname) FROM pg_type a WHERE a.oid = t.typarray AND a.typname <> '_' || t.typname) AS array_type
+            CASE WHEN e.oid <> b.oid AND b.typname <> '_' || e.typname THEN quote_ident(b.typname) END AS array_type,
+            t.typnotnull, t.typdefault
         FROM pg_type t
         JOIN pg_namespace n ON n.oid = t.typnamespace
         JOIN pg_type b ON b.oid = t.typbasetype
@@ -73,7 +75,7 @@ final class PostgresTypeDumper
     }
 
     /** An enum or a composite type. */
-    record Type(long oid, String schema, String name, String quoted, @Nullable String comment, boolean composite, long relation, @Nullable String arrayType)
+    record Type(long oid, String schema, String name, String quoted, @Nullable String comment, boolean composite, long relation)
     {
     }
 
@@ -81,7 +83,7 @@ final class PostgresTypeDumper
     static List<Type> types(PostgresCatalog catalog, List<String> schemas, DumpOptions options) throws SQLException
     {
         return catalog.inSchemas(TYPES, schemas, row -> new Type(row.getLong("oid"), row.getString("nspname"), row.getString("typname"), row.getString("quoted"), row.getString("comment"),
-                row.getString("typtype").equals("c"), row.getLong("typrelid"), row.getString("array_type")))
+                row.getString("typtype").equals("c"), row.getLong("typrelid")))
             .stream().filter(type -> options.selects(type.schema(), type.name())).toList();
     }
 
@@ -100,13 +102,13 @@ final class PostgresTypeDumper
             if (type.composite()) {
                 statement.append(PostgresSchemaDumper.columnComments(type.quoted(), attributes));
             }
-            result.add(new SnapshotObject(type.schema(), type.name(), SnapshotObject.Kind.TYPE, arrayTypeHeader(type.arrayType()), statement.toString()));
+            result.add(new SnapshotObject(type.schema(), type.name(), SnapshotObject.Kind.TYPE, PostgresSchemaDumper.arrayTypeHeaders(attributes), statement.toString()));
         }
         return result;
     }
 
     private record Domain(long oid, String schema, String name, String quoted, @Nullable String comment, long baseType, String type, @Nullable String collation, boolean notNull,
-        @Nullable String defaultValue, @Nullable String arrayType)
+        @Nullable String defaultValue, @Nullable String arrayTypeHeader)
     {
     }
 
@@ -143,7 +145,7 @@ final class PostgresTypeDumper
     {
         return new Domain(row.getLong("oid"), row.getString("nspname"), row.getString("typname"), row.getString("quoted"), row.getString("comment"), row.getLong("typbasetype"),
             type(row.getString("formatted_type"), row.getString("qualified_type"), row.getInt("dimensions")), row.getString("collation"), row.getBoolean("typnotnull"),
-            row.getString("typdefault"), row.getString("array_type"));
+            row.getString("typdefault"), arrayTypeHeader(row.getString("qualified_type"), row.getString("array_type")));
     }
 
     private static boolean generated(Domain domain, List<String> schemas, DumpOptions options)
@@ -153,7 +155,10 @@ final class PostgresTypeDumper
 
     private static SnapshotObject object(Domain domain, boolean generated, List<String> checks)
     {
-        List<String> headers = new ArrayList<>(arrayTypeHeader(domain.arrayType()));
+        List<String> headers = new ArrayList<>();
+        if (domain.arrayTypeHeader() != null) {
+            headers.add(domain.arrayTypeHeader());
+        }
         if (!generated) {
             headers.add("-- " + NOT_GENERATED_HEADER);
         }
@@ -177,10 +182,13 @@ final class PostgresTypeDumper
         return new SnapshotObject(domain.schema(), domain.name(), SnapshotObject.Kind.DOMAIN, headers, statement.toString());
     }
 
-    /** @param arrayType the quoted name of the array type, or null when it is the usual one */
-    static List<String> arrayTypeHeader(@Nullable String arrayType)
+    /**
+     * @param qualified the name of the type of the elements, with its schema
+     * @param arrayType the quoted name of the array type, or null when it is the usual one or there is none
+     */
+    static @Nullable String arrayTypeHeader(@Nullable String qualified, @Nullable String arrayType)
     {
-        return arrayType == null ? List.of() : List.of("-- " + ARRAY_TYPE_HEADER + " " + arrayType);
+        return qualified == null || arrayType == null ? null : "-- " + ARRAY_TYPE_HEADER + " " + qualified + " " + arrayType;
     }
 
     /**

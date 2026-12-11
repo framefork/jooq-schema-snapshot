@@ -2,6 +2,7 @@ package org.framefork.jooq.schema.snapshot.postgres;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 import org.framefork.jooq.schema.snapshot.SnapshotStatement;
 import org.jspecify.annotations.Nullable;
 
@@ -15,6 +16,9 @@ final class PostgresStatementSplitter
     /** What a header line starts with. Any other comment line is only a comment. */
     private static final String HEADER_PREFIX = "-- @";
 
+    /** The start of a line that starts a statement or a comment, or that a merge leaves in a file. */
+    private static final Pattern STATEMENT_LINE = Pattern.compile("CREATE |ALTER |COMMENT ON |--|<<<<<<<|=======|>>>>>>>|\\|\\|\\|\\|\\|\\|\\|");
+
     private PostgresStatementSplitter()
     {
     }
@@ -22,8 +26,10 @@ final class PostgresStatementSplitter
     /** The statements of a snapshot. */
     enum Kind
     {
-        CREATE_SCHEMA, CREATE_TYPE, CREATE_DOMAIN, CREATE_SEQUENCE, CREATE_TABLE, CREATE_INDEX, CREATE_UNIQUE_INDEX, ATTACH_PARTITION,
-        COMMENT_ON_SCHEMA, COMMENT_ON_TYPE, COMMENT_ON_DOMAIN, COMMENT_ON_SEQUENCE, COMMENT_ON_TABLE, COMMENT_ON_COLUMN,
+        CREATE_SCHEMA, CREATE_TYPE, CREATE_DOMAIN, CREATE_SEQUENCE, CREATE_TABLE, CREATE_VIEW, CREATE_MATERIALIZED_VIEW, CREATE_INDEX, CREATE_UNIQUE_INDEX,
+        ATTACH_PARTITION, SET_VIEW_DEFAULT,
+        COMMENT_ON_SCHEMA, COMMENT_ON_TYPE, COMMENT_ON_DOMAIN, COMMENT_ON_SEQUENCE, COMMENT_ON_TABLE, COMMENT_ON_VIEW,
+        COMMENT_ON_MATERIALIZED_VIEW, COMMENT_ON_COLUMN,
     }
 
     /**
@@ -162,7 +168,12 @@ final class PostgresStatementSplitter
         return result;
     }
 
-    /** The {@code ;} that ends the statement, the first one outside quotes. */
+    /**
+     * The {@code ;} that ends the statement, the first one outside quotes.
+     *
+     * <p>It fails on a line inside the statement that starts as the dumper starts another one. PostgreSQL prints no such line outside quotes, so the
+     * statement's {@code ;} is missing, or a merge left its markers.
+     */
     private static int endOfStatement(String fileName, String text, int start)
     {
         int at = start;
@@ -170,6 +181,9 @@ final class PostgresStatementSplitter
             char ch = text.charAt(at);
             if (ch == ';') {
                 return at;
+            }
+            if (ch == '\n' && STATEMENT_LINE.matcher(text).region(at + 1, text.length()).lookingAt()) {
+                throw new PostgresDdlException(fileName + ":" + (lineOf(text, at) + 1) + ": this line starts inside the statement of line " + lineOf(text, start) + ", which has no ; at its end");
             }
             if (ch == '\'' || ch == '"') {
                 try {
@@ -207,10 +221,17 @@ final class PostgresStatementSplitter
             tokens.expect("ATTACH", "PARTITION");
             return Head.of(Kind.ATTACH_PARTITION, tokens.qualifiedName(), tokens);
         }
+        if (tokens.accept("ALTER", "VIEW")) {
+            PostgresName view = tokens.qualifiedName();
+            tokens.expect("ALTER", "COLUMN");
+            String column = tokens.identifier();
+            tokens.expect("SET", "DEFAULT");
+            return new Head(Kind.SET_VIEW_DEFAULT, view.schema(), view.name(), column, tokens);
+        }
         if (tokens.accept("COMMENT", "ON")) {
             return comment(tokens);
         }
-        throw tokens.fail("expected a statement of a snapshot, which starts with CREATE, ALTER TABLE ONLY or COMMENT ON");
+        throw tokens.fail("expected a statement of a snapshot, which starts with CREATE, ALTER TABLE ONLY, ALTER VIEW or COMMENT ON");
     }
 
     private static Head create(PostgresTokens tokens)
@@ -230,6 +251,12 @@ final class PostgresStatementSplitter
         }
         if (tokens.accept("TABLE") || tokens.accept("UNLOGGED", "TABLE") || tokens.accept("FOREIGN", "TABLE")) {
             return Head.of(Kind.CREATE_TABLE, tokens.qualifiedName(), tokens);
+        }
+        if (tokens.accept("VIEW")) {
+            return Head.of(Kind.CREATE_VIEW, tokens.qualifiedName(), tokens);
+        }
+        if (tokens.accept("MATERIALIZED", "VIEW")) {
+            return Head.of(Kind.CREATE_MATERIALIZED_VIEW, tokens.qualifiedName(), tokens);
         }
         if (tokens.at("INDEX") || tokens.at("UNIQUE", "INDEX")) {
             Kind kind = tokens.accept("UNIQUE") ? Kind.CREATE_UNIQUE_INDEX : Kind.CREATE_INDEX;
@@ -259,6 +286,12 @@ final class PostgresStatementSplitter
         }
         if (tokens.accept("TABLE") || tokens.accept("FOREIGN", "TABLE")) {
             return Head.of(Kind.COMMENT_ON_TABLE, tokens.qualifiedName(), tokens);
+        }
+        if (tokens.accept("VIEW")) {
+            return Head.of(Kind.COMMENT_ON_VIEW, tokens.qualifiedName(), tokens);
+        }
+        if (tokens.accept("MATERIALIZED", "VIEW")) {
+            return Head.of(Kind.COMMENT_ON_MATERIALIZED_VIEW, tokens.qualifiedName(), tokens);
         }
         if (tokens.accept("COLUMN")) {
             PostgresName table = tokens.qualifiedName();

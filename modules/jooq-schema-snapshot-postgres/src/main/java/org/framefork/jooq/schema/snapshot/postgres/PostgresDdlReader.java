@@ -15,6 +15,7 @@ import java.util.Set;
 import java.util.stream.Stream;
 import org.framefork.jooq.schema.snapshot.SnapshotReadResult;
 import org.framefork.jooq.schema.snapshot.SnapshotStatement;
+import org.framefork.jooq.schema.snapshot.postgres.ParsedSchema.RelationKind;
 import org.framefork.jooq.schema.snapshot.postgres.PostgresStatementSplitter.Head;
 import org.framefork.jooq.schema.snapshot.postgres.PostgresStatementSplitter.Header;
 import org.framefork.jooq.schema.snapshot.postgres.PostgresStatementSplitter.Kind;
@@ -129,13 +130,19 @@ public final class PostgresDdlReader
                 failIfDefinedTwice(head.name(), earlier == null ? null : earlier.location, location);
             }
             case CREATE_TABLE -> {
-                ParsedSchema.Table table = new ParsedSchema.Table(head.name());
+                ParsedSchema.Table table = new ParsedSchema.Table(RelationKind.TABLE, head.name());
                 parseTable(fileName, statement.line(), table, tokens);
                 defineType(head.name(), location);
                 schema.tables.put(head.name(), table);
             }
+            case CREATE_VIEW, CREATE_MATERIALIZED_VIEW -> {
+                RelationKind kind = head.kind() == Kind.CREATE_VIEW ? RelationKind.VIEW : RelationKind.MATERIALIZED_VIEW;
+                ParsedSchema.Table view = parseView(fileName, location, kind, statement);
+                defineType(head.name(), location);
+                schema.tables.put(head.name(), view);
+            }
             case CREATE_INDEX, CREATE_UNIQUE_INDEX -> {
-                ParsedSchema.Table table = table(location, head);
+                ParsedSchema.Table table = table(location, head, RelationKind.TABLE, RelationKind.MATERIALIZED_VIEW);
                 ParsedSchema.Index index = parseIndex(head, table, tokens);
                 // PostgreSQL keeps an index in the schema of its table.
                 PostgresName name = new PostgresName(table.name.schema(), index.name());
@@ -143,19 +150,32 @@ public final class PostgresDdlReader
                 table.indexes.add(index);
             }
             // jOOQ reads a partition like any other table, so the statement says nothing the reader needs.
-            case ATTACH_PARTITION -> table(location, head);
+            case ATTACH_PARTITION -> table(location, head, RelationKind.TABLE);
+            case SET_VIEW_DEFAULT -> {
+                ParsedSchema.Table view = table(location, head, RelationKind.VIEW);
+                String name = Objects.requireNonNull(head.part(), "the column of an ALTER VIEW");
+                ParsedSchema.Column earlier = view.columns.stream().filter(column -> column.name().equals(name)).findFirst()
+                    .orElseThrow(() -> notDefined(location, "column " + name + " of " + view.name));
+                if (earlier.defaultValue() != null) {
+                    throw new PostgresDdlException(location + ": a statement above this one sets the default of the column " + name + " of " + view.name + " already");
+                }
+                String defaultValue = tokens.defaultExpression();
+                view.columns.replaceAll(column -> column.name().equals(name) ? new ParsedSchema.Column(name, column.type(), false, null, null, defaultValue) : column);
+            }
             case COMMENT_ON_SCHEMA -> {
-                if (schema.schemas.replace(head.object(), parseComment(tokens)) == null) {
+                String earlier = schema.schemas.get(head.object());
+                if (earlier == null) {
                     throw notDefined(location, "schema " + head.object());
                 }
+                schema.schemas.put(head.object(), parseComment(location, earlier.isEmpty() ? null : earlier, tokens));
             }
             case COMMENT_ON_TYPE -> {
                 ParsedSchema.EnumType enumType = schema.enums.get(head.name());
                 ParsedSchema.CompositeType composite = schema.composites.get(head.name());
                 if (enumType != null) {
-                    enumType.comment = parseComment(tokens);
+                    enumType.comment = parseComment(location, enumType.comment, tokens);
                 } else if (composite != null) {
-                    composite.comment = parseComment(tokens);
+                    composite.comment = parseComment(location, composite.comment, tokens);
                 } else {
                     throw notDefined(location, "type " + head.name());
                 }
@@ -165,16 +185,20 @@ public final class PostgresDdlReader
                 if (domain == null) {
                     throw notDefined(location, "domain " + head.name());
                 }
-                domain.comment = parseComment(tokens);
+                domain.comment = parseComment(location, domain.comment, tokens);
             }
             case COMMENT_ON_SEQUENCE -> {
                 ParsedSchema.Sequence sequence = schema.sequences.get(head.name());
                 if (sequence == null) {
                     throw notDefined(location, "sequence " + head.name());
                 }
-                sequence.comment = parseComment(tokens);
+                sequence.comment = parseComment(location, sequence.comment, tokens);
             }
-            case COMMENT_ON_TABLE -> table(location, head).comment = parseComment(tokens);
+            case COMMENT_ON_TABLE, COMMENT_ON_VIEW, COMMENT_ON_MATERIALIZED_VIEW -> {
+                ParsedSchema.Table table = table(location, head, head.kind() == Kind.COMMENT_ON_TABLE ? RelationKind.TABLE
+                    : head.kind() == Kind.COMMENT_ON_VIEW ? RelationKind.VIEW : RelationKind.MATERIALIZED_VIEW);
+                table.comment = parseComment(location, table.comment, tokens);
+            }
             case COMMENT_ON_COLUMN -> {
                 String column = Objects.requireNonNull(head.part(), "the column of a COMMENT ON COLUMN");
                 ParsedSchema.CompositeType composite = schema.composites.get(head.name());
@@ -182,23 +206,24 @@ public final class PostgresDdlReader
                     if (!composite.hasAttribute(column)) {
                         throw notDefined(location, "attribute " + column + " of " + head.name());
                     }
-                    composite.attributeComments.put(column, parseComment(tokens));
+                    composite.attributeComments.put(column, parseComment(location, composite.attributeComments.get(column), tokens));
                 } else {
-                    ParsedSchema.Table table = table(location, head);
+                    ParsedSchema.Table table = table(location, head, RelationKind.values());
                     if (!table.hasColumn(column)) {
                         throw notDefined(location, "column " + column + " of " + table.name);
                     }
-                    table.columnComments.put(column, parseComment(tokens));
+                    table.columnComments.put(column, parseComment(location, table.columnComments.get(column), tokens));
                 }
             }
         }
     }
 
-    private ParsedSchema.Table table(String location, Head head)
+    /** The relation that a statement is about, of one of these kinds. */
+    private ParsedSchema.Table table(String location, Head head, RelationKind... kinds)
     {
         ParsedSchema.Table table = schema.tables.get(head.name());
-        if (table == null) {
-            throw notDefined(location, "table " + head.name());
+        if (table == null || !List.of(kinds).contains(table.kind)) {
+            throw notDefined(location, kinds[0].sqlName + " " + head.name());
         }
         return table;
     }
@@ -224,9 +249,11 @@ public final class PostgresDdlReader
     private void parseHeader(String fileName, Header header, Head head)
     {
         boolean table = head.kind() == Kind.CREATE_TABLE;
+        boolean view = head.kind() == Kind.CREATE_VIEW || head.kind() == Kind.CREATE_MATERIALIZED_VIEW;
         boolean belongs = switch (header.name()) {
+            case PostgresSchemaDumper.COLUMN_HEADER, PostgresSchemaDumper.NO_COLUMNS_HEADER -> view;
             case PostgresSchemaDumper.CONSTRAINT_HEADER, PostgresSchemaDumper.REFERENCES_HEADER -> table;
-            case PostgresTypeDumper.ARRAY_TYPE_HEADER -> table || head.kind() == Kind.CREATE_TYPE || head.kind() == Kind.CREATE_DOMAIN;
+            case PostgresTypeDumper.ARRAY_TYPE_HEADER -> table || view || head.kind() == Kind.CREATE_TYPE || head.kind() == Kind.CREATE_DOMAIN;
             case PostgresTypeDumper.NOT_GENERATED_HEADER -> head.kind() == Kind.CREATE_DOMAIN;
             default -> throw new PostgresDdlException(fileName + ":" + header.line() + ": the reader does not know the header " + header.name());
         };
@@ -238,7 +265,10 @@ public final class PostgresDdlReader
             switch (header.name()) {
                 case PostgresSchemaDumper.CONSTRAINT_HEADER -> parseConstraint(fileName, header.line(), parsedTable(head), tokens);
                 case PostgresSchemaDumper.REFERENCES_HEADER -> parseReferences(parsedTable(head), tokens);
-                case PostgresTypeDumper.ARRAY_TYPE_HEADER -> parseArrayType(head.name(), tokens);
+                case PostgresTypeDumper.ARRAY_TYPE_HEADER -> parseArrayType(tokens);
+                case PostgresSchemaDumper.COLUMN_HEADER, PostgresSchemaDumper.NO_COLUMNS_HEADER -> {
+                    // Read with the view.
+                }
                 default -> {
                     tokens.expectEnd();
                     if (!schema.notGenerated.add(head.name())) {
@@ -256,12 +286,14 @@ public final class PostgresDdlReader
         return Objects.requireNonNull(schema.tables.get(head.name()), "the table just parsed");
     }
 
-    private void parseArrayType(PostgresName type, PostgresTokens tokens)
+    private void parseArrayType(PostgresTokens tokens)
     {
+        PostgresName type = tokens.qualifiedName();
         String arrayType = tokens.identifier();
         tokens.expectEnd();
-        if (arrayType.isEmpty() || schema.arrayTypes.putIfAbsent(type, arrayType) != null) {
-            throw new PostgresTokens.SyntaxException("expected one name of the array type", 0);
+        String earlier = schema.arrayTypes.putIfAbsent(type, arrayType);
+        if (arrayType.isEmpty() || (earlier != null && !earlier.equals(arrayType))) {
+            throw new PostgresTokens.SyntaxException("the arrays of " + type + " have another type in a header above this one", 0);
         }
     }
 
@@ -353,8 +385,12 @@ public final class PostgresDdlReader
         }
     }
 
-    private static String parseComment(PostgresTokens tokens)
+    /** @param earlier the comment that the object has already, or null */
+    private static String parseComment(String location, @Nullable String earlier, PostgresTokens tokens)
     {
+        if (earlier != null) {
+            throw new PostgresDdlException(location + ": a statement above this one comments the same object");
+        }
         tokens.expect("IS");
         String comment = tokens.string();
         tokens.expectEnd();
@@ -397,6 +433,78 @@ public final class PostgresDdlReader
         if (!tokens.done() && !tokens.at("PARTITION", "BY") && !tokens.at("INHERITS") && !tokens.at("SERVER")) {
             throw tokens.fail("expected the end of the table, PARTITION BY, INHERITS or SERVER");
         }
+    }
+
+    /** A view, whose columns are in the header lines above it, since no DDL says what their types are. */
+    private static ParsedSchema.Table parseView(String fileName, String location, RelationKind kind, Statement statement)
+    {
+        ParsedSchema.Table view = new ParsedSchema.Table(kind, statement.head().name());
+        List<PostgresViewPlaceholder.Column> columns = new ArrayList<>();
+        boolean withoutColumns = false;
+        for (Header header : statement.headers()) {
+            try {
+                if (header.name().equals(PostgresSchemaDumper.COLUMN_HEADER)) {
+                    columns.add(parseViewColumn(view, new PostgresTokens(header.payload())));
+                } else if (header.name().equals(PostgresSchemaDumper.NO_COLUMNS_HEADER)) {
+                    new PostgresTokens(header.payload()).expectEnd();
+                    withoutColumns = true;
+                }
+            } catch (PostgresTokens.SyntaxException e) {
+                throw new PostgresDdlException(fileName + ":" + header.line() + ": " + e.getMessage(), e);
+            }
+        }
+        if (withoutColumns != columns.isEmpty()) {
+            throw new PostgresDdlException(location + ": " + (withoutColumns
+                ? "the view " + view.name + " has both a -- " + PostgresSchemaDumper.NO_COLUMNS_HEADER + " and a -- " + PostgresSchemaDumper.COLUMN_HEADER + " header"
+                : "the columns of the view " + view.name + " are unknown. Dump it with a -- " + PostgresSchemaDumper.COLUMN_HEADER + " header per column, which the header mode never leaves out"));
+        }
+
+        PostgresTokens tokens = statement.head().rest();
+        tokens.expect("AS");
+        String rest = tokens.rest();
+        if (!rest.startsWith("\n") || rest.isBlank()) {
+            throw tokens.fail("expected a line break and the view's select after AS");
+        }
+        String select = rest.substring(1);
+        if (!PostgresViewPlaceholder.isPlaceholder(select)) {
+            failUnlessPrintedByPostgres(select, statement.sql().length() - select.length());
+            view.select = select;
+        } else if (!select.equals(PostgresViewPlaceholder.select(columns))) {
+            throw new PostgresDdlException(location + ": the select of the view " + view.name + ", which stands for the one left out of the dump, does not have the columns of the header lines above it");
+        }
+        return view;
+    }
+
+    /**
+     * Fails on a view's select that PostgreSQL does not print. It starts one with a space, or with the parenthesis around the first select of a set
+     * operation. It prints no comment, and no operator has a name with the start of a comment in it.
+     *
+     * @param offset where the select starts in its statement
+     */
+    private static void failUnlessPrintedByPostgres(String select, int offset)
+    {
+        if (!select.startsWith(" ") && !select.startsWith("(")) {
+            throw new PostgresTokens.SyntaxException("expected a view's select as PostgreSQL prints it, with a space or a parenthesis at its start", offset);
+        }
+        int comment = PostgresTokens.commentIn(select);
+        if (comment >= 0) {
+            throw new PostgresTokens.SyntaxException("expected no comment in a view's select", offset + comment);
+        }
+    }
+
+    private static PostgresViewPlaceholder.Column parseViewColumn(ParsedSchema.Table view, PostgresTokens tokens)
+    {
+        int start = tokens.offset();
+        String name = tokens.identifier();
+        String quotedName = tokens.textFrom(start);
+        int typeStart = tokens.offset();
+        PostgresType type = PostgresType.parse(tokens.untilColumnAttribute());
+        tokens.expectEnd();
+        if (view.hasColumn(name)) {
+            throw new PostgresTokens.SyntaxException("the view has the column " + name + " twice", start);
+        }
+        view.columns.add(new ParsedSchema.Column(name, type, false, null, null, null));
+        return new PostgresViewPlaceholder.Column(quotedName, tokens.textFrom(typeStart));
     }
 
     private static ParsedSchema.Column parseColumn(PostgresTokens tokens)

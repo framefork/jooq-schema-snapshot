@@ -122,3 +122,23 @@ CREATE TRIGGER touch BEFORE INSERT ON app.collated FOR EACH ROW EXECUTE FUNCTION
 CREATE RULE ignore AS ON INSERT TO app.unlogged DO INSTEAD NOTHING;
 ALTER TABLE app.collated ENABLE ROW LEVEL SECURITY;
 CREATE POLICY everything ON app.collated USING (true);
+
+-- The same types in views, and in materialized views, whose columns jOOQ reads differently.
+-- live app_reporting/tables/Times.java: DSL.name("c"), SQLDataType.LOCALTIME(3)
+-- live app_reporting/tables/Arrays.java: DSL.name("b"), SQLDataType.INTEGER.array(),
+CREATE VIEW app_reporting.numbers AS SELECT * FROM app.numbers;
+CREATE VIEW app_reporting.characters AS SELECT * FROM app.characters;
+CREATE VIEW app_reporting.times AS SELECT * FROM app.times;
+CREATE VIEW app_reporting.others AS SELECT * FROM app.others;
+CREATE VIEW app_reporting.arrays AS SELECT * FROM app.arrays;
+CREATE VIEW app_reporting.defaults AS SELECT * FROM app.defaults;
+CREATE VIEW app_reporting.generated AS SELECT * FROM app.generated;
+-- live app_reporting/tables/StoredTimes.java: DSL.name("c"), SQLDataType.LOCALTIME,
+-- live app_reporting/tables/StoredTimes.java: DSL.name("m"), SQLDataType.INTERVAL,
+-- live app_reporting/tables/StoredArrays.java: DSL.name("d"), SQLDataType.VARCHAR.array()
+CREATE MATERIALIZED VIEW app_reporting.stored_numbers AS SELECT * FROM app.numbers;
+CREATE MATERIALIZED VIEW app_reporting.stored_characters AS SELECT * FROM app.characters;
+CREATE MATERIALIZED VIEW app_reporting.stored_times AS SELECT * FROM app.times;
+CREATE MATERIALIZED VIEW app_reporting.stored_others AS SELECT * FROM app.others;
+CREATE MATERIALIZED VIEW app_reporting.stored_arrays AS SELECT * FROM app.arrays;
+CREATE MATERIALIZED VIEW app_reporting.stored_generated AS SELECT * FROM app.generated;

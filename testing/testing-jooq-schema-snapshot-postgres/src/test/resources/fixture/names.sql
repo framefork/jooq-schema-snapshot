@@ -48,3 +48,12 @@ CREATE TABLE app.upper (id int, x1 int);
 CREATE TABLE app."$dollar$" ("$1" int, a$b int);
 COMMENT ON TABLE app.hostile IS 'has; semi -- dash ''quote'' "dq" \ back';
 COMMENT ON COLUMN app.hostile."a;b" IS E'line1\nline2; -- x';
+
+-- live app/tables/MixedView.java: FROM app."Mixed Table"
+-- live app/tables/HostileView.java: DSL.name("a\"q")
+-- live app/tables/HostileView.java: <> '";'
+-- live app/Indexes.java: DSL.name("stored; index"), Mixed_3bStored.
+CREATE VIEW app."Mixed View" AS SELECT * FROM app."Mixed Table";
+CREATE VIEW app.hostile_view AS SELECT * FROM app.hostile WHERE "a""q" <> '";' AND "it's" > 0;
+CREATE MATERIALIZED VIEW app."Mixed; Stored" AS SELECT * FROM app.hostile;
+CREATE INDEX "stored; index" ON app."Mixed; Stored" ("a;b", "it's");

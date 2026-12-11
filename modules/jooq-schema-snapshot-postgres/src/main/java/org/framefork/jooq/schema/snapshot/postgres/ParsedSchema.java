@@ -25,7 +25,7 @@ final class ParsedSchema
     final SortedMap<PostgresName, Domain> domains = new TreeMap<>();
     /** The domains that jOOQ generates nothing for. */
     final Set<PostgresName> notGenerated = new HashSet<>();
-    /** The names of the array types of those types and tables where it is not {@code _<type>}. */
+    /** The names of array types, by the types of their elements, where it is not {@code _<type>}. */
     final Map<PostgresName, String> arrayTypes = new HashMap<>();
     /** Where the types, domains and tables are defined, which share their names: a table is a type too. */
     final Map<PostgresName, String> typeLocations = new HashMap<>();
@@ -109,9 +109,26 @@ final class ParsedSchema
         }
     }
 
+    /** The kinds of relation jOOQ reads as tables, with their names in SQL. */
+    enum RelationKind
+    {
+        TABLE("table"), VIEW("view"), MATERIALIZED_VIEW("materialized view");
+
+        final String sqlName;
+
+        RelationKind(String sqlName)
+        {
+            this.sqlName = sqlName;
+        }
+    }
+
+    /** A table, view or materialized view. */
     static final class Table
     {
+        final RelationKind kind;
         final PostgresName name;
+        /** A view's select, or null for a table, and for a view whose select is a {@link PostgresViewPlaceholder}. */
+        @Nullable String select;
         final List<Column> columns = new ArrayList<>();
         final List<Key> keys = new ArrayList<>();
         final List<ForeignKey> foreignKeys = new ArrayList<>();
@@ -124,8 +141,9 @@ final class ParsedSchema
         final Map<String, String> columnComments = new HashMap<>();
         @Nullable String comment;
 
-        Table(PostgresName name)
+        Table(RelationKind kind, PostgresName name)
         {
+            this.kind = kind;
             this.name = name;
         }
 

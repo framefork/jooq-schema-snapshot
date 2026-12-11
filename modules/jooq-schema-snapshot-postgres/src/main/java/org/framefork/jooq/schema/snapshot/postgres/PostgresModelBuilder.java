@@ -29,6 +29,7 @@ import org.jooq.util.xml.jaxb.TableConstraint;
 import org.jooq.util.xml.jaxb.TableConstraintType;
 import org.jooq.util.xml.jaxb.TableType;
 import org.jooq.util.xml.jaxb.UserDefinedType;
+import org.jooq.util.xml.jaxb.View;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -189,7 +190,16 @@ final class PostgresModelBuilder
     private void addTable(ParsedSchema.Table table)
     {
         model.getTables().add(new Table().withTableSchema(table.name.schema()).withTableName(table.name.name())
-            .withTableType(TableType.BASE_TABLE).withComment(table.comment));
+            .withTableType(switch (table.kind) {
+                case TABLE -> TableType.BASE_TABLE;
+                case VIEW -> TableType.VIEW;
+                case MATERIALIZED_VIEW -> TableType.MATERIALIZED_VIEW;
+            }).withComment(table.comment));
+        if (table.select != null) {
+            // PostgresDatabase.sources()
+            model.getViews().add(new View().withTableSchema(table.name.schema()).withTableName(table.name.name())
+                .withViewDefinition((table.kind == ParsedSchema.RelationKind.VIEW ? "CREATE VIEW \"" : "CREATE MATERIALIZED VIEW \"") + table.name.name() + "\" AS " + table.select + ";"));
+        }
         addComment(table.name, table.comment);
         for (int i = 0; i < table.columns.size(); i++) {
             model.getColumns().add(column(table, table.columns.get(i), i + 1));
@@ -217,7 +227,9 @@ final class PostgresModelBuilder
             .withDataType(type.dataType()).withCharacterMaximumLength(type.length()).withNumericPrecision(type.precision()).withNumericScale(type.scale())
             .withUdtSchema(type.schema()).withUdtName(type.name())
             .withOrdinalPosition(position).withIsNullable(!column.notNull() && (domain == null || !domain.notNull)).withComment(table.columnComments.get(column.name()));
-        if (domain != null && domain.base.isArray()) {
+        if (table.kind == ParsedSchema.RelationKind.MATERIALIZED_VIEW) {
+            asInMaterializedView(result, domain == null ? type : withNameOfArray(domain.base), domain != null);
+        } else if (domain != null && domain.base.isArray()) {
             // jOOQ removes the first character of the domain's name, which it takes for an array type's.
             result.withDataType(type.name().substring(1) + " ARRAY");
         } else if (domain != null) {
@@ -235,6 +247,22 @@ final class PostgresModelBuilder
             result.withIsGenerated(true).withGenerationExpression(column.generated().expression()).withGenerationOption(column.generated().option());
         }
         return result;
+    }
+
+    /**
+     * The type of a column as {@code PostgresMaterializedViewDefinition} reads it: a domain's base type in place of the domain, arrays with one dimension,
+     * and neither the precision of a time nor the fields of an interval.
+     */
+    private static void asInMaterializedView(Column column, PostgresType type, boolean ofDomain)
+    {
+        String dataType;
+        if (type.isArray()) {
+            dataType = type.name() + " ARRAY";
+        } else {
+            dataType = !ofDomain && type.isGeometry() ? type.name() : type.plainDataType();
+        }
+        column.withDataType(dataType).withUdtSchema(type.schema()).withUdtName(type.name())
+            .withCharacterMaximumLength(type.isArray() ? 0 : type.length()).withNumericPrecision(type.numericPrecision()).withNumericScale(type.isArray() ? 0 : type.scale());
     }
 
     private void addConstraint(ParsedSchema.Table table, String name, TableConstraintType type)

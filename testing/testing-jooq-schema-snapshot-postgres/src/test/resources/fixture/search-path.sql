@@ -50,3 +50,12 @@ CREATE TABLE event_rest PARTITION OF event DEFAULT;
 CREATE TABLE event_note (day date REFERENCES event);
 -- live public_/tables/Child.java: TableField<ChildRecord, Integer> CODE
 CREATE TABLE child (extra int) INHERITS (customer);
+
+-- live public_/tables/CustomerView.java: next_code(code) AS following
+-- live public_/tables/CustomerView.java: FROM customer
+-- live app_reporting/tables/CustomerView.java: FROM customer_view
+-- live public_/Indexes.java: STORED_CUSTOMER_CODE =
+CREATE VIEW customer_view AS SELECT *, next_code(code) AS following FROM customer WHERE state = 'new';
+CREATE MATERIALIZED VIEW stored_customer AS SELECT * FROM customer_view;
+CREATE VIEW app_reporting.customer_view AS SELECT * FROM customer_view;
+CREATE INDEX stored_customer_code ON stored_customer (code);

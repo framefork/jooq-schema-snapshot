@@ -8,6 +8,7 @@ import java.util.Map;
 import org.framefork.jooq.schema.snapshot.SnapshotReader;
 import org.framefork.jooq.schema.snapshot.SnapshotXMLDatabase;
 import org.jooq.SQLDialect;
+import org.jooq.TableOptions.TableType;
 import org.jooq.impl.DSL;
 import org.jooq.impl.QOM.GenerationMode;
 import org.jooq.impl.QOM.GenerationOption;
@@ -33,6 +34,7 @@ import org.jooq.util.xml.jaxb.Attribute;
 import org.jooq.util.xml.jaxb.Column;
 import org.jooq.util.xml.jaxb.IdentityGeneration;
 import org.jooq.util.xml.jaxb.Table;
+import org.jooq.util.xml.jaxb.View;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -78,10 +80,15 @@ public class PostgresSnapshotDatabase extends SnapshotXMLDatabase
             columns.computeIfAbsent(new PostgresName(column.getTableSchema(), column.getTableName()), table -> new ArrayList<>()).add(column);
         }
         List<TableDefinition> result = new ArrayList<>();
+        Map<PostgresName, String> sources = new HashMap<>();
+        for (View view : model().getViews()) {
+            sources.put(new PostgresName(view.getTableSchema(), view.getTableName()), view.getViewDefinition());
+        }
         for (Table table : model().getTables()) {
+            PostgresName name = new PostgresName(table.getTableSchema(), table.getTableName());
             SchemaDefinition schema = getSchema(table.getTableSchema());
             if (schema != null) {
-                result.add(new SnapshotTable(schema, table, columns.getOrDefault(new PostgresName(table.getTableSchema(), table.getTableName()), List.of())));
+                result.add(new SnapshotTable(schema, table, sources.get(name), columns.getOrDefault(name, List.of())));
             }
         }
         return result;
@@ -170,15 +177,19 @@ public class PostgresSnapshotDatabase extends SnapshotXMLDatabase
         return new DefaultDataTypeDefinition(this, schema, dataType, length, precision, scale, nullable, defaultValue, DSL.name(typeSchema, typeName));
     }
 
-    /** Copies {@code PostgresTableDefinition}, which reads its columns from a live database. */
+    /** Copies {@code PostgresTableDefinition} and {@code PostgresMaterializedViewDefinition}, which read their columns from a live database. */
     private final class SnapshotTable extends AbstractTableDefinition
     {
 
         private final List<Column> columns;
 
-        SnapshotTable(SchemaDefinition schema, Table table, List<Column> columns)
+        SnapshotTable(SchemaDefinition schema, Table table, @Nullable String source, List<Column> columns)
         {
-            super(schema, table.getTableName(), table.getComment());
+            super(schema, table.getTableName(), table.getComment(), switch (table.getTableType()) {
+                case VIEW -> TableType.VIEW;
+                case MATERIALIZED_VIEW -> TableType.MATERIALIZED_VIEW;
+                default -> TableType.TABLE;
+            }, source);
             this.columns = columns;
         }
 

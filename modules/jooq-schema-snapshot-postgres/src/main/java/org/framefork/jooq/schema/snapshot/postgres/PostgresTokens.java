@@ -240,6 +240,14 @@ final class PostgresTokens
         return text;
     }
 
+    /** The text from the last token read to the end of the statement, with the white space between them. This moves to the end. */
+    String rest()
+    {
+        int start = next == 0 ? 0 : tokens.get(next - 1).end();
+        next = tokens.size();
+        return sql.substring(start);
+    }
+
     /**
      * The expression of the default of a column or domain, which follows the last token read and one space, to the end of this cursor, which moves there. PostgreSQL
      * starts some expressions, such as a {@code CASE}, with a line break, and jOOQ generates it.
@@ -346,6 +354,20 @@ final class PostgresTokens
             throw new SyntaxException("the " + quote + " here is not closed", start);
         }
         return close + 1;
+    }
+
+    /** Where the first comment outside quotes starts in text whose quotes are all closed, or -1. */
+    static int commentIn(String sql)
+    {
+        int at = 0;
+        while (at < sql.length()) {
+            char ch = sql.charAt(at);
+            if (sql.startsWith("--", at) || sql.startsWith("/*", at)) {
+                return at;
+            }
+            at = ch == '\'' || ch == '"' ? endOfQuoted(sql, at) : at + 1;
+        }
+        return -1;
     }
 
     private static boolean isWordCharacter(char ch)

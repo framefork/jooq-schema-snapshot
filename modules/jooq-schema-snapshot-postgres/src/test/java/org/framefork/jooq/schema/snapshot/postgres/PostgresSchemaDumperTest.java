@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.SQLException;
 import org.framefork.jooq.schema.snapshot.DumpOptions;
 import org.junit.jupiter.api.Test;
 
@@ -37,6 +38,14 @@ class PostgresSchemaDumperTest
         assertThat(PostgresSchemaDumper.qualifyReferencedTable("FOREIGN KEY (a) REFERENCES app.\"T (x\"(id)", "app.\"T (x\"", "app.\"T (x\""))
             .isEqualTo("FOREIGN KEY (a) REFERENCES app.\"T (x\"(id)");
         assertThatThrownBy(() -> PostgresSchemaDumper.qualifyReferencedTable("FOREIGN KEY (a) REFERENCES u(id)", "t", "public.t")).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void aViewColumnWithALineBreakInItsNameIsNoHeaderLine() throws SQLException
+    {
+        assertThat(PostgresSchemaDumper.viewColumnHeader("app.v", "\"a b\"", "integer")).isEqualTo("-- @column \"a b\" integer");
+        assertThatThrownBy(() -> PostgresSchemaDumper.viewColumnHeader("app.v", "\"a\nb\"", "integer")).isInstanceOf(SQLException.class)
+            .hasMessageStartingWith("The view app.v has a column").hasMessageEndingWith("Exclude the view from the dump, or set the view mode none");
     }
 
     @Test

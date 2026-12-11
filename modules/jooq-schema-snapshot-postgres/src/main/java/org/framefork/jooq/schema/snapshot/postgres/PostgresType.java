@@ -141,7 +141,13 @@ record PostgresType(String schema, String name, String sqlName, List<Integer> ar
         if (intervalFields != null) {
             return intervalFields.contains("YEAR") || intervalFields.contains("MONTH") ? "INTERVAL YEAR TO MONTH" : "INTERVAL DAY TO SECOND";
         }
-        return !isBuiltIn() && name.equals("geometry") ? name : plainDataType();
+        return isGeometry() ? name : plainDataType();
+    }
+
+    /** Whether it is the type of an extension that jOOQ knows by its name, in any schema. */
+    boolean isGeometry()
+    {
+        return !isBuiltIn() && name.equals("geometry");
     }
 
     /** The type's name in {@code information_schema.domains}, as the base type of a domain. An interval is without its fields. */
