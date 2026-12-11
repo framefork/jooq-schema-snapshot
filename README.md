@@ -45,14 +45,12 @@ The core module defines the pieces every dialect shares:
 
 Limits of the MySQL reader:
 
-- It reads the dumper's canonical form only: normalized `SHOW CREATE` output, one table element per line. Plain `mysqldump` output is not read yet.
+- It reads the dumper's canonical form only: normalized `SHOW CREATE` output, one table element per line. Plain `mysqldump` output is not supported.
 - A column type outside the list above (`set`, `year`, `blob`, the spatial types) fails with the file and line.
 - A view needs a view column header, unless it is a plain projection of one table that is in the snapshot.
 - Routines, triggers and events are not dumped or read.
 
 The full rule list, and what each rule copies from MySQL or from jOOQ's `MySQLDatabase`, is in [docs/mysql-reader-rules.md](docs/mysql-reader-rules.md).
-
-A PostgreSQL dialect is planned as a separate module with its own dumper and reader.
 
 ## Installation
 
@@ -118,7 +116,7 @@ repositories {
 }
 ```
 
-Requirements: Java 21 or newer for the Gradle daemon, Gradle 9 (the suite runs on 9.6.1; older 9.x releases are not tested yet), jOOQ 3.21 (the open-source edition; a commercial edition's group should work through `jooqGroup`, untested), and Docker for the export and verify tasks with the default database source.
+Requirements: Java 21 or newer for the Gradle daemon, Gradle 9 (the suite runs on 9.6.1; older 9.x releases are untested), jOOQ 3.21 (the open-source edition; a commercial edition's group should work through `jooqGroup`, untested), and Docker for the export and verify tasks with the default database source.
 
 The plugin jar holds no jOOQ and no database tooling. Each task runs its work in an isolated class loader with the jOOQ version found on the source set's `compileClasspath`, so the generated code always comes from the jOOQ it compiles against. Gradle puts the build script's own classpath behind that worker classpath in the same class loader, so a jOOQ there (from another plugin, or build logic) does not win; the worker checks the version once more before it generates.
 
@@ -418,7 +416,7 @@ The plugin creates three configurations: `jooqSchemaSnapshotTooling` for what yo
 2. **Reader drift, model.** The reader's model of the fresh dump differs from jOOQ's model of the live database, part by part (a table or view, or the schemata).
 3. **Reader drift, Java.** The Java generated from the fresh dump through the snapshot `Database` differs from the Java jOOQ generates from the live database, both with your full generator configuration. This is what the application compiles, so it covers your forced types and naming as well.
 
-The two reader checks report together as "The reader rules have drifted". Exporting again does not fix that: a jOOQ or database upgrade, or a schema construct the reader does not know yet, changed what jOOQ reads, and the reader has to follow. Both sides are kept for a look and for a bug report:
+The two reader checks report together as "The reader rules have drifted". Exporting again does not fix that: a jOOQ or database upgrade, or a schema construct the reader does not know, changed what jOOQ reads, and the reader has to follow. Both sides are kept for a look and for a bug report:
 
 ```
 build/jooq-schema-snapshot/
