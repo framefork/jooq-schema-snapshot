@@ -2,7 +2,7 @@
 
 Dump your database schema into one SQL file, commit it, and generate jOOQ classes from it. Compiling then needs no database and no Docker.
 
-> **Status: under development, not released.** The repository holds the dialect-neutral core (`org.framefork:jooq-schema-snapshot`), the MySQL dialect (`org.framefork:jooq-schema-snapshot-mysql`) and the Gradle plugin (`org.framefork.jooq-schema-snapshot`). Nothing is published to Maven Central yet; a local build installs `0.1.0-SNAPSHOT` with `./gradlew publishToMavenLocal`.
+Three parts are published to Maven Central: the dialect-neutral core (`org.framefork:jooq-schema-snapshot`), the MySQL dialect (`org.framefork:jooq-schema-snapshot-mysql`) and the Gradle plugin (plugin id `org.framefork.jooq-schema-snapshot`).
 
 This project is not affiliated with jOOQ or Data Geekery GmbH. "jOOQ" is their trademark, used here to say what the library works with.
 
@@ -86,7 +86,7 @@ dependencies {
 
 ### Trying a local build
 
-`./gradlew publishToMavenLocal` installs `0.1.0-SNAPSHOT` into `~/.m2`. To use it from a consumer, add `mavenLocal()` with a content filter, so nothing else resolves from `~/.m2`. The plugin marker, the artifact Gradle resolves the plugin id through, has its own group, `org.framefork.jooq-schema-snapshot`, so a filter on `org.framefork` alone misses it:
+`./gradlew publishToMavenLocal` installs the snapshot version from `gradle.properties` into `~/.m2`. To use it from a consumer, add `mavenLocal()` with a content filter, so nothing else resolves from `~/.m2`. The plugin marker, the artifact Gradle resolves the plugin id through, has its own group, `org.framefork.jooq-schema-snapshot`, so a filter on `org.framefork` alone misses it:
 
 ```kotlin
 // settings.gradle.kts
@@ -504,8 +504,6 @@ With jOOQ's Maven plugin (untested), the artifact goes into the plugin's depende
     </configuration>
 </plugin>
 ```
-
-Version 0.1.0 is not released yet; a local build installs `0.1.0-SNAPSHOT` with `./gradlew publishToMavenLocal`.
 
 The reader is a Java API as well, for tools of your own: `SnapshotDialects.find("mysql").reader().read(List.of(Path.of("src/main/jooq/schema.sql")))` returns jOOQ's information_schema model and the reader's warnings, and `MySqlDdlReader` has the same as static methods.
 
