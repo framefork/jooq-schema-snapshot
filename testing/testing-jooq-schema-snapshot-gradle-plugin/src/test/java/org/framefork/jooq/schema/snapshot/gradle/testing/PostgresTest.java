@@ -58,6 +58,7 @@ class PostgresTest
 
         BuildResult verified = build.build("verifyJooqSnapshot", "compileJava");
         assertThat(verified.getOutput()).contains("the committed snapshot matches the schema the migrations produce, and the reader reads it as jOOQ reads the database");
+        assertThat(verified.getOutput()).doesNotContain("SAXParseException");
 
         assertThat(build.exists("build/generated-sources/jooq/com/example/jooq/tables/PaidOrders.java")).isTrue();
         build.write("build.gradle.kts", build.read("build.gradle.kts").replace("dialect = \"postgres\"", "dialect = \"postgres\"\n    generateViews = false"));

@@ -354,7 +354,7 @@ final class SnapshotDatabaseWork
             xml = files.filter(file -> file.toString().endsWith(".xml")).findFirst()
                 .orElseThrow(() -> new GradleException("jOOQ's XMLGenerator wrote no information_schema XML into " + directory));
         }
-        return MiniJAXB.unmarshal(Files.readString(xml, StandardCharsets.UTF_8), InformationSchema.class);
+        return MiniJAXB.unmarshal(ViewSources.withBlankDefinitions(Files.readString(xml, StandardCharsets.UTF_8)), InformationSchema.class);
     }
 
     /** The snapshot side on the fresh dump against jOOQ on the live database: the model part by part, then the generated Java file by file. */
