@@ -19,10 +19,12 @@ The drift suite in `testing/testing-jooq-schema-snapshot-postgres` keeps the rul
 - Left out, because jOOQ does not read it: the options of identity columns and their sequences, storage parameters, triggers, rules, policies, and the comments of indexes and constraints.
 - The snapshot does not promise to load into an empty server.
 
-Comment lines above a `CREATE TABLE` say what no DDL can:
+Comment lines above a statement say what no DDL can:
 
 - `-- @constraint <name> FOREIGN KEY …`: PostgreSQL turns a foreign key to a partitioned table into one more per partition. jOOQ generates them all.
 - `-- @references <foreign key> <index>`: the index a foreign key uses, when several unique indexes cover its columns. The choice depends on the order in which they were created.
+- `-- @not-generated`: the domain is in the file only because a column or another domain is of it. It is of a schema that is not dumped, or an exclude pattern leaves it out. jOOQ generates nothing for it, but gives the column the domain's base type.
+- `-- @array-type <name>`: the name of the array type of a type or table, when it is not `_<type>`. PostgreSQL picks another one when that name is taken or too long, and jOOQ shows it.
 
 The reader reads only this format. What it does not know fails with a `PostgresDdlException` that names the file and line. So does what no database can hold but a merge of two branches can produce, such as a column twice or a key over a column that is not there.
 
@@ -40,6 +42,18 @@ The reader reads only this format. What it does not know fails with a `PostgresD
 
 - `GENERATED … AS IDENTITY` is an identity. In a table without one, so is every column whose default matches `nextval('%_seq'::regclass)`, where `_` stands for any character. Such a column has no default.
 - jOOQ takes a column's position from `pg_attribute`, where a dropped column keeps its number. The snapshot cannot know it, and the Java does not hold it, so the drift check numbers the columns of the live model anew.
+
+## Enums, domains and composite types
+
+`PostgresSnapshotModel` holds what jOOQ's information_schema model has no place for, and `PostgresSnapshotDatabase` hands it to jOOQ.
+
+- The type of a column is in the type's own schema, where `XMLDatabase` looks in the table's. The same goes for attributes of composite types.
+- An enum without labels is none. Its columns have a type jOOQ does not know, like the ones of a type that is not generated.
+- A column of a domain has the domain's base type, and is not nullable when the domain is not. Over an array, the type's name is the domain's without its first character.
+- A domain over a domain shows as `USER-DEFINED` in a column, and with the type at the end of the chain as its own base type, but without that type's length and precision.
+- A domain has its own checks only, each once per combination of the constraints of the domains below it. jOOQ reads them in no order, so the reader sorts them, and `PostgresLiveDatabase` sorts them on the live side of the drift check.
+- An attribute of a composite type has no precision for a time, and no fields for an interval. Like columns, attributes lose their number to dropped ones, and the drift check numbers them anew.
+- jOOQ finds what a comment is on by the name: a table, then a domain, a routine, a sequence, a composite type. So the comment of an enum also goes to a sequence of the same name.
 
 ## Sequences
 
@@ -61,7 +75,7 @@ The reader reads only this format. What it does not know fails with a `PostgresD
 
 jOOQ leaves out an index
 
-- that has the name of any constraint in the schema;
+- that has the name of any constraint of a table or domain in the schema;
 - that includes columns (`INCLUDE`);
 - that has an expression. jOOQ compares the name its own parser gives an expression with the table's column names, so it generates `lower(b)` as an index of a column `lower`. The reader calls the same parser.
 
@@ -74,6 +88,10 @@ jOOQ leaves out an index
 
 - A CRLF line end inside a default or a check always drifts: the reader reads it as a line feed, like the line ends of a checkout.
 - Checks of one table whose names differ only in case can be generated in another order than from the live database. jOOQ's query does not sort the checks of a table, and its own sorting ignores case.
-- Views, functions, procedures, enums, domains and composite types are not dumped. A column of such a type generates as a type jOOQ does not know.
-- An index with the name of a `NOT NULL` constraint: jOOQ leaves it out on PostgreSQL 18, where these constraints have names. The file does not hold the names, so the reader generates the index.
+- Views, functions, procedures and range types are not dumped.
+- The array type of a type that is not in the file, with a name other than `_<type>`: the reader shows that name in an array column.
+- The comment of an index or constraint that has the name of a domain or composite type: jOOQ takes it for the comment of that.
+- An index with the name of a `NOT NULL` constraint: jOOQ leaves it out, and the reader, whose file does not hold these names, generates it. On PostgreSQL 18 the constraint can be of a column or a domain, on 17 of a domain only.
+- A domain over `oidvector`, and columns of `oidvector[]` and `int2vector[]`.
+- A sequence and an enum of one name that both have a comment: jOOQ generates either comment for the sequence.
 - An index with the name of a constraint of a table that the dump's patterns leave out: jOOQ leaves it out, the reader generates it.

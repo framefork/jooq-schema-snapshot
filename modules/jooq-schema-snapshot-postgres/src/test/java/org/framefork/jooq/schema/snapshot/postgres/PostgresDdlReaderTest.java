@@ -365,13 +365,106 @@ class PostgresDdlReaderTest
         assertError("CREATE TABLE app.t (\n  a integer,\n\n  CONSTRAINT c NOT NULL a\n);\n", "schema.sql:4: expected PRIMARY KEY, UNIQUE, FOREIGN KEY, CHECK or EXCLUDE, got NOT");
         assertError("CREATE TABLE app.t (\n  a integer\n) WITH (fillfactor=50);\n", "schema.sql:3: expected the end of the table, PARTITION BY, INHERITS or SERVER, got WITH");
         assertError("-- a comment\n-- @references\nCREATE TABLE app.t ();\n", "schema.sql:2: expected a name, got the end");
-        assertError("\n-- @nonsense x\nCREATE TABLE app.t ();\n", "schema.sql:2: the reader does not know the header @nonsense above a table");
+        assertError("\n-- @nonsense x\nCREATE TABLE app.t ();\n", "schema.sql:2: the reader does not know the header @nonsense");
         assertError("-- @constraint x\nCREATE SCHEMA app;\n", "schema.sql:1: the header @constraint does not belong above this statement");
         assertError("CREATE SCHEMA app;\n-- @constraint x\n", "schema.sql:2: the header @constraint has no statement below it");
         assertError("CREATE SCHEMA app;\nCOMMENT ON TABLE app.t IS 'x';\n", "schema.sql:2: no statement above this one creates the table app.t");
         assertError("CREATE TABLE app.t ();\nCOMMENT ON COLUMN app.t.a IS 'x';\n", "schema.sql:2: no statement above this one creates the column a of app.t");
         assertError("CREATE TABLE app.t ();\n\nCREATE TABLE app.t ();\n", "app.t is defined twice: schema.sql:1 and schema.sql:3");
         assertError("CREATE SEQUENCE app.s AS integer START 1\n  INCREMENT x;\n", "schema.sql:2: expected a whole number, got x");
+    }
+
+    @Test
+    void aDomainGivesAColumnItsBaseType() throws IOException
+    {
+        InformationSchema model = read("""
+            CREATE DOMAIN app.amount AS numeric(5,1) NOT NULL
+              CONSTRAINT positive CHECK ((VALUE > (0)::numeric))
+              CONSTRAINT small CHECK ((VALUE < (9)::numeric)) NOT VALID
+              DEFAULT 1;
+            COMMENT ON DOMAIN app.amount IS 'x';
+
+            CREATE DOMAIN app.over_amount AS app.amount;
+
+            CREATE DOMAIN app.short_texts AS character varying(4)[];
+
+            CREATE DOMAIN app.duration AS interval hour to minute;
+
+            CREATE TABLE app.t (
+              a app.amount,
+              b app.amount[],
+              c app.over_amount,
+              d app.short_texts,
+              e app.duration
+            );
+            """);
+
+        assertThat(model.getColumns()).extracting(Column::getDataType, Column::getUdtName, Column::getCharacterMaximumLength, Column::getNumericPrecision, Column::getNumericScale, Column::isIsNullable)
+            .containsExactly(tuple("numeric", "amount", 0, 5, 1, false), tuple("amount ARRAY", "amount", 0, 0, 0, true), tuple("USER-DEFINED", "over_amount", 0, 0, 0, true),
+                tuple("hort_texts ARRAY", "short_texts", 0, 0, 0, true), tuple("INTERVAL DAY TO SECOND", "duration", 0, 6, 0, true));
+        assertThat(((PostgresSnapshotModel) model).domainTypes()).containsExactly(
+            new PostgresSnapshotModel.DomainType(new PostgresName("app", "amount"), "numeric", 0, 5, 1, false, "1", List.of("CHECK ((VALUE < (9)::numeric)) NOT VALID", "CHECK ((VALUE > (0)::numeric))")),
+            new PostgresSnapshotModel.DomainType(new PostgresName("app", "duration"), "interval", 0, 6, 0, true, null, List.of()),
+            new PostgresSnapshotModel.DomainType(new PostgresName("app", "over_amount"), "numeric", 0, 0, 0, true, null, List.of()),
+            new PostgresSnapshotModel.DomainType(new PostgresName("app", "short_texts"), "_varchar", 0, 0, 0, true, null, List.of()));
+        assertThat(((PostgresSnapshotModel) model).comments()).containsExactly(new PostgresSnapshotModel.Comment("app", "amount", "x"));
+    }
+
+    @Test
+    void enumsAndCompositeTypesAreRead() throws IOException
+    {
+        PostgresSnapshotModel model = (PostgresSnapshotModel) read("""
+            -- @array-type _state_1
+            CREATE TYPE app.state AS ENUM ('new', 'it''s, x)', E'a\\\\b\\r', '');
+
+            CREATE TYPE app.no_labels AS ENUM ();
+
+            CREATE TYPE app.address AS (
+              street text COLLATE pg_catalog."C",
+              "a, b" app.state[],
+              code app.code,
+              texts app.texts,
+              moment time(2) without time zone,
+              duration interval year to month
+            );
+            COMMENT ON COLUMN app.address."a, b" IS 'x';
+
+            CREATE DOMAIN app.code AS integer NOT NULL;
+
+            CREATE DOMAIN app.texts AS text[];
+            """);
+
+        assertThat(model.enumTypes()).containsExactly(new PostgresSnapshotModel.EnumType(new PostgresName("app", "state"), null, List.of("new", "it's, x)", "a\\b\r", "")));
+        assertThat(model.compositeTypes()).hasSize(1);
+        assertThat(model.compositeTypes().getFirst().attributes()).extracting(a -> a.attribute().getAttributeName(), a -> a.attribute().getDataType(), a -> a.attribute().getAttributeUdtName(),
+            a -> a.attribute().getNumericPrecision(), PostgresSnapshotModel.CompositeAttribute::nullable, a -> a.attribute().getComment()).containsExactly(
+                tuple("street", "text", "text", 0, true, null), tuple("a, b", "state_1 ARRAY", "state_1", 0, true, "x"), tuple("code", "integer", "code", 32, false, null),
+                tuple("texts", "text[]", "texts", 0, true, null), tuple("moment", "time without time zone", "time", 0, true, null), tuple("duration", "interval", "interval", 0, true, null));
+    }
+
+    @Test
+    void typesNoDatabaseCanHoldFail()
+    {
+        assertError("CREATE TYPE app.t AS ENUM ('a',\n  'a');\n", "schema.sql:2: the enum has the label a twice");
+        assertError("CREATE TYPE app.t AS ENUM ('a' 'b');\n", "schema.sql:1: expected nothing more, got 'b'");
+        assertError("CREATE TYPE app.t AS ENUM (a);\n", "schema.sql:1: expected a string, got a");
+        assertError("CREATE TYPE app.t AS ENUM ('a') x;\n", "schema.sql:1: expected nothing more, got x");
+        assertError("CREATE TYPE app.t AS RANGE (SUBTYPE = integer);\n", "schema.sql:1: expected ENUM or the attributes in parentheses, got RANGE");
+        assertError("CREATE TYPE app.t AS (\n  a integer,\n  a text\n);\n", "schema.sql:3: the type has the attribute a twice");
+        assertError("CREATE TYPE app.t AS (\n  a integer NOT NULL\n);\n", "schema.sql:2: expected nothing more, got NOT");
+        assertError("CREATE TYPE app.t AS ();\n\nCREATE TABLE app.t ();\n", "app.t is defined twice: schema.sql:1 and schema.sql:3");
+        assertError("CREATE DOMAIN app.t AS integer;\nCREATE TYPE app.t AS ENUM ();\n", "app.t is defined twice: schema.sql:1 and schema.sql:2");
+        assertError("CREATE DOMAIN app.t AS integer\n  CONSTRAINT c CHECK ((VALUE > 0))\n  CONSTRAINT c CHECK ((VALUE > 1));\n", "schema.sql:3: the domain has two constraints with the name c");
+        assertError("CREATE DOMAIN app.t AS integer\n  CONSTRAINT c CHECK ((VALUE > 0)) NOT NULL;\n", "schema.sql:2: expected nothing more, got NOT");
+        assertError("CREATE DOMAIN app.t AS integer\n  DEFAULT 1 NOT NULL;\n", "schema.sql:2: expected nothing after the default, got NOT");
+        assertError("CREATE DOMAIN app.a AS app.b;\n\nCREATE DOMAIN app.b AS app.a;\n", "schema.sql:1: the domain app.a is based on itself");
+        assertError("COMMENT ON TYPE app.t IS 'x';\n", "schema.sql:1: no statement above this one creates the type app.t");
+        assertError("CREATE TYPE app.t AS ();\nCOMMENT ON DOMAIN app.t IS 'x';\n", "schema.sql:2: no statement above this one creates the domain app.t");
+        assertError("CREATE TYPE app.t AS ();\nCOMMENT ON COLUMN app.t.a IS 'x';\n", "schema.sql:2: no statement above this one creates the attribute a of app.t");
+        assertError("-- @not-generated x\nCREATE DOMAIN app.t AS integer;\n", "schema.sql:1: expected nothing more, got x");
+        assertError("-- @not-generated\n-- @not-generated\nCREATE DOMAIN app.t AS integer;\n", "schema.sql:2: the header is there twice");
+        assertError("-- @array-type a\n-- @array-type b\nCREATE TYPE app.t AS ();\n", "schema.sql:2: expected one name of the array type");
+        assertError("-- @not-generated\nCREATE TYPE app.t AS ();\n", "schema.sql:1: the header @not-generated does not belong above this statement");
     }
 
     @Test
@@ -413,9 +506,9 @@ class PostgresDdlReaderTest
         assertError("CREATE TABLE app.t (\n  a integer,\n  CONSTRAINT k UNIQUE (a) DEFERABLE\n);\n", "schema.sql:3: expected nothing more, got DEFERABLE");
         assertError("CREATE TABLE app.t (\n  a integer,\n  CONSTRAINT c CHECK ((a > 0)) NOT VALIDATED\n);\n", "schema.sql:3: expected nothing more, got NOT");
         assertError("CREATE TABLE app.t (\n  a integer\n);\nCREATE INDEX i ON app.t USING btree (a) WERE (a > 0);\n", "schema.sql:4: expected nothing more, got WERE");
-        assertError("CREATE TABLE app.t (\n  a integer DEFAULT 1 NOT NULL\n);\n", "schema.sql:2: expected the default at the end of the column, got NOT");
-        assertError("CREATE TABLE app.t (\n  a integer DEFAULT 1 DEFAULT 2\n);\n", "schema.sql:2: expected the default at the end of the column, got DEFAULT");
-        assertError("CREATE TABLE app.t (\n  a integer DEFAULT generated(1) GENERATED ALWAYS AS IDENTITY\n);\n", "schema.sql:2: expected the default at the end of the column, got GENERATED");
+        assertError("CREATE TABLE app.t (\n  a integer DEFAULT 1 NOT NULL\n);\n", "schema.sql:2: expected nothing after the default, got NOT");
+        assertError("CREATE TABLE app.t (\n  a integer DEFAULT 1 DEFAULT 2\n);\n", "schema.sql:2: expected nothing after the default, got DEFAULT");
+        assertError("CREATE TABLE app.t (\n  a integer DEFAULT generated(1) GENERATED ALWAYS AS IDENTITY\n);\n", "schema.sql:2: expected nothing after the default, got GENERATED");
         assertError("CREATE TABLE app.t (\n  a integer DEFAULT\n);\n", "schema.sql:2: expected an expression, got the end");
     }
 

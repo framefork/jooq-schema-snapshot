@@ -9,8 +9,16 @@ CREATE FUNCTION next_code(int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1 
 -- live public_/tables/Customer.java: Internal.createCheck(this, DSL.name("customer_code"), "((next_code(code) > 0))"
 -- live public_/tables/Customer.java: DSL.comment("a customer")
 -- live not public_/Sequences.java: CUSTOMER_ID_SEQ
+-- live public_/tables/Customer.java: DSL.raw("'new'::state")
+CREATE TYPE state AS ENUM ('new', 'paid');
+CREATE DOMAIN coded AS int DEFAULT next_code(2) CHECK (next_code(VALUE) > 0);
+CREATE TYPE place AS (state state, coded coded);
 CREATE TABLE customer (
   id serial PRIMARY KEY,
+  state state DEFAULT 'new',
+  states state[],
+  coded coded,
+  place place,
   code int DEFAULT next_code(1) CONSTRAINT customer_code CHECK (next_code(code) > 0),
   next int GENERATED ALWAYS AS (next_code(code)) STORED
 );

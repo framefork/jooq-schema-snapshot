@@ -14,6 +14,7 @@ import org.framefork.jooq.schema.snapshot.SnapshotDialect;
 import org.framefork.jooq.schema.snapshot.SnapshotReadResult;
 import org.framefork.jooq.schema.snapshot.SnapshotReader;
 import org.framefork.jooq.schema.snapshot.SnapshotStatement;
+import org.jooq.util.xml.jaxb.Attribute;
 import org.jooq.util.xml.jaxb.Column;
 import org.jooq.util.xml.jaxb.InformationSchema;
 
@@ -55,7 +56,7 @@ public final class PostgresSnapshotDialect implements SnapshotDialect
     @Override
     public String liveDatabaseClass()
     {
-        return "org.jooq.meta.postgres.PostgresDatabase";
+        return PostgresLiveDatabase.class.getName();
     }
 
     @Override
@@ -87,13 +88,18 @@ public final class PostgresSnapshotDialect implements SnapshotDialect
     }
 
     /**
-     * Numbers the columns of each table from 1. jOOQ takes a column's position from {@code pg_attribute}, where a dropped column keeps its number, and the
-     * snapshot does not say which columns were dropped. The position does not get into the generated Java.
+     * Numbers the columns of each table, and the attributes of each composite type, from 1. jOOQ takes a column's position from {@code pg_attribute},
+     * where a dropped column keeps its number, and the snapshot does not say which columns were dropped. The position does not get into the generated
+     * Java.
      */
     @Override
     public void completeLiveModel(InformationSchema liveModel, Connection connection)
     {
         Map<PostgresName, Integer> positions = new HashMap<>();
+        for (Attribute attribute : liveModel.getAttributes()) {
+            attribute.setOrdinalPosition(positions.merge(new PostgresName(attribute.getUdtSchema(), attribute.getUdtName()), 1, Integer::sum));
+        }
+        positions.clear();
         for (Column column : liveModel.getColumns()) {
             column.setOrdinalPosition(positions.merge(new PostgresName(column.getTableSchema(), column.getTableName()), 1, Integer::sum));
         }

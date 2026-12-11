@@ -96,19 +96,14 @@ public final class PostgresDdlReader
     {
         for (Statement statement : PostgresStatementSplitter.split(fileName, content)) {
             String location = fileName + ":" + statement.line();
-            for (Header header : statement.headers()) {
-                if (statement.head().kind() != Kind.CREATE_TABLE) {
-                    throw new PostgresDdlException(fileName + ":" + header.line() + ": the header " + header.name() + " does not belong above this statement");
-                }
-            }
             try {
                 parse(fileName, location, statement);
             } catch (PostgresTokens.SyntaxException e) {
                 throw PostgresStatementSplitter.error(fileName, statement.line(), statement.sql(), e);
             }
-            if (!statement.headers().isEmpty()) {
-                parseTableHeaders(fileName, statement.headers(), Objects.requireNonNull(schema.tables.get(statement.head().name()), "the table just parsed"));
-            }
+            // The constraints first, since the other headers name them.
+            statement.headers().stream().filter(header -> header.name().equals(PostgresSchemaDumper.CONSTRAINT_HEADER)).forEach(header -> parseHeader(fileName, header, statement.head()));
+            statement.headers().stream().filter(header -> !header.name().equals(PostgresSchemaDumper.CONSTRAINT_HEADER)).forEach(header -> parseHeader(fileName, header, statement.head()));
         }
     }
 
@@ -121,15 +116,23 @@ public final class PostgresDdlReader
                 tokens.expectEnd();
                 schema.schemas.putIfAbsent(head.object(), "");
             }
+            case CREATE_TYPE -> {
+                defineType(head.name(), location);
+                parseType(head.name(), tokens);
+            }
+            case CREATE_DOMAIN -> {
+                defineType(head.name(), location);
+                schema.domains.put(head.name(), parseDomain(location, tokens));
+            }
             case CREATE_SEQUENCE -> {
                 ParsedSchema.Sequence earlier = schema.sequences.putIfAbsent(head.name(), parseSequence(location, tokens));
                 failIfDefinedTwice(head.name(), earlier == null ? null : earlier.location, location);
             }
             case CREATE_TABLE -> {
-                ParsedSchema.Table table = new ParsedSchema.Table(location, head.name());
+                ParsedSchema.Table table = new ParsedSchema.Table(head.name());
                 parseTable(fileName, statement.line(), table, tokens);
-                ParsedSchema.Table earlier = schema.tables.putIfAbsent(head.name(), table);
-                failIfDefinedTwice(head.name(), earlier == null ? null : earlier.location, location);
+                defineType(head.name(), location);
+                schema.tables.put(head.name(), table);
             }
             case CREATE_INDEX, CREATE_UNIQUE_INDEX -> {
                 ParsedSchema.Table table = table(location, head);
@@ -146,6 +149,24 @@ public final class PostgresDdlReader
                     throw notDefined(location, "schema " + head.object());
                 }
             }
+            case COMMENT_ON_TYPE -> {
+                ParsedSchema.EnumType enumType = schema.enums.get(head.name());
+                ParsedSchema.CompositeType composite = schema.composites.get(head.name());
+                if (enumType != null) {
+                    enumType.comment = parseComment(tokens);
+                } else if (composite != null) {
+                    composite.comment = parseComment(tokens);
+                } else {
+                    throw notDefined(location, "type " + head.name());
+                }
+            }
+            case COMMENT_ON_DOMAIN -> {
+                ParsedSchema.Domain domain = schema.domains.get(head.name());
+                if (domain == null) {
+                    throw notDefined(location, "domain " + head.name());
+                }
+                domain.comment = parseComment(tokens);
+            }
             case COMMENT_ON_SEQUENCE -> {
                 ParsedSchema.Sequence sequence = schema.sequences.get(head.name());
                 if (sequence == null) {
@@ -155,12 +176,20 @@ public final class PostgresDdlReader
             }
             case COMMENT_ON_TABLE -> table(location, head).comment = parseComment(tokens);
             case COMMENT_ON_COLUMN -> {
-                ParsedSchema.Table table = table(location, head);
                 String column = Objects.requireNonNull(head.part(), "the column of a COMMENT ON COLUMN");
-                if (!table.hasColumn(column)) {
-                    throw notDefined(location, "column " + column + " of " + table.name);
+                ParsedSchema.CompositeType composite = schema.composites.get(head.name());
+                if (composite != null) {
+                    if (!composite.hasAttribute(column)) {
+                        throw notDefined(location, "attribute " + column + " of " + head.name());
+                    }
+                    composite.attributeComments.put(column, parseComment(tokens));
+                } else {
+                    ParsedSchema.Table table = table(location, head);
+                    if (!table.hasColumn(column)) {
+                        throw notDefined(location, "column " + column + " of " + table.name);
+                    }
+                    table.columnComments.put(column, parseComment(tokens));
                 }
-                table.columnComments.put(column, parseComment(tokens));
             }
         }
     }
@@ -186,35 +215,128 @@ public final class PostgresDdlReader
         }
     }
 
-    private static void parseTableHeaders(String fileName, List<Header> headers, ParsedSchema.Table table)
+    /** Notes the name of a type, domain or table, none of which can have the name of another one. */
+    private void defineType(PostgresName name, String location)
     {
-        for (Header header : headers) {
-            if (!header.name().equals(PostgresSchemaDumper.CONSTRAINT_HEADER) && !header.name().equals(PostgresSchemaDumper.REFERENCES_HEADER)) {
-                throw new PostgresDdlException(fileName + ":" + header.line() + ": the reader does not know the header " + header.name() + " above a table");
-            }
+        failIfDefinedTwice(name, schema.typeLocations.putIfAbsent(name, location), location);
+    }
+
+    private void parseHeader(String fileName, Header header, Head head)
+    {
+        boolean table = head.kind() == Kind.CREATE_TABLE;
+        boolean belongs = switch (header.name()) {
+            case PostgresSchemaDumper.CONSTRAINT_HEADER, PostgresSchemaDumper.REFERENCES_HEADER -> table;
+            case PostgresTypeDumper.ARRAY_TYPE_HEADER -> table || head.kind() == Kind.CREATE_TYPE || head.kind() == Kind.CREATE_DOMAIN;
+            case PostgresTypeDumper.NOT_GENERATED_HEADER -> head.kind() == Kind.CREATE_DOMAIN;
+            default -> throw new PostgresDdlException(fileName + ":" + header.line() + ": the reader does not know the header " + header.name());
+        };
+        if (!belongs) {
+            throw new PostgresDdlException(fileName + ":" + header.line() + ": the header " + header.name() + " does not belong above this statement");
         }
-        // The constraints first, since the other headers name them.
-        parseTableHeaders(fileName, headers, PostgresSchemaDumper.CONSTRAINT_HEADER, (line, tokens) -> parseConstraint(fileName, line, table, tokens));
-        parseTableHeaders(fileName, headers, PostgresSchemaDumper.REFERENCES_HEADER, (line, tokens) -> parseReferences(table, tokens));
-    }
-
-    private interface HeaderParser
-    {
-
-        void parse(int line, PostgresTokens tokens);
-    }
-
-    private static void parseTableHeaders(String fileName, List<Header> headers, String name, HeaderParser parser)
-    {
-        for (Header header : headers) {
-            if (header.name().equals(name)) {
-                try {
-                    parser.parse(header.line(), new PostgresTokens(header.payload()));
-                } catch (PostgresTokens.SyntaxException e) {
-                    throw new PostgresDdlException(fileName + ":" + header.line() + ": " + e.getMessage(), e);
+        try {
+            PostgresTokens tokens = new PostgresTokens(header.payload());
+            switch (header.name()) {
+                case PostgresSchemaDumper.CONSTRAINT_HEADER -> parseConstraint(fileName, header.line(), parsedTable(head), tokens);
+                case PostgresSchemaDumper.REFERENCES_HEADER -> parseReferences(parsedTable(head), tokens);
+                case PostgresTypeDumper.ARRAY_TYPE_HEADER -> parseArrayType(head.name(), tokens);
+                default -> {
+                    tokens.expectEnd();
+                    if (!schema.notGenerated.add(head.name())) {
+                        throw new PostgresTokens.SyntaxException("the header is there twice", 0);
+                    }
                 }
             }
+        } catch (PostgresTokens.SyntaxException e) {
+            throw new PostgresDdlException(fileName + ":" + header.line() + ": " + e.getMessage(), e);
         }
+    }
+
+    private ParsedSchema.Table parsedTable(Head head)
+    {
+        return Objects.requireNonNull(schema.tables.get(head.name()), "the table just parsed");
+    }
+
+    private void parseArrayType(PostgresName type, PostgresTokens tokens)
+    {
+        String arrayType = tokens.identifier();
+        tokens.expectEnd();
+        if (arrayType.isEmpty() || schema.arrayTypes.putIfAbsent(type, arrayType) != null) {
+            throw new PostgresTokens.SyntaxException("expected one name of the array type", 0);
+        }
+    }
+
+    private void parseType(PostgresName name, PostgresTokens tokens)
+    {
+        tokens.expect("AS");
+        if (tokens.accept("ENUM")) {
+            schema.enums.put(name, new ParsedSchema.EnumType(parseLabels(tokens.parenthesized())));
+        } else if (tokens.at("(")) {
+            schema.composites.put(name, new ParsedSchema.CompositeType(parseAttributes(tokens.parenthesized())));
+        } else {
+            throw tokens.fail("expected ENUM or the attributes in parentheses");
+        }
+        tokens.expectEnd();
+    }
+
+    private static List<String> parseLabels(PostgresTokens tokens)
+    {
+        List<String> labels = new ArrayList<>();
+        for (PostgresTokens element : tokens.commaSeparated()) {
+            int start = element.offset();
+            String label = element.string();
+            element.expectEnd();
+            if (labels.contains(label)) {
+                throw new PostgresTokens.SyntaxException("the enum has the label " + label + " twice", start);
+            }
+            labels.add(label);
+        }
+        return labels;
+    }
+
+    private static List<ParsedSchema.Attribute> parseAttributes(PostgresTokens tokens)
+    {
+        List<ParsedSchema.Attribute> attributes = new ArrayList<>();
+        for (PostgresTokens element : tokens.commaSeparated()) {
+            int start = element.offset();
+            String name = element.identifier();
+            PostgresType type = PostgresType.parse(element.untilColumnAttribute());
+            if (element.accept("COLLATE")) {
+                element.qualifiedName();
+            }
+            element.expectEnd();
+            if (attributes.stream().anyMatch(attribute -> attribute.name().equals(name))) {
+                throw new PostgresTokens.SyntaxException("the type has the attribute " + name + " twice", start);
+            }
+            attributes.add(new ParsedSchema.Attribute(name, type));
+        }
+        return attributes;
+    }
+
+    private static ParsedSchema.Domain parseDomain(String location, PostgresTokens tokens)
+    {
+        tokens.expect("AS");
+        PostgresType base = PostgresType.parse(tokens.untilColumnAttribute());
+        if (tokens.accept("COLLATE")) {
+            tokens.qualifiedName();
+        }
+        boolean notNull = tokens.accept("NOT", "NULL");
+        Set<String> constraints = new HashSet<>();
+        List<String> checks = new ArrayList<>();
+        while (tokens.accept("CONSTRAINT")) {
+            int constraint = tokens.offset();
+            String name = tokens.identifier();
+            if (!constraints.add(name)) {
+                throw new PostgresTokens.SyntaxException("the domain has two constraints with the name " + name, constraint);
+            }
+            int start = tokens.offset();
+            tokens.expect("CHECK");
+            tokens.parenthesized();
+            tokens.accept("NOT", "VALID");
+            checks.add(tokens.textFrom(start));
+        }
+        String defaultValue = tokens.accept("DEFAULT") ? tokens.defaultExpression() : null;
+        tokens.expectEnd();
+        return new ParsedSchema.Domain(location, base, notNull, constraints, checks, defaultValue);
     }
 
     private static void parseReferences(ParsedSchema.Table table, PostgresTokens tokens)

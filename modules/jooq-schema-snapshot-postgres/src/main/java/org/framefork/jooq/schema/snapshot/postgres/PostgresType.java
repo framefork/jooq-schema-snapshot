@@ -44,6 +44,7 @@ record PostgresType(String schema, String name, String sqlName, List<Integer> ar
     private static final Set<String> INTERVAL_FIELDS = Set.of("year", "month", "day", "hour", "minute", "second", "to");
     private static final Set<String> TIMES = Set.of("time", "timetz", "timestamp", "timestamptz");
     private static final Set<String> CHARACTERS = Set.of("bpchar", "varchar");
+    private static final Set<String> VECTORS = Set.of("int2vector", "oidvector");
     private static final Set<String> BITS = Set.of("bit", "varbit");
 
     PostgresType
@@ -98,7 +99,7 @@ record PostgresType(String schema, String name, String sqlName, List<Integer> ar
             String fields = words.size() == 1 ? null : String.join(" ", words.subList(1, words.size())).toUpperCase(Locale.ROOT);
             return new PostgresType(BUILT_IN, first, first, arguments, fields, dimensions);
         }
-        if (first.equals("int2vector") || first.equals("oidvector")) {
+        if (VECTORS.contains(first)) {
             // information_schema calls them arrays, and jOOQ takes the element's name from the array's by removing the first character, _ in other names.
             return new PostgresType(BUILT_IN, first.substring(1), first, arguments, null, 1);
         }
@@ -140,10 +141,22 @@ record PostgresType(String schema, String name, String sqlName, List<Integer> ar
         if (intervalFields != null) {
             return intervalFields.contains("YEAR") || intervalFields.contains("MONTH") ? "INTERVAL YEAR TO MONTH" : "INTERVAL DAY TO SECOND";
         }
-        if (isBuiltIn()) {
-            return sqlName;
+        return !isBuiltIn() && name.equals("geometry") ? name : plainDataType();
+    }
+
+    /** The type's name in {@code information_schema.domains}, as the base type of a domain. An interval is without its fields. */
+    String plainDataType()
+    {
+        if (!isBuiltIn()) {
+            return "USER-DEFINED";
         }
-        return name.equals("geometry") ? name : "USER-DEFINED";
+        return isArray() && !VECTORS.contains(sqlName) ? sqlName + "[]" : sqlName;
+    }
+
+    /** The same type with another name for its elements. */
+    PostgresType withName(String otherName)
+    {
+        return new PostgresType(schema, otherName, sqlName, arguments, intervalFields, dimensions);
     }
 
     /** The length of a character or bit string, 0 for any other type. An array has one only when its elements are character strings. */
@@ -164,6 +177,15 @@ record PostgresType(String schema, String name, String sqlName, List<Integer> ar
         }
         if (TIMES.contains(name) || name.equals("interval")) {
             return argument(0, 6);
+        }
+        return numericPrecision();
+    }
+
+    /** The precision of a number, 0 for any other type. */
+    int numericPrecision()
+    {
+        if (!isBuiltIn() || isArray()) {
+            return 0;
         }
         return switch (name) {
             case "int2" -> 16;

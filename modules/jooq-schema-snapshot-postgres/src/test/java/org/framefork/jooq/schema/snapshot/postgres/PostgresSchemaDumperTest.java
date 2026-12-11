@@ -14,19 +14,19 @@ class PostgresSchemaDumperTest
     @Test
     void aBuiltInTypeIsTheOnePostgresPrintsWithTheDimensionsOfAnArray()
     {
-        assertThat(PostgresSchemaDumper.type("numeric(5,2)", null, 0)).isEqualTo("numeric(5,2)");
-        assertThat(PostgresSchemaDumper.type("character varying(5)[]", null, 1)).isEqualTo("character varying(5)[]");
-        assertThat(PostgresSchemaDumper.type("timestamp(2) without time zone[]", null, 3)).isEqualTo("timestamp(2) without time zone[][][]");
+        assertThat(PostgresTypeDumper.type("numeric(5,2)", null, 0)).isEqualTo("numeric(5,2)");
+        assertThat(PostgresTypeDumper.type("character varying(5)[]", null, 1)).isEqualTo("character varying(5)[]");
+        assertThat(PostgresTypeDumper.type("timestamp(2) without time zone[]", null, 3)).isEqualTo("timestamp(2) without time zone[][][]");
     }
 
     @Test
     void anyOtherTypeGetsItsSchema()
     {
-        assertThat(PostgresSchemaDumper.type("state", "app.state", 0)).isEqualTo("app.state");
-        assertThat(PostgresSchemaDumper.type("app.state[]", "app.state", 2)).isEqualTo("app.state[][]");
-        assertThat(PostgresSchemaDumper.type("geometry(Point,4326)", "extensions.geometry", 0)).isEqualTo("extensions.geometry(Point,4326)");
-        assertThat(PostgresSchemaDumper.type("geometry(Point,4326)[]", "extensions.geometry", 1)).isEqualTo("extensions.geometry(Point,4326)[]");
-        assertThat(PostgresSchemaDumper.type("\"My (Type)\"", "app.\"My (Type)\"", 0)).isEqualTo("app.\"My (Type)\"");
+        assertThat(PostgresTypeDumper.type("state", "app.state", 0)).isEqualTo("app.state");
+        assertThat(PostgresTypeDumper.type("app.state[]", "app.state", 2)).isEqualTo("app.state[][]");
+        assertThat(PostgresTypeDumper.type("geometry(Point,4326)", "extensions.geometry", 0)).isEqualTo("extensions.geometry(Point,4326)");
+        assertThat(PostgresTypeDumper.type("geometry(Point,4326)[]", "extensions.geometry", 1)).isEqualTo("extensions.geometry(Point,4326)[]");
+        assertThat(PostgresTypeDumper.type("\"My (Type)\"", "app.\"My (Type)\"", 0)).isEqualTo("app.\"My (Type)\"");
     }
 
     @Test

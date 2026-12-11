@@ -3,8 +3,10 @@ package org.framefork.jooq.schema.snapshot.postgres;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
 import org.jooq.util.xml.jaxb.ForeignKeyRule;
@@ -18,6 +20,15 @@ final class ParsedSchema
     final SortedMap<String, String> schemas = new TreeMap<>();
     final SortedMap<PostgresName, Sequence> sequences = new TreeMap<>();
     final SortedMap<PostgresName, Table> tables = new TreeMap<>();
+    final SortedMap<PostgresName, EnumType> enums = new TreeMap<>();
+    final SortedMap<PostgresName, CompositeType> composites = new TreeMap<>();
+    final SortedMap<PostgresName, Domain> domains = new TreeMap<>();
+    /** The domains that jOOQ generates nothing for. */
+    final Set<PostgresName> notGenerated = new HashSet<>();
+    /** The names of the array types of those types and tables where it is not {@code _<type>}. */
+    final Map<PostgresName, String> arrayTypes = new HashMap<>();
+    /** Where the types, domains and tables are defined, which share their names: a table is a type too. */
+    final Map<PostgresName, String> typeLocations = new HashMap<>();
     /** Where the indexes are defined, by their names. */
     final Map<PostgresName, String> indexLocations = new HashMap<>();
 
@@ -44,9 +55,62 @@ final class ParsedSchema
         }
     }
 
-    static final class Table
+    static final class EnumType
+    {
+        final List<String> labels;
+        @Nullable String comment;
+
+        EnumType(List<String> labels)
+        {
+            this.labels = labels;
+        }
+    }
+
+    static final class CompositeType
+    {
+        final List<Attribute> attributes;
+        final Map<String, String> attributeComments = new HashMap<>();
+        @Nullable String comment;
+
+        CompositeType(List<Attribute> attributes)
+        {
+            this.attributes = attributes;
+        }
+
+        boolean hasAttribute(String attribute)
+        {
+            return attributes.stream().anyMatch(a -> a.name().equals(attribute));
+        }
+    }
+
+    record Attribute(String name, PostgresType type)
+    {
+    }
+
+    static final class Domain
     {
         final String location;
+        final PostgresType base;
+        final boolean notNull;
+        final Set<String> constraints;
+        /** The checks as PostgreSQL prints them, without their names. */
+        final List<String> checks;
+        @Nullable final String defaultValue;
+        @Nullable String comment;
+
+        Domain(String location, PostgresType base, boolean notNull, Set<String> constraints, List<String> checks, @Nullable String defaultValue)
+        {
+            this.location = location;
+            this.base = base;
+            this.notNull = notNull;
+            this.constraints = constraints;
+            this.checks = checks;
+            this.defaultValue = defaultValue;
+        }
+    }
+
+    static final class Table
+    {
         final PostgresName name;
         final List<Column> columns = new ArrayList<>();
         final List<Key> keys = new ArrayList<>();
@@ -60,9 +124,8 @@ final class ParsedSchema
         final Map<String, String> columnComments = new HashMap<>();
         @Nullable String comment;
 
-        Table(String location, PostgresName name)
+        Table(PostgresName name)
         {
-            this.location = location;
             this.name = name;
         }
 

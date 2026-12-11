@@ -22,8 +22,8 @@ final class PostgresStatementSplitter
     /** The statements of a snapshot. */
     enum Kind
     {
-        CREATE_SCHEMA, CREATE_SEQUENCE, CREATE_TABLE, CREATE_INDEX, CREATE_UNIQUE_INDEX, ATTACH_PARTITION,
-        COMMENT_ON_SCHEMA, COMMENT_ON_SEQUENCE, COMMENT_ON_TABLE, COMMENT_ON_COLUMN,
+        CREATE_SCHEMA, CREATE_TYPE, CREATE_DOMAIN, CREATE_SEQUENCE, CREATE_TABLE, CREATE_INDEX, CREATE_UNIQUE_INDEX, ATTACH_PARTITION,
+        COMMENT_ON_SCHEMA, COMMENT_ON_TYPE, COMMENT_ON_DOMAIN, COMMENT_ON_SEQUENCE, COMMENT_ON_TABLE, COMMENT_ON_COLUMN,
     }
 
     /**
@@ -219,6 +219,12 @@ final class PostgresStatementSplitter
             tokens.accept("IF", "NOT", "EXISTS");
             return new Head(Kind.CREATE_SCHEMA, null, tokens.identifier(), null, tokens);
         }
+        if (tokens.accept("TYPE")) {
+            return Head.of(Kind.CREATE_TYPE, tokens.qualifiedName(), tokens);
+        }
+        if (tokens.accept("DOMAIN")) {
+            return Head.of(Kind.CREATE_DOMAIN, tokens.qualifiedName(), tokens);
+        }
         if (tokens.accept("SEQUENCE")) {
             return Head.of(Kind.CREATE_SEQUENCE, tokens.qualifiedName(), tokens);
         }
@@ -241,6 +247,12 @@ final class PostgresStatementSplitter
     {
         if (tokens.accept("SCHEMA")) {
             return new Head(Kind.COMMENT_ON_SCHEMA, null, tokens.identifier(), null, tokens);
+        }
+        if (tokens.accept("TYPE")) {
+            return Head.of(Kind.COMMENT_ON_TYPE, tokens.qualifiedName(), tokens);
+        }
+        if (tokens.accept("DOMAIN")) {
+            return Head.of(Kind.COMMENT_ON_DOMAIN, tokens.qualifiedName(), tokens);
         }
         if (tokens.accept("SEQUENCE")) {
             return Head.of(Kind.COMMENT_ON_SEQUENCE, tokens.qualifiedName(), tokens);

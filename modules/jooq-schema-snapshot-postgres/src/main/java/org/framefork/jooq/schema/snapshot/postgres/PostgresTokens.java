@@ -241,10 +241,10 @@ final class PostgresTokens
     }
 
     /**
-     * The expression of a column's default, which follows the last token read and one space, to the end of this cursor, which moves there. PostgreSQL
+     * The expression of the default of a column or domain, which follows the last token read and one space, to the end of this cursor, which moves there. PostgreSQL
      * starts some expressions, such as a {@code CASE}, with a line break, and jOOQ generates it.
      *
-     * <p>It fails when another attribute of the column follows. PostgreSQL puts anything in an expression that uses one of their words into parentheses.
+     * <p>It fails when another attribute follows. PostgreSQL puts anything in an expression that uses one of their words into parentheses.
      */
     String defaultExpression()
     {
@@ -254,7 +254,7 @@ final class PostgresTokens
         int start = tokens.get(next - 1).end();
         untilColumnAttribute();
         if (!done()) {
-            throw fail("expected the default at the end of the column");
+            throw fail("expected nothing after the default");
         }
         String text = textFrom(start);
         return text.startsWith(" ") ? text.substring(1) : text;
