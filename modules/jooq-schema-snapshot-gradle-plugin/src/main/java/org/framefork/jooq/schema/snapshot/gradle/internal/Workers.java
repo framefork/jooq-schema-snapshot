@@ -12,7 +12,7 @@ final class Workers
 
     /**
      * Runs the work with {@code classLoader} as the thread's context class loader, which jOOQ, Flyway, Testcontainers and {@code ServiceLoader} look
-     * classes up through. A checked exception becomes a {@link GradleException} with the same message.
+     * classes up through. Whatever it fails with leaves as a {@link GradleException} without the worker's classes, see {@link WorkerFailures}.
      */
     static void withContextClassLoader(ClassLoader classLoader, Work work)
     {
@@ -21,10 +21,8 @@ final class Workers
         thread.setContextClassLoader(classLoader);
         try {
             work.run();
-        } catch (RuntimeException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new GradleException(String.valueOf(e.getMessage()), e);
+        } catch (Throwable e) {
+            throw WorkerFailures.withoutWorkerClasses(e);
         } finally {
             thread.setContextClassLoader(previous);
         }

@@ -39,12 +39,15 @@ tasks.test {
     val testKitDir = layout.buildDirectory.dir("testkit").get().asFile.absolutePath
     val pluginVersion = project.version.toString()
     val jooqVersion = libs.versions.jooq.get()
+    // The running Gradle, which the exit code tests start as a process.
+    val gradleHome = gradle.gradleHomeDir!!.absolutePath
     jvmArgumentProviders.add(CommandLineArgumentProvider {
         listOf(
             "-Dtestkit.repository=$repository",
             "-Dtestkit.dir=$testKitDir",
             "-Dtestkit.pluginVersion=$pluginVersion",
             "-Dtestkit.jooqVersion=$jooqVersion",
+            "-Dtestkit.gradleHome=$gradleHome",
         )
     })
     // Each build under test runs in a TestKit daemon of its own, and several start a MySQL container.

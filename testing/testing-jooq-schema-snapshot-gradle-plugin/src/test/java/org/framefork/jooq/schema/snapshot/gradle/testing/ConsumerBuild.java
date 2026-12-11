@@ -11,6 +11,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import org.gradle.testkit.runner.BuildResult;
 import org.gradle.testkit.runner.GradleRunner;
 
@@ -25,6 +26,7 @@ final class ConsumerBuild
     static final String PLUGIN_VERSION = Objects.requireNonNull(System.getProperty("testkit.pluginVersion"), "testkit.pluginVersion");
     static final String JOOQ_VERSION = Objects.requireNonNull(System.getProperty("testkit.jooqVersion"), "testkit.jooqVersion");
     private static final Path TESTKIT_DIR = Path.of(Objects.requireNonNull(System.getProperty("testkit.dir"), "testkit.dir"));
+    private static final Path GRADLE_HOME = Path.of(Objects.requireNonNull(System.getProperty("testkit.gradleHome"), "testkit.gradleHome"));
 
     /** The MySQL image of the suite, pinned like the drift suite's. */
     static final String MYSQL_IMAGE = "mysql:8.4.10";
@@ -181,6 +183,36 @@ final class ConsumerBuild
     BuildResult buildAndFail(String... arguments)
     {
         return runner(arguments).buildAndFail();
+    }
+
+    /**
+     * Runs the build as a user does, with the Gradle that runs this test in a process of its own, and without the daemon, so no process is left. Shares
+     * the Gradle user home of the TestKit builds, so what they downloaded is not downloaded again.
+     */
+    ProcessResult buildInProcessOfItsOwn(String... arguments) throws IOException, InterruptedException
+    {
+        boolean windows = System.getProperty("os.name").startsWith("Windows");
+        List<String> command = new ArrayList<>(List.of(GRADLE_HOME.resolve(windows ? "bin/gradle.bat" : "bin/gradle").toString(), "--no-daemon", "--gradle-user-home", TESTKIT_DIR.toString()));
+        command.addAll(List.of(arguments));
+        Path output = dir.resolve("process-output.txt");
+        ProcessBuilder builder = new ProcessBuilder(command).directory(dir.toFile()).redirectErrorStream(true).redirectOutput(output.toFile());
+        builder.environment().putAll(environment);
+        builder.environment().put("JAVA_HOME", System.getProperty("java.home"));
+        Process process = builder.start();
+        try {
+            if (!process.waitFor(5, TimeUnit.MINUTES)) {
+                throw new IllegalStateException("The build did not end:\n" + Files.readString(output));
+            }
+        } finally {
+            process.descendants().forEach(ProcessHandle::destroyForcibly);
+            process.destroyForcibly();
+        }
+        return new ProcessResult(process.exitValue(), Files.readString(output));
+    }
+
+    /** What a build in a process of its own ended with. */
+    record ProcessResult(int exitCode, String output)
+    {
     }
 
     private GradleRunner runner(String... arguments)
