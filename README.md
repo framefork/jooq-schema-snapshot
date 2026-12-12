@@ -2,7 +2,7 @@
 
 Dump your database schema into one SQL file, commit it, and generate jOOQ classes from it. Compiling then needs no database and no Docker.
 
-Four parts are published to Maven Central: the dialect-neutral core (`org.framefork:jooq-schema-snapshot`), the MySQL dialect (`org.framefork:jooq-schema-snapshot-mysql`), the PostgreSQL dialect (`org.framefork:jooq-schema-snapshot-postgres`, not in 0.2.0 or earlier) and the Gradle plugin (plugin id `org.framefork.jooq-schema-snapshot`).
+Four parts are published to Maven Central: the dialect-neutral core (`org.framefork:jooq-schema-snapshot`), the MySQL dialect (`org.framefork:jooq-schema-snapshot-mysql`), the PostgreSQL dialect (`org.framefork:jooq-schema-snapshot-postgres`) and the Gradle plugin (plugin id `org.framefork.jooq-schema-snapshot`).
 
 This project is not affiliated with jOOQ or Data Geekery GmbH. "jOOQ" is their trademark, used here to say what the library works with.
 
@@ -84,7 +84,7 @@ pluginManagement {
 // build.gradle.kts
 plugins {
     `java-library`
-    id("org.framefork.jooq-schema-snapshot") version "0.2.0"
+    id("org.framefork.jooq-schema-snapshot") version "0.3.0"
 }
 
 repositories {
@@ -124,7 +124,7 @@ jooqSchemaSnapshot {
 }
 ```
 
-The same for PostgreSQL, with the image pinned. It needs a version after 0.2.0:
+The same for PostgreSQL, with the image pinned:
 
 ```kotlin
 jooqSchemaSnapshot {
@@ -679,7 +679,7 @@ buildscript {
         mavenCentral()
     }
     dependencies {
-        classpath("org.framefork:jooq-schema-snapshot-mysql:0.2.0")
+        classpath("org.framefork:jooq-schema-snapshot-mysql:0.3.0")
     }
 }
 
@@ -719,7 +719,7 @@ With jOOQ's Maven plugin (untested), the artifact goes into the plugin's depende
         <dependency>
             <groupId>org.framefork</groupId>
             <artifactId>jooq-schema-snapshot-mysql</artifactId>
-            <version>0.2.0</version>
+            <version>0.3.0</version>
         </dependency>
     </dependencies>
     <configuration>
