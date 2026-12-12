@@ -1,4 +1,4 @@
-name: Run Checks via Gradle
+name: Run Checks via Gradle # publish-test-results.yml listens for this name, and the release looks for this file
 
 on:
   push:
@@ -6,121 +6,14 @@ on:
       - master
   pull_request:
 
-env:
-  GRADLE_OPTS: "-Dorg.gradle.console=plain -Dorg.gradle.daemon=false -Dorg.gradle.stacktrace=always"
+permissions:
+  contents: read
 
 jobs:
-  gradle:
-    name: JDK ${{ matrix.jdk }}
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        jdk: [21, 25]
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Setup Java
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          # The convention plugin disables toolchain auto-download, so every JDK the build touches must be pre-installed:
-          # the compile toolchain (framefork { jdkVersion } = 25) and the matrix test-runtime launcher (-Ptests.jdk.version).
-          # The last entry is the default JAVA_HOME the outer Gradle runs on: it must be >= 21 because the
-          # org.framefork.build plugin artifact requires a JVM 21+ runtime to resolve on the buildscript classpath.
-          java-version: |
-            ${{ matrix.jdk }}
-            25
-
-      - name: Cache the Gradle distribution
-        uses: actions/cache@v6
-        with:
-          path: ~/.gradle/wrapper/dists
-          key: gradle-wrapper-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}
-
-      # GitHub never changes a saved cache, so each job kind has its own: in a shared one, the job that saves first decides what is in it.
-      # A changed key starts from the newest earlier cache. Pull requests read master's caches, and only a job that passed saves one.
-      # Without Gradle's build cache: a build that skips tasks downloads less, and would save an incomplete cache.
-      # The second path is the Gradle home of the consumer builds in the TestKit suite.
-      - name: Cache the downloaded dependencies
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-            testing/testing-jooq-schema-snapshot-gradle-plugin/build/testkit/caches/modules-2
-          key: gradle-dependencies-build-${{ hashFiles('gradle/libs.versions.toml', '**/*.gradle.kts', '**/*.lockfile') }}
-          restore-keys: gradle-dependencies-build-
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          # external: the cache steps above do the caching; the default 'enhanced' loads a proprietary component under Gradle's Terms of Use
-          cache-provider: external
-          add-job-summary-as-pr-comment: on-failure
-
-      - name: Gradle toolchains info
-        run: ./gradlew -q javaToolchains -Ptests.jdk.version=${{ matrix.jdk }}
-
-      - name: Gradle build environment info
-        run: ./gradlew -q buildEnvironment
-
-      # Compile once on the standard toolchain (jdkVersion=25, --release minJavaVersion), run tests on the matrix JDK.
-      # The ubuntu-24.04 runners have Docker, so the Testcontainers suites run in this job too.
-      - name: Execute Gradle build
-        run: ./gradlew --continue build -Ptests.jdk.version=${{ matrix.jdk }}
-
-      - name: Upload Test Report
-        uses: actions/upload-artifact@v7
-        if: always() # always run even if the previous step fails
-        with:
-          name: junit-test-results-jdk${{ matrix.jdk }}
-          path: |
-            **/build/test-results/test/TEST-*.xml
-          retention-days: 1
-          overwrite: true
-
-  lockfiles:
-    name: Dependency lockfiles are fresh
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Setup Java
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          # >= 21: the org.framefork.build plugin artifact requires a JVM 21+ runtime to resolve on the buildscript classpath.
-          java-version: 25
-
-      - name: Cache the Gradle distribution
-        uses: actions/cache@v6
-        with:
-          path: ~/.gradle/wrapper/dists
-          key: gradle-wrapper-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}
-
-      # Only downloaded files: the job still resolves every version anew. The comment in the job above says how the caches work.
-      - name: Cache the downloaded dependencies
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.gradle/caches/modules-2
-          key: gradle-dependencies-lockfiles-${{ hashFiles('gradle/libs.versions.toml', '**/*.gradle.kts', '**/*.lockfile') }}
-          restore-keys: gradle-dependencies-lockfiles-
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          # external: the cache steps above do the caching; the default 'enhanced' loads a proprietary component under Gradle's Terms of Use
-          cache-provider: external
-
-      # strict locking already fails normal builds when a declared version is bumped above the lock; this job
-      # catches the silent remainder (declared-lower-than-locked, removed-but-still-locked) by regenerating and diffing.
-      - name: Regenerate all lockfiles
-        run: ./gradlew resolveAndLockAll --write-locks
-
-      # '*.lockfile' matches at any depth, including the root settings-gradle.lockfile that '**/*.lockfile' misses
-      # git status, not git diff: a lockfile of a new module is untracked, which git diff does not see
-      - name: Verify lockfiles are up to date
-        run: |
-          git status --porcelain -- '*.lockfile'
-          test -z "$(git status --porcelain -- '*.lockfile')"
+  build:
+    uses: framefork/framefork-gradle-plugins/.github/workflows/shared-gradle-build.yml@v0.7.1
+    with:
+      test-jdks: '[21, 25]'
+      check-lockfiles: true
+      # the Gradle home of the consumer builds in the TestKit suite
+      extra-cache-paths: testing/testing-jooq-schema-snapshot-gradle-plugin/build/testkit/caches/modules-2
