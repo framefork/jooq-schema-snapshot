@@ -124,9 +124,3 @@ publishing {
 tasks.withType<PublishToMavenRepository>().matching { it.name.endsWith("ToTestkitRepository") }.configureEach {
     mustRunAfter(":testing-jooq-schema-snapshot-gradle-plugin:clean")
 }
-
-tasks.withType<PublishToMavenRepository>().configureEach {
-    if (repository?.name == "staging") {
-        dependsOn(":cleanAllPublications")
-    }
-}
