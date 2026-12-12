@@ -30,6 +30,16 @@ record DialectDefaults(String dialectArtifact, String jdbcDriver, List<String> t
                 "mysql",
                 Map.of("allowMultiQueries", "true")));
         }
+        if ("postgres".equals(dialectId)) {
+            return Optional.of(new DialectDefaults(
+                "org.framefork:jooq-schema-snapshot-postgres",
+                "org.postgresql:postgresql:" + versions.postgresqlVersion(),
+                List.of("org.testcontainers:testcontainers-postgresql:" + versions.testcontainersVersion()),
+                List.of("org.flywaydb:flyway-core:" + versions.flywayVersion(), "org.flywaydb:flyway-database-postgresql:" + versions.flywayVersion()),
+                "postgresql",
+                // The driver sends a script as it is. Otherwise it splits it at each semicolon, also inside a BEGIN ATOMIC body.
+                Map.of("preferQueryMode", "simple")));
+        }
         return Optional.empty();
     }
 

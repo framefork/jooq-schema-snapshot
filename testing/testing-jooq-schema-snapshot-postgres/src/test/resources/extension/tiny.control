@@ -1,0 +1,3 @@
+comment = 'an extension that owns an object of every kind'
+default_version = '1.0'
+relocatable = true

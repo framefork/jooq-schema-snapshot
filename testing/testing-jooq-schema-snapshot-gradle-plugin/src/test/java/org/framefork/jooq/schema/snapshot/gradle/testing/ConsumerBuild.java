@@ -31,6 +31,9 @@ final class ConsumerBuild
     /** The MySQL image of the suite, pinned like the drift suite's. */
     static final String MYSQL_IMAGE = "mysql:8.4.10";
 
+    /** The PostgreSQL image of the suite, pinned like the drift suite's. */
+    static final String POSTGRES_IMAGE = "postgres:18.7";
+
     final Path dir;
     private final Map<String, String> environment = new HashMap<>();
 

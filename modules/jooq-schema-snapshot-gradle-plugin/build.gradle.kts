@@ -48,6 +48,7 @@ val pluginProperties = tasks.register<WriteProperties>("generatePluginProperties
     property("version", project.version.toString())
     property("flywayVersion", libs.versions.flyway.get())
     property("mysqlConnectorVersion", libs.versions.mysql.connector.j.get())
+    property("postgresqlVersion", libs.versions.postgresql.get())
     property("snakeyamlVersion", libs.versions.snakeyaml.get())
     property("testcontainersVersion", libs.versions.testcontainers.get())
 }

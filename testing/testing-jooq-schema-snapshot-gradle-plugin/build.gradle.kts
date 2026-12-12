@@ -2,11 +2,11 @@ plugins {
     id("org.framefork.build.library-internal")
 }
 
-// The plugin, the core and the MySQL dialect, published into a Maven repository in this module's build directory, which the builds under test resolve
+// The plugin, the core and the dialects, published into a Maven repository in this module's build directory, which the builds under test resolve
 // the plugin marker and the worker's dialect artifact from, as a consumer resolves them from Maven Central. Never ~/.m2, so the suite is hermetic.
 // The published modules name the same directory, and order their publishing after this module's clean.
 val testkitRepository = layout.buildDirectory.dir("testkit-repository")
-val publishedProjects = listOf(":jooq-schema-snapshot", ":jooq-schema-snapshot-mysql", ":jooq-schema-snapshot-gradle-plugin")
+val publishedProjects = listOf(":jooq-schema-snapshot", ":jooq-schema-snapshot-mysql", ":jooq-schema-snapshot-postgres", ":jooq-schema-snapshot-gradle-plugin")
 
 // The jars of the published projects, as an input of the test task, so a change to any of them reruns the suite.
 val pluginUnderTest = configurations.dependencyScope("pluginUnderTest")
@@ -25,9 +25,11 @@ dependencies {
 
     testImplementation(gradleTestKit())
     testImplementation(libs.assertj.core)
-    // The JDBC source test starts its own MySQL, which the build under test then dumps by URL.
+    // The JDBC source tests start their own database, which the build under test then dumps by URL.
     testImplementation(libs.testcontainers.mysql)
+    testImplementation(libs.testcontainers.postgresql)
     testRuntimeOnly(libs.mysql.connector.j)
+    testRuntimeOnly(libs.postgresql)
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
@@ -50,6 +52,6 @@ tasks.test {
             "-Dtestkit.gradleHome=$gradleHome",
         )
     })
-    // Each build under test runs in a TestKit daemon of its own, and several start a MySQL container.
+    // Each build under test runs in a TestKit daemon of its own, and several start a database container.
     maxHeapSize = "512m"
 }
