@@ -29,9 +29,9 @@ The core module defines the pieces every dialect shares:
 | Piece | What it is |
 | --- | --- |
 | `SnapshotDialect` | The SPI of one dialect, found with `ServiceLoader` (`SnapshotDialects.find("…")`): its dumper, its reader, and the jOOQ `Database` classes that pair with it. |
-| `SchemaDumper`, `DumpOptions` | Dumps a live schema into the snapshot through any JDBC connection: which schemas, include and exclude patterns, the dump modes, the view header mode, dialect-specific switches. |
+| `SchemaDumper`, `DumpOptions` | Dumps a live schema into the snapshot through any JDBC connection: which schemas, include and exclude patterns, the dump modes, the view header mode, dialect-specific switches. The MySQL and PostgreSQL dumpers load and write the schema with schema-dump (`org.framefork:schema-dump`). |
 | `SnapshotReader` | Reads the snapshot into jOOQ's information_schema model, and splits it into statements to name changed objects. |
-| `SnapshotFile`, `ViewColumnHeader` | The file layout and the view column header, the same for every dialect. |
+| `SnapshotFile`, `ViewColumnHeader` | Reads a snapshot file, and names the view column header, the same for every dialect. schema-dump's renderer owns the file layout. |
 | `SnapshotXMLDatabase` | The base of every dialect's jOOQ `Database`: reads the files of its `scripts` property with the dialect's reader. |
 | `check.*` | The drift comparisons and their messages: `SnapshotDiff`, `ModelDiff`, `SourceTreeDiff`, `DriftMessages`. |
 | `migration.MigrationRunner` | The hook a build tool calls to migrate the source database before the dump. |
@@ -760,7 +760,7 @@ A database upgrade can change the first, and a jOOQ upgrade the second. In both 
 
 Supported versions: Java 21+, jOOQ 3.21 (the open-source edition, `org.jooq`), MySQL 8.4 and 9.7, PostgreSQL 17 and 18. The drift suites in `testing/testing-jooq-schema-snapshot-mysql` and `testing/testing-jooq-schema-snapshot-postgres` run on each of these database versions.
 
-A consumer with dependency locking pins the library's worker artifacts (the core and the dialect) in its `gradle.lockfile`, so an upgrade of the plugin, or the switch from a SNAPSHOT to a release, changes the lockfile too: run the build with `--write-locks` and commit the lockfile with the version bump.
+A consumer with dependency locking pins the library's worker artifacts (the core, the dialect and schema-dump) in its `gradle.lockfile`, so an upgrade of the plugin, or the switch from a SNAPSHOT to a release, changes the lockfile too: run the build with `--write-locks` and commit the lockfile with the version bump.
 
 The library's own version starts at 0.x: the SPI and the per-dialect SQL forms may still change. The snapshot file format, including the view header marker, is a contract between the dumper and the reader of the same version. After a change to it, export the snapshot once again.
 
@@ -786,7 +786,7 @@ Even before the export, the generated code can differ from 0.1.0's in places whe
 
 **Schemas that are not in the snapshot fail the generation**, if it holds none of the schemas that `schemas` or your generator configuration names. Correct the names. They are case-sensitive.
 
-In the Java API, **`SnapshotObject.Kind` has new constants**: `SCHEMA`, `FUNCTION` and `PROCEDURE`. A `switch` expression over it without a `default` needs branches for them.
+In the Java API, **`SnapshotObject` and `MySqlViewColumnHeader` are gone, and `SnapshotFile` only reads**. A third-party dialect's dumper writes the file itself, in the layout that the Javadoc of `SnapshotFile` describes.
 
 **A third-party dialect written against 0.1.0 can report drift in `_routines`**. That happens when the database has functions or procedures and your generator configuration turns routines off, because the drift check compares them anyway. Set `dump { routines = "none" }`.
 

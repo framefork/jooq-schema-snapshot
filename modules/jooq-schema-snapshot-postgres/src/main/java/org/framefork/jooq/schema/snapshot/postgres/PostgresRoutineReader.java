@@ -4,6 +4,7 @@ import java.util.List;
 import org.framefork.jooq.schema.snapshot.postgres.ParsedSchema.RoutineKind;
 import org.framefork.jooq.schema.snapshot.postgres.PostgresStatementSplitter.Header;
 import org.framefork.jooq.schema.snapshot.postgres.PostgresStatementSplitter.Statement;
+import org.framefork.schema.dump.format.Annotations;
 import org.jspecify.annotations.Nullable;
 
 /** Reads functions, procedures and aggregates for {@link PostgresDdlReader}: their signatures, and the header lines above them. */
@@ -42,7 +43,7 @@ final class PostgresRoutineReader
             }
         }
         if (routine.kind == RoutineKind.AGGREGATE && routine.returnType == null) {
-            throw new PostgresDdlException(location + ": what the aggregate " + routine.name + " returns is unknown, it has no -- " + PostgresRoutineDumper.RETURNS_HEADER + " header");
+            throw new PostgresDdlException(location + ": what the aggregate " + routine.name + " returns is unknown, it has no -- " + Annotations.RETURNS + " header");
         }
         return routine;
     }
@@ -79,8 +80,8 @@ final class PostgresRoutineReader
     {
         PostgresTokens tokens = new PostgresTokens(header.payload());
         switch (header.name()) {
-            case PostgresRoutineDumper.OVERLOAD_HEADER -> routine.overload = number(tokens, routine.overload);
-            case PostgresRoutineDumper.TABLE_HEADER -> {
+            case Annotations.OVERLOAD -> routine.overload = number(tokens, routine.overload);
+            case Annotations.TABLE -> {
                 if (!routine.returnsSet) {
                     throw new PostgresTokens.SyntaxException("the header " + header.name() + " does not belong above a function that does not return rows", 0);
                 }
@@ -90,7 +91,7 @@ final class PostgresRoutineReader
                 }
                 routine.table = true;
             }
-            case PostgresRoutineDumper.RETURNS_HEADER -> {
+            case Annotations.RETURNS -> {
                 // The headers of the other routines are refused elsewhere.
                 if (routine.kind == RoutineKind.AGGREGATE) {
                     failIfTwice(routine.returnType);

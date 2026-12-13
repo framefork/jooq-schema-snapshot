@@ -41,6 +41,7 @@ org.checkerframework:checker-qual:3.48.2=compileClasspath
 org.checkerframework:checker-qual:4.0.0=annotationProcessor,testAnnotationProcessor
 org.checkerframework:dataflow-nullaway:4.0.0=annotationProcessor,testAnnotationProcessor
 org.flywaydb:flyway-core:13.14.0=compileClasspath
+org.framefork:schema-dump:0.2.0=compileClasspath,testCompileClasspath,testRuntimeClasspath
 org.jetbrains:annotations:17.0.0=compileClasspath
 org.jooq:jooq-codegen:3.21.10=compileClasspath,testCompileClasspath,testRuntimeClasspath
 org.jooq:jooq-meta:3.21.10=compileClasspath,testCompileClasspath,testRuntimeClasspath

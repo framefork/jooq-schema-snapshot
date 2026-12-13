@@ -10,7 +10,7 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * The input stage of {@link MySqlDdlReader}: splits a file of MySQL's canonical {@code SHOW CREATE} output, and of the routines
- * {@link MySqlRoutineDumper} writes, into its statements, each with the {@link ViewColumnHeader} above it, and names the object each one creates,
+ * {@link MySqlSchemaDumper} writes, into its statements, each with the {@link ViewColumnHeader} above it, and names the object each one creates,
  * without parsing it further. It splits the output of {@code mysqldump --no-data} as well: {@link MySqlDump} tells what to skip there.
  */
 final class MySqlStatementSplitter

@@ -690,14 +690,14 @@ class MySqlDdlReaderTest
     }
 
     @Test
-    void aHeaderLineReadsBackToTheValuesItWasWrittenFrom() throws IOException
+    void aHeaderLineReadsBackToTheValuesItStates() throws IOException
     {
         String trickyDefault = "it's a \\ path\nwith a newline";
-        write("s.v.sql", String.join("\n",
-            MySqlViewColumnHeader.line("we`ird", "enum('A','B')", false, trickyDefault),
-            MySqlViewColumnHeader.line("n", "int unsigned", true, null, "a note, it's \\ here"),
-            "CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select 'A' AS `we``ird`,NULL AS `n`;",
-            ""));
+        write("s.v.sql", """
+            -- @column `we``ird` enum('A','B') NOT NULL DEFAULT 'it''s a \\\\ path\\nwith a newline'
+            -- @column `n` int unsigned DEFAULT NULL COMMENT 'a note, it''s \\\\ here'
+            CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select 'A' AS `we``ird`,NULL AS `n`;
+            """);
 
         InformationSchema info = read();
 

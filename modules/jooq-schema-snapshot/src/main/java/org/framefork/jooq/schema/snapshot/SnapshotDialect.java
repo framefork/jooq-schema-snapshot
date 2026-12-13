@@ -61,7 +61,7 @@ public interface SnapshotDialect
      * check leaves the ones {@link DumpOptions#selects} rejects out of jOOQ's live side.
      *
      * <p>The names are bare, as {@link DumpOptions#selects} and jOOQ's own exclude patterns take them: a routine's name has no argument types, and an
-     * overloaded routine is there once. The result does not depend on the {@link DumpMode}s. Schemas ({@link SnapshotObject.Kind#SCHEMA}) are not
+     * overloaded routine is there once. The result does not depend on the {@link DumpMode}s. Schemas ({@link org.framefork.schema.dump.ObjectKind#SCHEMA}) are not
      * among the names.
      *
      * <p>The default dumps the schemas and splits the dump into statements. That reads every object's definition, fails on an object that cannot be

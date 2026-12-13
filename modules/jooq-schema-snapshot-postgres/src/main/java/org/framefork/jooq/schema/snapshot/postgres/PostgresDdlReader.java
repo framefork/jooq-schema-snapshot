@@ -21,6 +21,8 @@ import org.framefork.jooq.schema.snapshot.postgres.PostgresStatementSplitter.Hea
 import org.framefork.jooq.schema.snapshot.postgres.PostgresStatementSplitter.Header;
 import org.framefork.jooq.schema.snapshot.postgres.PostgresStatementSplitter.Kind;
 import org.framefork.jooq.schema.snapshot.postgres.PostgresStatementSplitter.Statement;
+import org.framefork.schema.dump.format.Annotations;
+import org.framefork.schema.dump.format.PostgresViewPlaceholder;
 import org.jooq.SQLDialect;
 import org.jooq.conf.ParseUnknownFunctions;
 import org.jooq.impl.DSL;
@@ -104,8 +106,8 @@ public final class PostgresDdlReader
                 throw PostgresStatementSplitter.error(fileName, statement.line(), statement.sql(), e);
             }
             // The constraints first, since the other headers name them.
-            statement.headers().stream().filter(header -> header.name().equals(PostgresSchemaDumper.CONSTRAINT_HEADER)).forEach(header -> parseHeader(fileName, header, statement.head()));
-            statement.headers().stream().filter(header -> !header.name().equals(PostgresSchemaDumper.CONSTRAINT_HEADER)).forEach(header -> parseHeader(fileName, header, statement.head()));
+            statement.headers().stream().filter(header -> header.name().equals(Annotations.CONSTRAINT)).forEach(header -> parseHeader(fileName, header, statement.head()));
+            statement.headers().stream().filter(header -> !header.name().equals(Annotations.CONSTRAINT)).forEach(header -> parseHeader(fileName, header, statement.head()));
         }
     }
 
@@ -271,13 +273,13 @@ public final class PostgresDdlReader
         boolean routine = head.kind() == Kind.CREATE_FUNCTION || head.kind() == Kind.CREATE_PROCEDURE || head.kind() == Kind.CREATE_AGGREGATE;
         boolean type = head.kind() == Kind.CREATE_TYPE || head.kind() == Kind.CREATE_DOMAIN;
         boolean belongs = switch (header.name()) {
-            case PostgresSchemaDumper.COLUMN_HEADER, PostgresSchemaDumper.NO_COLUMNS_HEADER -> view;
-            case PostgresSchemaDumper.CONSTRAINT_HEADER, PostgresSchemaDumper.REFERENCES_HEADER -> table;
-            case PostgresTypeDumper.ARRAY_TYPE_HEADER -> table || view || type || routine;
-            case PostgresTypeDumper.NOT_GENERATED_HEADER -> table || view || (type && !schema.enums.containsKey(head.name()));
-            case PostgresRoutineDumper.OVERLOAD_HEADER -> routine;
-            case PostgresRoutineDumper.TABLE_HEADER -> head.kind() == Kind.CREATE_FUNCTION;
-            case PostgresRoutineDumper.RETURNS_HEADER -> head.kind() == Kind.CREATE_AGGREGATE;
+            case Annotations.COLUMN, Annotations.NO_COLUMNS -> view;
+            case Annotations.CONSTRAINT, Annotations.REFERENCES -> table;
+            case Annotations.ARRAY_TYPE -> table || view || type || routine;
+            case Annotations.NOT_GENERATED -> table || view || (type && !schema.enums.containsKey(head.name()));
+            case Annotations.OVERLOAD -> routine;
+            case Annotations.TABLE -> head.kind() == Kind.CREATE_FUNCTION;
+            case Annotations.RETURNS -> head.kind() == Kind.CREATE_AGGREGATE;
             default -> throw new PostgresDdlException(fileName + ":" + header.line() + ": the reader does not know the header " + header.name());
         };
         if (!belongs) {
@@ -286,13 +288,13 @@ public final class PostgresDdlReader
         try {
             PostgresTokens tokens = new PostgresTokens(header.payload());
             switch (header.name()) {
-                case PostgresSchemaDumper.CONSTRAINT_HEADER -> parseConstraint(fileName, header.line(), parsedTable(head), tokens);
-                case PostgresSchemaDumper.REFERENCES_HEADER -> parseReferences(parsedTable(head), tokens);
-                case PostgresTypeDumper.ARRAY_TYPE_HEADER -> parseArrayType(tokens);
-                case PostgresSchemaDumper.COLUMN_HEADER, PostgresSchemaDumper.NO_COLUMNS_HEADER -> {
+                case Annotations.CONSTRAINT -> parseConstraint(fileName, header.line(), parsedTable(head), tokens);
+                case Annotations.REFERENCES -> parseReferences(parsedTable(head), tokens);
+                case Annotations.ARRAY_TYPE -> parseArrayType(tokens);
+                case Annotations.COLUMN, Annotations.NO_COLUMNS -> {
                     // Read with the view.
                 }
-                case PostgresRoutineDumper.OVERLOAD_HEADER, PostgresRoutineDumper.TABLE_HEADER, PostgresRoutineDumper.RETURNS_HEADER -> {
+                case Annotations.OVERLOAD, Annotations.TABLE, Annotations.RETURNS -> {
                     // Read with the routine.
                 }
                 default -> {
@@ -485,9 +487,9 @@ public final class PostgresDdlReader
         boolean withoutColumns = false;
         for (Header header : statement.headers()) {
             try {
-                if (header.name().equals(PostgresSchemaDumper.COLUMN_HEADER)) {
+                if (header.name().equals(Annotations.COLUMN)) {
                     columns.add(parseViewColumn(view, new PostgresTokens(header.payload())));
-                } else if (header.name().equals(PostgresSchemaDumper.NO_COLUMNS_HEADER)) {
+                } else if (header.name().equals(Annotations.NO_COLUMNS)) {
                     new PostgresTokens(header.payload()).expectEnd();
                     withoutColumns = true;
                 }
@@ -497,8 +499,8 @@ public final class PostgresDdlReader
         }
         if (withoutColumns != columns.isEmpty()) {
             throw new PostgresDdlException(location + ": " + (withoutColumns
-                ? "the view " + view.name + " has both a -- " + PostgresSchemaDumper.NO_COLUMNS_HEADER + " and a -- " + PostgresSchemaDumper.COLUMN_HEADER + " header"
-                : "the columns of the view " + view.name + " are unknown. Dump it with a -- " + PostgresSchemaDumper.COLUMN_HEADER + " header per column, which the header mode never leaves out"));
+                ? "the view " + view.name + " has both a -- " + Annotations.NO_COLUMNS + " and a -- " + Annotations.COLUMN + " header"
+                : "the columns of the view " + view.name + " are unknown. Dump it with a -- " + Annotations.COLUMN + " header per column, which the header mode never leaves out"));
         }
 
         PostgresTokens tokens = statement.head().rest();

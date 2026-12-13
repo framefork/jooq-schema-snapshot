@@ -6,6 +6,7 @@ plugins {
 
 dependencies {
     api(libs.jooq.meta)
+    api(libs.schema.dump)
 
     // Only the container SPI (testcontainers.DialectTestcontainers) uses it; published as an optional dependency.
     compileOnly(libs.testcontainers.jdbc)

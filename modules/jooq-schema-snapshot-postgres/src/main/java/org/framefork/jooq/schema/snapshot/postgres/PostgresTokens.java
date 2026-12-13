@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.framefork.schema.dump.format.PostgresBodyQuote;
 
 /**
  * A cursor over the tokens of one statement of PostgreSQL DDL, or over a part of them, such as what stands between two parentheses. Every cursor of a
@@ -63,7 +64,7 @@ final class PostgresTokens
     /** The words an attribute of a column starts with. All but GENERATED are reserved, so PostgreSQL quotes a name that is one of them. */
     private static final String[] COLUMN_ATTRIBUTES = {"CHECK", "COLLATE", "CONSTRAINT", "DEFAULT", "GENERATED", "NOT", "PRIMARY", "REFERENCES", "UNIQUE"};
 
-    private static final Pattern BODY_QUOTE = Pattern.compile("\\$(?:[\\p{L}_][\\p{L}\\p{N}_]*)?\\$|/\\*\\$body\\d*\\$\\*/");
+    private static final Pattern BODY_QUOTE = Pattern.compile("\\$(?:[\\p{L}_][\\p{L}\\p{N}_]*)?\\$|" + PostgresBodyQuote.QUOTE.pattern());
 
     private final String sql;
     private final List<Token> tokens;
@@ -179,7 +180,7 @@ final class PostgresTokens
         return new PostgresName(schema, identifier());
     }
 
-    /** The value of the string literal here: {@code 'text'}, or {@code E'text'} with the escapes {@link PostgresSchemaDumper#literal} writes. */
+    /** The value of the string literal here: {@code 'text'}, or {@code E'text'} with the escapes the dumper writes. */
     String string()
     {
         boolean escaped = accept("E");

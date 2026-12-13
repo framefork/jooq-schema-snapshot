@@ -29,6 +29,7 @@ import org.framefork.jooq.schema.snapshot.SnapshotStatement;
 import org.framefork.jooq.schema.snapshot.UntypedView;
 import org.framefork.jooq.schema.snapshot.ViewColumnHeader;
 import org.framefork.jooq.schema.snapshot.mysql.MySqlRoutineReader.ParsedRoutine;
+import org.framefork.schema.dump.format.MySqlViewPlaceholder;
 import org.jooq.util.xml.jaxb.CheckConstraint;
 import org.jooq.util.xml.jaxb.Column;
 import org.jooq.util.xml.jaxb.ForeignKeyRule;
@@ -630,7 +631,7 @@ public final class MySqlDdlReader
         String select = statement.substring(head.selectStart());
         List<String> names = head.columns() != null ? head.columns() : selectAliases(select);
         table.view = true;
-        if (names == null || !select.equals(MySqlViewPlaceholder.select(names))) {
+        if (names == null || !MySqlViewPlaceholder.isPlaceholder(select, names)) {
             // information_schema.VIEWS.VIEW_DEFINITION is the select; MySQLDatabase prefixes it with `create view <name> as`, in upper case when the
             // select starts with no lower-case letter, such as with a parenthesis.
             table.viewDefinition = Character.isLowerCase(select.charAt(0)) ? "create view `" + table.name + "` as " + select : "CREATE VIEW `" + table.name + "` AS " + select;

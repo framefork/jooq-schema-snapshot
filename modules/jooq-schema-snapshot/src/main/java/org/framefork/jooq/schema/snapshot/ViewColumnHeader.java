@@ -1,8 +1,8 @@
 package org.framefork.jooq.schema.snapshot;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import org.framefork.schema.dump.format.ColumnAnnotation;
 
 /**
  * The comment lines above a {@code CREATE VIEW} that declare the view's column types, which the database derives from the select and no DDL syntax
@@ -17,13 +17,14 @@ import java.util.Locale;
  * </pre>
  *
  * <p>One line per column, in the view's column order. The marker is the same for every dialect; the payload after it is the dialect's own column
- * definition syntax, which its dumper writes and its reader reads. A plain comment keeps the file valid SQL that any client loads unchanged.
+ * definition syntax, which its dumper writes and its reader reads. A plain comment keeps the file valid SQL that any client loads unchanged. The lines
+ * are schema-dump's column annotations, see {@link ColumnAnnotation}, which this class names for the snapshot's readers.
  */
 public final class ViewColumnHeader
 {
 
     /** The line prefix that marks a view column declaration. */
-    public static final String MARKER = "-- @column ";
+    public static final String MARKER = ColumnAnnotation.MARKER;
 
     private ViewColumnHeader()
     {
@@ -32,16 +33,17 @@ public final class ViewColumnHeader
     /** Whether the line declares a view column. */
     public static boolean isHeaderLine(String line)
     {
-        return line.startsWith(MARKER);
+        return ColumnAnnotation.isColumnLine(line);
     }
 
-    /** The header line of a payload in the dialect's syntax. */
+    /**
+     * The header line of a payload in the dialect's syntax.
+     *
+     * @throws IllegalArgumentException when the payload does not fit on one line
+     */
     public static String line(String payload)
     {
-        if (payload.indexOf('\n') >= 0 || payload.indexOf('\r') >= 0) {
-            throw new IllegalArgumentException("A view column header payload must fit on one line: " + payload);
-        }
-        return MARKER + payload;
+        return ColumnAnnotation.line(payload);
     }
 
     /**
@@ -51,10 +53,7 @@ public final class ViewColumnHeader
      */
     public static String payload(String line)
     {
-        if (!isHeaderLine(line)) {
-            throw new IllegalArgumentException("Not a view column header line: " + line);
-        }
-        return line.substring(MARKER.length());
+        return ColumnAnnotation.payload(line);
     }
 
     /**
@@ -64,19 +63,8 @@ public final class ViewColumnHeader
      */
     public static Split split(List<String> commentLines)
     {
-        List<String> payloads = new ArrayList<>();
-        List<Integer> indexes = new ArrayList<>();
-        List<String> otherComments = new ArrayList<>();
-        for (int i = 0; i < commentLines.size(); i++) {
-            String line = commentLines.get(i);
-            if (isHeaderLine(line)) {
-                payloads.add(payload(line));
-                indexes.add(i);
-            } else {
-                otherComments.add(line);
-            }
-        }
-        return new Split(payloads, indexes, otherComments);
+        ColumnAnnotation.Split split = ColumnAnnotation.split(commentLines);
+        return new Split(split.payloads(), split.indexes(), split.otherComments());
     }
 
     /**
