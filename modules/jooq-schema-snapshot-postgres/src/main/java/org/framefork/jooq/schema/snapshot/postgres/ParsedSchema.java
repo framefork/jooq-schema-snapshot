@@ -190,7 +190,7 @@ final class ParsedSchema
     {
         final RelationKind kind;
         final PostgresName name;
-        /** A view's select, or null for a table, and for a view whose select is a {@link PostgresViewPlaceholder}. */
+        /** A view's select, or null for a table, and for a view whose select is a {@link org.framefork.schema.dump.format.PostgresViewPlaceholder}. */
         @Nullable String select;
         final List<Column> columns = new ArrayList<>();
         final List<Key> keys = new ArrayList<>();

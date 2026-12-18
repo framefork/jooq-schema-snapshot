@@ -128,7 +128,7 @@ public final class DumpOptions
 
     /**
      * Whether the dump takes the object: it matches one of the {@link #includes()}, or there are none, and none of the {@link #excludes()}. The modes
-     * of {@link #routines()} and {@link #views()} apply on top of this. Schemas ({@link SnapshotObject.Kind#SCHEMA}) are not subject to the patterns:
+     * of {@link #routines()} and {@link #views()} apply on top of this. Schemas ({@link org.framefork.schema.dump.ObjectKind#SCHEMA}) are not subject to the patterns:
      * the dump holds the ones {@link #schemas()} names.
      *
      * @param object the object's bare name. A routine's name comes without argument types, so a pattern selects every overload of it or none.

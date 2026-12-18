@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
 import org.framefork.jooq.schema.snapshot.SnapshotStatement;
+import org.framefork.schema.dump.format.Annotations;
 import org.jspecify.annotations.Nullable;
 
 /**
@@ -14,7 +15,7 @@ final class PostgresStatementSplitter
 {
 
     /** What a header line starts with. Any other comment line is only a comment. */
-    private static final String HEADER_PREFIX = "-- @";
+    private static final String HEADER_PREFIX = Annotations.PREFIX;
 
     /** The start of a line that starts a statement or a comment, or that a merge leaves in a file. */
     private static final Pattern STATEMENT_LINE = Pattern.compile("CREATE |ALTER |COMMENT ON |--|<<<<<<<|=======|>>>>>>>|\\|\\|\\|\\|\\|\\|\\|");

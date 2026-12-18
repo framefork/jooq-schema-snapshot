@@ -18,7 +18,7 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * Reads the {@code CREATE FUNCTION} and {@code CREATE PROCEDURE} statements of a snapshot into jOOQ's information_schema model, for
- * {@link MySqlDdlReader}. It reads the header {@link MySqlRoutineDumper} writes, and nothing behind it: jOOQ uses no routine's body.
+ * {@link MySqlDdlReader}. It reads the header {@link MySqlSchemaDumper} writes, and nothing behind it: jOOQ uses no routine's body.
  */
 final class MySqlRoutineReader
 {

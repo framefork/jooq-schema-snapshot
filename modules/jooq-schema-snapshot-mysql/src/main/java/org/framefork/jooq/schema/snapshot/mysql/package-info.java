@@ -2,7 +2,7 @@
  * The MySQL dialect of jooq-schema-snapshot, for MySQL 8.4 and later.
  *
  * <ul>
- *   <li>{@link org.framefork.jooq.schema.snapshot.mysql.MySqlSchemaDumper} dumps a live schema into the snapshot: normalized {@code SHOW CREATE}
+ *   <li>{@link org.framefork.jooq.schema.snapshot.mysql.MySqlSchemaDumper} dumps a live schema into the snapshot through schema-dump: normalized {@code SHOW CREATE}
  *       statements, schema-qualified, with a view column header above the views;</li>
  *   <li>{@link org.framefork.jooq.schema.snapshot.mysql.MySqlDdlReader} reads it into jOOQ's information_schema model, without a database;</li>
  *   <li>{@link org.framefork.jooq.schema.snapshot.mysql.MySqlSnapshotDatabase} generates from the snapshot, through its {@code scripts} property, the

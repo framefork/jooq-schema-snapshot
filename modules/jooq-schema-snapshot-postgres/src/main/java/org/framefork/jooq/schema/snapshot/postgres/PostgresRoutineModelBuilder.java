@@ -12,6 +12,7 @@ import java.util.TreeMap;
 import org.framefork.jooq.schema.snapshot.postgres.ParsedSchema.RoutineKind;
 import org.framefork.jooq.schema.snapshot.postgres.PostgresParameter.Mode;
 import org.framefork.jooq.schema.snapshot.postgres.PostgresSnapshotModel.RoutineType;
+import org.framefork.schema.dump.format.Annotations;
 import org.jooq.meta.InOutDefinition;
 import org.jooq.util.xml.jaxb.Column;
 import org.jooq.util.xml.jaxb.IdentityGeneration;
@@ -84,7 +85,7 @@ final class PostgresRoutineModelBuilder
         List<ParsedSchema.Routine> marked = returningRows.stream().filter(routine -> routine.table).toList();
         if (marked.size() != 1) {
             throw new PostgresDdlException((marked.isEmpty() ? first : marked.getLast()).location + ": of the functions with the name " + first.name
-                + " that return rows, exactly one needs a -- " + PostgresRoutineDumper.TABLE_HEADER + " header, not " + marked.size());
+                + " that return rows, exactly one needs a -- " + Annotations.TABLE + " header, not " + marked.size());
         }
         return marked.getFirst();
     }
@@ -99,10 +100,10 @@ final class PostgresRoutineModelBuilder
         for (ParsedSchema.Routine routine : routines) {
             Integer ofRoutine = routine.overload;
             if (ofRoutine == null) {
-                throw new PostgresDdlException(routine.location + ": there are other routines with the name " + routine.name + ", so it needs a -- " + PostgresRoutineDumper.OVERLOAD_HEADER + " header");
+                throw new PostgresDdlException(routine.location + ": there are other routines with the name " + routine.name + ", so it needs a -- " + Annotations.OVERLOAD + " header");
             }
             if (!numbers.add(ofRoutine)) {
-                throw new PostgresDdlException(routine.location + ": another routine with the name " + routine.name + " has the header -- " + PostgresRoutineDumper.OVERLOAD_HEADER + " " + ofRoutine + " too");
+                throw new PostgresDdlException(routine.location + ": another routine with the name " + routine.name + " has the header -- " + Annotations.OVERLOAD + " " + ofRoutine + " too");
             }
         }
     }
