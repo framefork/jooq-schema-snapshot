@@ -9,7 +9,7 @@ snakeyaml = "2.7"
 postgresql = "42.7.14"
 
 [libraries]
-schema-dump = { module = "org.framefork:schema-dump", version = "0.2.0" }
+schema-dump = { module = "org.framefork:schema-dump", version = "0.3.0" }
 jooq-meta = { module = "org.jooq:jooq-meta", version.ref = "jooq" }
 jooq-codegen = { module = "org.jooq:jooq-codegen", version.ref = "jooq" }
 testcontainers-jdbc = { module = "org.testcontainers:testcontainers-jdbc", version.ref = "testcontainers" }
