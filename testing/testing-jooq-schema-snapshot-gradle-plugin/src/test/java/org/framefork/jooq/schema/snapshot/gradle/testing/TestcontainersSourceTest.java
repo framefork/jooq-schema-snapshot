@@ -419,7 +419,7 @@ class TestcontainersSourceTest
                 jooqSchemaSnapshotTooling(project(":drift-dialect"))
                 jooqSchemaSnapshotTooling("com.mysql:mysql-connector-j:26.10.0")
                 jooqSchemaSnapshotTooling("org.testcontainers:testcontainers-mysql:2.0.5")
-                jooqSchemaSnapshotTooling("org.flywaydb:flyway-mysql:13.14.0")
+                jooqSchemaSnapshotTooling("org.flywaydb:flyway-mysql:13.15.0")
             }
             """);
     }
