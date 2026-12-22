@@ -96,7 +96,7 @@ dependencies {
 }
 ```
 
-Requirements: Java 21 or newer for the Gradle daemon, Gradle 9 (the suite runs on 9.6.1; older 9.x releases are untested), jOOQ 3.21 (the open-source edition; a commercial edition's group should work through `jooqGroup`, untested), and Docker for the export and verify tasks with the default database source.
+Requirements: Java 21 or newer for the Gradle daemon, Gradle 9 (the suite runs on 9.9.4; older 9.x releases are untested), jOOQ 3.21 (the open-source edition; a commercial edition's group should work through `jooqGroup`, untested), and Docker for the export and verify tasks with the default database source.
 
 The plugin jar holds no jOOQ and no database tooling. Each task runs its work in an isolated class loader with the jOOQ version found on the source set's `compileClasspath`, so the generated code always comes from the jOOQ it compiles against. Gradle puts the build script's own classpath behind that worker classpath in the same class loader, so a jOOQ there (from another plugin, or build logic) does not win; the worker checks the version once more before it generates.
 

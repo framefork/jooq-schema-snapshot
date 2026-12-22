@@ -1,12 +1,12 @@
 [versions]
 # The floor every module compiles against. Consumers run their own jOOQ through the plugin's worker classpath.
 jooq = "3.21.10"
-junit-jupiter = "6.0.3"
+junit-jupiter = "6.1.3"
 testcontainers = "2.0.5"
-flyway = "13.14.0"
-mysql-connector-j = "9.7.0"
+flyway = "13.15.0"
+mysql-connector-j = "26.10.0"
 snakeyaml = "2.7"
-postgresql = "42.7.14"
+postgresql = "42.7.15"
 
 [libraries]
 schema-dump = { module = "org.framefork:schema-dump", version = "0.3.0" }
