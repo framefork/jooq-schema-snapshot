@@ -102,14 +102,13 @@ class GenerateFromSnapshotTest
         build.write("build.gradle.kts", """
             buildscript {
                 repositories {
-                    mavenCentral()
-                }
+            %s    }
                 dependencies {
                     classpath("org.jooq:jooq-codegen:%s")
                 }
             }
 
-            """.formatted(ConsumerBuild.JOOQ_VERSION) + build.read("build.gradle.kts"));
+            """.formatted(ConsumerBuild.mavenCentral(), ConsumerBuild.JOOQ_VERSION) + build.read("build.gradle.kts"));
 
         BuildResult result = build.build("generateJooqFromSnapshot", "--info");
 
