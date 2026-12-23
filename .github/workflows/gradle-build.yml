@@ -11,9 +11,64 @@ permissions:
 
 jobs:
   build:
-    uses: framefork/framefork-gradle-plugins/.github/workflows/shared-gradle-build.yml@v0.12.0
+    uses: framefork/framefork-gradle-plugins/.github/workflows/shared-gradle-build.yml@2abcaaaeaf3c9fe17c47b7bf8dff34bf3f17cdd0
     with:
       test-jdks: '[21, 25]'
       check-lockfiles: true
       # the Gradle home of the consumer builds in the TestKit suite
       extra-cache-paths: testing/testing-jooq-schema-snapshot-gradle-plugin/build/testkit/caches/modules-2
+
+  mirror-test:
+    name: Mirror test / ${{ matrix.mode }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [cold, fallback, 'off']
+    env:
+      GRADLE_OPTS: "-Dorg.gradle.console=plain -Dorg.gradle.daemon=false"
+      FRAMEFORK_MAVEN_CENTRAL_MIRROR: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: framefork/framefork-gradle-plugins/.github/actions/setup-gradle-build@2abcaaaeaf3c9fe17c47b7bf8dff34bf3f17cdd0
+        with:
+          cache-name: mirror-test-${{ matrix.mode }}
+          save-cache: 'false'
+          java-version: '25'
+      - name: Resolve
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          echo "URL from the action: [$FRAMEFORK_MAVEN_CENTRAL_MIRROR_URL]"
+          ls ~/.gradle/caches/modules-2 2>/dev/null || echo "no cached dependencies"
+          [ "$MODE" != fallback ] || export FRAMEFORK_MAVEN_CENTRAL_MIRROR_URL=https://127.0.0.1:1/maven2/
+          if [ "$MODE" = cold ]; then
+            cat > "$RUNNER_TEMP/all.init.gradle.kts" <<'EOF'
+          allprojects { tasks.register("resolveAll") { notCompatibleWithConfigurationCache("test"); doLast { configurations.filter { it.isCanBeResolved }.forEach { it.resolve() } } } }
+          EOF
+            set -- --no-configuration-cache --init-script "$RUNNER_TEMP/all.init.gradle.kts" resolveAll
+          else
+            set -- -p tmp-mirror-test resolve
+          fi
+          status=0; ./gradlew "$@" --debug > "$RUNNER_TEMP/log" 2>&1 || status=$?
+          grep -oE 'RESOLVED .*|BUILD (SUCCESSFUL|FAILED).*' "$RUNNER_TEMP/log" || true
+          echo "== requests per host"; grep -oE 'Performing HTTP (GET|HEAD): https?://[^/]+' "$RUNNER_TEMP/log" | sort | uniq -c || true
+          echo "== redirects per host"; grep -oE "\] Redirecting to 'https?://[^/]+" "$RUNNER_TEMP/log" | sort | uniq -c || true
+          echo "== every URL in order"; grep -oE "Performing HTTP (GET|HEAD): [^ ]+|\] Redirecting to '[^']+" "$RUNNER_TEMP/log" || true
+          exit $status
+
+  testkit-cache:
+    name: Hosts in the TestKit cache
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: testing/testing-jooq-schema-snapshot-gradle-plugin/build/testkit/caches/modules-2
+          key: none
+          restore-keys: gradle-dependencies-extra-build-
+      - run: |
+          cd testing/testing-jooq-schema-snapshot-gradle-plugin/build/testkit/caches/modules-2
+          du -sh . ; find . -name '*.bin' -printf '%s %p\n'
+          for f in $(find . -name 'resource-at-url.bin'); do echo "$f"; strings "$f" | grep -oE 'https?://[^/]+' | sort | uniq -c; done
