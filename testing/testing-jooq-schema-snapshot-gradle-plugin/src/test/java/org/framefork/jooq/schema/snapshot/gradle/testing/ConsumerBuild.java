@@ -28,6 +28,12 @@ final class ConsumerBuild
     private static final Path TESTKIT_DIR = Path.of(Objects.requireNonNull(System.getProperty("testkit.dir"), "testkit.dir"));
     private static final Path GRADLE_HOME = Path.of(Objects.requireNonNull(System.getProperty("testkit.gradleHome"), "testkit.gradleHome"));
 
+    /**
+     * The URL of a mirror that the builds under test ask before Maven Central, for CI, where Maven Central answers some requests with 429. Unset or empty,
+     * there is no mirror. The builds run in a Gradle user home of their own, so a mirror from an init script in {@code ~/.gradle/init.d} does not reach them.
+     */
+    private static final String CENTRAL_MIRROR_URL = Objects.requireNonNullElse(System.getenv("FRAMEFORK_MAVEN_CENTRAL_MIRROR_URL"), "");
+
     /** The MySQL image of the suite, pinned like the drift suite's. */
     static final String MYSQL_IMAGE = "mysql:8.4.10";
 
@@ -47,8 +53,33 @@ final class ConsumerBuild
     {
         return """
                 maven { url = uri("%s") }
-                mavenCentral()
-            """.formatted(Path.of(REPOSITORY).toUri());
+            """.formatted(Path.of(REPOSITORY).toUri()) + mavenCentral();
+    }
+
+    /** Maven Central for a repositories block, after its mirror if the environment names one. */
+    static String mavenCentral()
+    {
+        if (CENTRAL_MIRROR_URL.isEmpty()) {
+            return "    mavenCentral()\n";
+        }
+        // Without allowInsecureContinueWhenDisabled, a repository that answers with an error, such as 429, fails the build before Gradle asks the next one.
+        return """
+                maven {
+                    url = uri("%s")
+                    mavenContent { releasesOnly() }
+                    content { excludeGroupAndSubgroups("org.framefork.build") }
+                    allowInsecureContinueWhenDisabled = true
+                }
+                mavenCentral { allowInsecureContinueWhenDisabled = true }
+            """.formatted(CENTRAL_MIRROR_URL);
+    }
+
+    private static String gradlePluginPortal()
+    {
+        // The portal redirects to Maven Central for what it does not hold, so Maven Central's errors come from it too.
+        return CENTRAL_MIRROR_URL.isEmpty()
+            ? "        gradlePluginPortal()\n"
+            : "        gradlePluginPortal { (this as MavenArtifactRepository).allowInsecureContinueWhenDisabled = true }\n";
     }
 
     /** The TestKit daemons' memory: every jOOQ version a test runs gets an isolated worker class loader of its own. */
@@ -61,13 +92,12 @@ final class ConsumerBuild
         return write("settings.gradle.kts", """
             pluginManagement {
                 repositories {
-            %s        gradlePluginPortal()
-                }
+            %s%s    }
             }
 
             rootProject.name = "consumer"
             %s
-            """.formatted(repositories(), extra));
+            """.formatted(repositories(), gradlePluginPortal(), extra));
     }
 
     /** A {@code java-library} build script with the plugin, jOOQ at {@code jooqVersion}, and {@code body} after it. */
